@@ -11,3 +11,6 @@ pub use windows::{sample_system, snapshot_processes, visible_pids};
 
 #[cfg(windows)]
 pub mod services;
+
+#[cfg(windows)]
+pub mod startup;
