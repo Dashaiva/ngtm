@@ -15,7 +15,7 @@
 | Exe size (x64, release, stripped) | **≤ ~20 MB** (aim lower) | file size of `ngtm.exe` |
 | Idle RAM (window open, no interaction) | **≤ ~40 MB** working set | TM / `GetProcessMemoryInfo` |
 | Idle CPU | **≈ 0%** (event-driven redraw) | TM / per-frame sampler timing |
-| Sampling tick cost (~220 procs) | **≤ 3 ms** | in-app timer around one tick |
+| Sampling tick cost (~220 procs) | **≤ 3 ms** stretch · ~3.6 ms documented-API baseline now | in-app timer around one tick |
 | Search-as-you-type latency | **< 16 ms** (1 frame) | input→render timing |
 | Tree expand/collapse | **< 16 ms**, no dropped input | input→render timing |
 | Cold start to interactive | **< 300 ms** | launch→first paint |
@@ -39,3 +39,5 @@
 | 1.2 | 2026-12-10 | tick cost p50 / p99 (221 procs, +GetProcessMemoryInfo) | **3.76 ms / 4.46 ms** | regression vs 3.01 ms (extra syscall/proc); 1.1b (NT bulk) to recover |
 | 1.5a | 2026-12-10 | tests (core+platform+ui) | 12 passed | ✅ |
 | 1.5a | 2026-12-10 | list_services() incl. per-service start-type query (713 services) | < 100 ms | ✅; cache/lazy start-types if it ever matters |
+| 1.1b | 2026-12-10 | NT bulk enumeration (NtQuerySystemInformation) | **BLOCKED** | canonical struct invalid on build 26100; chain-walk strides implausible (`272356a`, gated) |
+| 1.1b | 2026-12-10 | tick cost p50 / p99 (224 procs, Toolhelp, post-revert) | 3.60 ms / 3.96 ms | documented-API baseline; NT (<2 ms) pending a verified 26100 layout |

@@ -4,7 +4,8 @@
 
 - **Phase:** 1 — Sampling engine. Chunks **0.2, 1.1, 1.2 done and committed.**
 - **Commits:** `1aeb7ad` (docs) · `faf8596` (scaffold + 1.1 spike) · `078659e` (docs) ·
-  `e34b173` (1.2 memory column) · `b72d0ae` (1.5a services, worker).
+  `e34b173` (1.2 memory column) · `b72d0ae` (1.5a services, worker) · `f86f7f5` (docs) ·
+  `272356a` (1.1b NT spike, gated off).
 - **Builds/tests:** `cargo test` → **12 passed** (6 core delta-math, 5 platform [3 windows +
   2 services], 1 ui). Release bench (221 procs): **tick p50 3.76 ms / p99 4.46 ms** — the memory
   query pushed it over the ≤3 ms target; **1.1b** (single NT call) recovers it.
@@ -16,13 +17,15 @@
 
 ## Next task (exact, in order)
 
-1. **1.1b — NT bulk enumeration** (lead). Replace the Toolhelp base + per-process memory with one
-   `NtQuerySystemInformation(SystemProcessInformation)` call. **Verify the struct layout against a
-   reference header first** (ReactOS `ntexapi.h` / a known-good source) — do NOT hand-lay-out blind
-   (risks R3). Use grow-buffer probing. Accept only on a measured tick-cost win over 3.76 ms.
-2. **1.3 — system-wide counters** (lead): total CPU, `GlobalMemoryStatusEx`, system disk, network.
-3. **1.5b — startup apps** (worker, reuse session `f88dde48`): Run keys + Startup folders +
-   StartupApproved state; Task Scheduler deferred.
+1. **1.3 — system-wide counters** (lead): total CPU (`GetSystemTimes`), memory
+   (`GlobalMemoryStatusEx`), system disk + network (`GetIfTable2`/iphlpapi). Feeds the Performance tab.
+2. **1.4 — sampler thread + process tree** (lead): adaptive tick, ring-buffer history, Apps-vs-
+   Background grouping. Feeds the Processes/Performance tabs.
+3. **Phase 2 UI** (lead): GPUI window + Arke-style tokens (2.1/2.2), then the pages.
+4. **1.1b — NT bulk enumeration: BLOCKED.** The canonical struct does not verify on build 26100
+   (chain-walk strides implausible; commit `272356a`, tests `#[ignore]`d). Revisit only with a
+   build-26100-verified struct definition. Do NOT hand-lay-out blind (R3).
+5. **1.5b/1.5c — startup apps / users** (worker, reuse `f88dde48`) at a clean separation point.
 
 ## Gotchas (learned this session)
 
@@ -42,6 +45,10 @@
   MORE_DATA call, reset the resume handle to 0 and grow the buffer. Read `GetLastError` immediately
   after the call — any intervening Win32 call (even an `eprintln!`) clobbers it. Running kernel
   drivers legitimately report `dwProcessId == 0`.
+- **NT `SYSTEM_PROCESS_INFORMATION` layout is INVALID on build 26100** (Win11 24H2): the canonical
+  offsets do not produce a sane record chain (implausible `NextEntryOffset` strides, e.g. 0x1170 then
+  0x7a80). The NT bulk path is gated off (`272356a`); Toolhelp is primary. Do NOT re-enable NT
+  without a build-26100-verified struct layout.
 - **PowerShell reports a bogus exit-1 on cargo stderr** — judge by output text, not `$LASTEXITCODE`.
 - **Clean-room is a hard rule.** Never paste Arke source. Tokens re-derived from observation.
 - **GPUI version churn** (Phase 2): `gpui` 0.3.0 just landed; Arke pins a weekly Zed snapshot

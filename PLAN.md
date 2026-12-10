@@ -19,10 +19,10 @@ recorded here before moving on.
 - ✅ **1.2** Memory column: working set + private bytes via `GetProcessMemoryInfo`
   (`PROCESS_MEMORY_COUNTERS_EX`). **10 tests green.** Tick cost rose to **p50 3.76 ms / p99 4.46 ms**
   (one more syscall per process) — over the ≤3 ms target; **1.1b recovers it.** (`e34b173`) — lead
-- ⬜ **1.1b** Optimization: single-call `NtQuerySystemInformation(SystemProcessInformation)` for the
-  base fields (pid/ppid/name/threads/handles/session/working-set/private) to cut the ~1100
-  syscalls/tick. Verify the struct layout against a reference header FIRST (risks R3); accept only on
-  a measured tick-cost win. — lead
+- ⛔ **1.1b** NT bulk enumeration (`NtQuerySystemInformation`) — **blocked/deferred**: the canonical
+  `SYSTEM_PROCESS_INFORMATION` layout does not verify on Win11 24H2 (build 26100); the chain-walk
+  probe shows implausible strides. Code kept in `windows.rs` (tests `#[ignore]`d, commit `272356a`)
+  pending a verified 26100 layout. Toolhelp stays primary (~3.6 ms/tick). — lead
 - ⬜ **1.3** System-wide counters: total CPU, memory (`GlobalMemoryStatusEx`), system disk, network
   (`GetIfTable2`/ifman). — lead
 - ⬜ **1.4** Sampler thread: adaptive tick (1 Hz visible / 5–10 s hidden), bounded ring-buffer
@@ -64,9 +64,10 @@ recorded here before moving on.
 
 ## Current focus
 
-Worker finished **1.5a (services)** — reviewed + committed (`b72d0ae`). Lead proceeds with **1.1b**
-(NT bulk enumeration, recover sub-3 ms) and **1.3** (system-wide counters). Next worker chunk:
-**1.5b** (startup apps) — reuse session `f88dde48` via `sessions_send`.
+1.1b (NT bulk) is **blocked** on a build-26100-verified struct (see R3); Toolhelp stays primary.
+Lead proceeds with **1.3** (system-wide counters) and **1.4** (sampler thread + process tree), then
+the Phase 2 UI. Worker chunk **1.5b** (startup apps) queued — reuse session `f88dde48` via
+`sessions_send` at a clean separation point.
 
 ## Worker log (running)
 
