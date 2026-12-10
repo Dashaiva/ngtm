@@ -35,3 +35,7 @@
 |-------|------|--------|-------|-------|
 | 1.1 | 2026-12-10 | tests (core+platform+ui) | 8 passed | ✅ |
 | 1.1 | 2026-12-10 | tick cost p50 / p99 (221 procs, release, Toolhelp32) | **3.01 ms / 3.20 ms** | ~at target (≤3 ms); 1.1b (NT bulk) has headroom |
+| 1.2 | 2026-12-10 | tests (core+platform+ui) | 10 passed | ✅ |
+| 1.2 | 2026-12-10 | tick cost p50 / p99 (221 procs, +GetProcessMemoryInfo) | **3.76 ms / 4.46 ms** | regression vs 3.01 ms (extra syscall/proc); 1.1b (NT bulk) to recover |
+| 1.5a | 2026-12-10 | tests (core+platform+ui) | 12 passed | ✅ |
+| 1.5a | 2026-12-10 | list_services() incl. per-service start-type query (713 services) | < 100 ms | ✅; cache/lazy start-types if it ever matters |
