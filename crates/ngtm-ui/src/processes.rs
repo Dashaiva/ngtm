@@ -193,9 +193,13 @@ impl Render for ProcessesView {
         let theme = self.theme;
 
         // --- process list ---
+        // min_h(0) is load-bearing: gpui's flex items default to `min_size: auto` (CSS
+        // min-height:auto), so a flex_1 list would refuse to shrink below its ~200-row content
+        // height — the container never overflows, scroll_max stays 0, and the wheel does nothing.
         let mut list = div()
             .id("proc-list")
             .flex_1()
+            .min_h(px(0.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -270,7 +274,9 @@ impl Render for ProcessesView {
         }
 
         // --- page content by nav selection ---
-        let mut content = div().flex_1().flex().flex_col();
+        // min_h(0): same flex min-size:auto trap as the list — content must be able to shrink
+        // below the list's full height for the scroll container to overflow.
+        let mut content = div().flex_1().min_h(px(0.)).flex().flex_col();
         if self.active_page == "Processes" {
             content = content
                 .child(widgets::column_header(theme))
