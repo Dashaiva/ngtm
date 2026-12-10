@@ -1,11 +1,22 @@
-//! Windows process enumeration via documented Toolhelp32 + kernel32/psapi counter APIs.
+//! Windows process enumeration — two sources, one signature.
 //!
-//! This is the correctness-first baseline (chunk 1.1/1.2). The single-syscall
-//! `NtQuerySystemInformation(SystemProcessInformation)` optimization is queued as 1.1b once the
-//! struct layout is verified against a reference header (see docs/risks.md R3).
+//! - **Toolhelp path (primary, chunks 1.1/1.2):** `CreateToolhelp32Snapshot` + per-process
+//!   `GetProcessTimes`/`GetProcessIoCounters`/`GetProcessMemoryInfo`. Fully documented and verified.
+//! - **NT bulk path (deferred, chunk 1.1b):** one `NtQuerySystemInformation(SystemProcessInformation)`
+//!   call would return pid/ppid/name/threads/CPU-time/memory for *every* process. The struct is
+//!   undocumented; the canonical layout **did not verify on Windows 11 24H2 (build 26100)** — the
+//!   chain-walk probe (`nt_layout_probe`) shows implausible `NextEntryOffset` strides. Kept here
+//!   (tests `#[ignore]`d) until a build-26100-verified struct definition is available.
+//!   See docs/risks.md R3.
+//!
+//! Disk IO counters are queried per process on both paths (`OpenProcess` + `GetProcessIoCounters` +
+//! `CloseHandle`); processes that cannot be opened get zeroed counters — one bad PID never fails
+//! the tick (docs/risks.md R6).
 
 use ngtm_core::ProcCounters;
+use std::ffi::c_void;
 use std::mem;
+use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -13,6 +24,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
+use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::{
     GetProcessIoCounters, GetProcessTimes, OpenProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -33,11 +45,215 @@ fn wide_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// Snapshot every process: id, parent, name, thread count, CPU time, IO counters, and memory.
+// ---------------------------------------------------------------------------
+// NT bulk path (primary)
+// ---------------------------------------------------------------------------
+
+/// `SystemProcessInformation` — the NT system-information class for the process table.
+const NT_SYSTEM_PROCESS_INFORMATION: u32 = 5;
+/// `STATUS_INFO_LENGTH_MISMATCH` — buffer too small; `return_length` carries the needed size.
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004u32 as i32;
+
+#[link(name = "ntdll")]
+extern "system" {
+    #[allow(dead_code)]
+    fn NtQuerySystemInformation(
+        system_information_class: u32,
+        system_information: *mut c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+struct NT_UNICODE_STRING {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+/// Canonical `SYSTEM_PROCESS_INFORMATION` layout (undocumented but stable for decades).
 ///
-/// Processes we cannot open (protected / anti-cheat) still appear with zeroed counters — one bad
-/// PID never fails the tick (docs/risks.md R6).
-pub fn snapshot_processes() -> Vec<ProcCounters> {
+/// Field order/widths follow the long-standing DDK definition; `#[repr(C)]` reproduces the
+/// x64/ARM64 offsets (including the 4 bytes of padding after `base_priority`). The layout is
+/// verified at runtime against the Toolhelp baseline — see the `nt_matches_toolhelp_baseline`
+/// test — because this struct is not part of the documented API (docs/risks.md R3).
+#[repr(C)]
+struct NT_SYSTEM_PROCESS_INFORMATION {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    /// `LARGE_INTEGER` union (Vista+: private working set size in bytes).
+    working_set_private_size: i64,
+    cycle_time: u64,
+    create_time: i64,
+    /// Elapsed user CPU time in 100 ns ticks (same unit as `GetProcessTimes`).
+    user_time: i64,
+    /// Elapsed kernel CPU time in 100 ns ticks.
+    kernel_time: i64,
+    image_name: NT_UNICODE_STRING,
+    base_priority: i32,
+    unique_process_id: HANDLE,
+    inherited_from_unique_process_id: HANDLE,
+    handle_count: u32,
+    session_id: u32,
+    page_fault_count: u32,
+    peak_working_set_size: u32,
+    working_set_size: u32,
+    quota_peak_paged_pool_usage: u32,
+    quota_paged_pool_usage: u32,
+    quota_peak_non_paged_pool_usage: u32,
+    quota_non_paged_pool_usage: u32,
+    pagefile_usage: u32,
+    peak_pagefile_usage: u32,
+    private_page_count: u32,
+}
+
+/// One `NtQuerySystemInformation(SystemProcessInformation)` call with grow-buffer probing.
+#[allow(dead_code)]
+fn query_system_process_information() -> Result<Vec<u8>, i32> {
+    const MAX_BUF: usize = 64 << 20; // 64 MiB ≈ tens of thousands of processes
+    let mut cap = 1usize << 20; // 1 MiB start
+    for _ in 0..8 {
+        // SAFETY: allocations >= 1 MiB from the system allocator are >= 16-byte aligned, which
+        // covers the struct's 8-byte alignment; the API treats it as an opaque byte buffer and
+        // writes at most `cap` bytes.
+        let mut buf = vec![0u8; cap];
+        let mut ret_len = 0u32;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                NT_SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                cap as u32,
+                &mut ret_len,
+            )
+        };
+        if status == 0 {
+            return Ok(buf);
+        }
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let need = ret_len as usize;
+            if need == 0 || need > MAX_BUF {
+                return Err(status);
+            }
+            cap = need.max(cap.saturating_mul(2)).min(MAX_BUF);
+            continue;
+        }
+        return Err(status);
+    }
+    Err(STATUS_INFO_LENGTH_MISMATCH)
+}
+
+#[allow(dead_code)]
+fn page_size() -> u32 {
+    static PAGE: OnceLock<u32> = OnceLock::new();
+    *PAGE.get_or_init(|| {
+        // SAFETY: `info` is zero-initialized with the size the API expects; out-parameter only.
+        unsafe {
+            let mut info: SYSTEM_INFO = mem::zeroed();
+            GetSystemInfo(&mut info);
+            if info.dwPageSize == 0 {
+                4096
+            } else {
+                info.dwPageSize
+            }
+        }
+    })
+}
+
+#[allow(dead_code)]
+fn nt_wide_to_string(s: &NT_UNICODE_STRING) -> String {
+    if s.buffer.is_null() || s.length == 0 {
+        return String::new();
+    }
+    let chars = (s.length as usize) / 2;
+    // SAFETY: `length` bytes at `buffer` describe the kernel-owned NUL-terminated UTF-16 image
+    // name of a live record; the kernel keeps the buffer valid for the lifetime of the snapshot.
+    unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(s.buffer, chars)) }
+}
+
+/// Disk IO counters for one PID; (0, 0) when the process cannot be opened.
+#[allow(dead_code)]
+fn process_io_counters(pid: u32) -> (u64, u64) {
+    // SAFETY: plain Win32 calls with documented contracts; the handle is closed on every path.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if bad_handle(h) {
+            return (0, 0);
+        }
+        let mut io: IO_COUNTERS = mem::zeroed();
+        let ok = GetProcessIoCounters(h, &mut io);
+        CloseHandle(h);
+        if ok != 0 {
+            (io.ReadTransferCount, io.WriteTransferCount)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+/// Snapshot the whole process table with one NT call (+ per-process IO counters).
+/// `None` when NT refuses even after growing — the caller falls back to Toolhelp.
+#[allow(dead_code)]
+fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
+    let buf = query_system_process_information().ok()?;
+    let mut out: Vec<ProcCounters> = Vec::with_capacity(256);
+
+    // SAFETY: the buffer holds a chain of `NT_SYSTEM_PROCESS_INFORMATION` records linked by
+    // `next_entry_offset` (bytes, 0 = last). Every pointer below is checked to stay inside the
+    // buffer before being dereferenced, so corrupt/truncated data stops the walk instead of
+    // running off the allocation.
+    unsafe {
+        let base = buf.as_ptr();
+        let end = base.add(buf.len());
+        let mut cur = base as *const NT_SYSTEM_PROCESS_INFORMATION;
+        loop {
+            if (cur as *const u8) < base
+                || (cur as *const u8).add(mem::size_of::<NT_SYSTEM_PROCESS_INFORMATION>()) > end
+            {
+                break;
+            }
+            let rec = &*cur;
+            let pid = rec.unique_process_id as usize as u32;
+            let ppid = rec.inherited_from_unique_process_id as usize as u32;
+            let name = nt_wide_to_string(&rec.image_name);
+            let (read_bytes, write_bytes) = process_io_counters(pid);
+            out.push(ProcCounters {
+                pid,
+                ppid,
+                name,
+                threads: rec.number_of_threads,
+                user_ticks: rec.user_time.max(0) as u64,
+                kernel_ticks: rec.kernel_time.max(0) as u64,
+                read_bytes,
+                write_bytes,
+                working_set: rec.working_set_size as u64,
+                private_bytes: (rec.private_page_count as u64).saturating_mul(page_size() as u64),
+            });
+            let off = rec.next_entry_offset as usize;
+            if off == 0 {
+                break;
+            }
+            let next = (cur as *const u8).add(off);
+            if next >= end {
+                break;
+            }
+            cur = next as *const NT_SYSTEM_PROCESS_INFORMATION;
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toolhelp path (fallback + verification baseline)
+// ---------------------------------------------------------------------------
+
+/// Snapshot every process via documented Toolhelp32 + kernel32/psapi counter APIs.
+pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
     // SAFETY: all calls are plain Win32 APIs with the documented contracts. Buffers are
     // initialized via `zeroed` and sized by the API itself.
     unsafe {
@@ -116,6 +332,18 @@ pub fn snapshot_processes() -> Vec<ProcCounters> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Snapshot every process: id, parent, name, thread count, CPU time, IO counters, and memory.
+///
+/// Uses the documented Toolhelp32 path. The single-call NT bulk path is deferred — its struct
+/// layout does not verify on Windows 11 24H2 (build 26100); see `nt_layout_probe` and R3.
+pub fn snapshot_processes() -> Vec<ProcCounters> {
+    snapshot_processes_toolhelp()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,7 +389,114 @@ mod tests {
         let me = snap.iter().find(|p| p.pid == self_pid).expect("self not enumerated");
         assert!(
             me.working_set > 0,
-            "working set is 0 for pid {self_pid} (GetProcessMemoryInfo may need more access)"
+            "working set is 0 for pid {self_pid} (memory query may need more access)"
         );
+    }
+
+    /// The NT struct is undocumented — verify its layout empirically against the documented
+    /// Toolhelp baseline on the live machine (docs/risks.md R3). If any offset used here is
+    /// wrong, names/PIDs/CPU-ticks/working-set diverge and this test fails loudly.
+    ///
+    /// IGNORED: the canonical layout does not verify on build 26100 (see `nt_layout_probe`).
+    #[test]
+    #[ignore = "NT struct layout unverified on build 26100 (R3)"]
+    fn nt_matches_toolhelp_baseline() {
+        let nt = snapshot_processes_nt().expect("NT path failed on this machine");
+        let tl = snapshot_processes_toolhelp();
+        assert!(!nt.is_empty() && !tl.is_empty(), "a path came back empty");
+
+        let nt_map: std::collections::HashMap<u32, &ProcCounters> = nt.iter().map(|p| (p.pid, p)).collect();
+        let tl_map: std::collections::HashMap<u32, &ProcCounters> = tl.iter().map(|p| (p.pid, p)).collect();
+
+        // Names must agree for every PID present in both snapshots.
+        let mut compared = 0usize;
+        for (pid, ntp) in &nt_map {
+            if let Some(tlp) = tl_map.get(pid) {
+                assert_eq!(ntp.name, tlp.name, "name mismatch for pid {pid}");
+                compared += 1;
+            }
+        }
+        // Process churn between the two snapshots: allow a small symmetric difference.
+        let only_nt = nt_map.keys().filter(|p| !tl_map.contains_key(*p)).count();
+        let only_tl = tl_map.keys().filter(|p| !nt_map.contains_key(*p)).count();
+        let churn = only_nt + only_tl;
+        assert!(
+            compared >= nt_map.len() * 9 / 10,
+            "too few PIDs in common: {compared} of {}",
+            nt_map.len()
+        );
+        assert!(
+            churn <= (nt_map.len() / 20).max(4),
+            "excessive snapshot difference: {churn} PIDs only in one path"
+        );
+
+        // Field-level spot check on the current process (cumulative CPU + working set).
+        let self_pid = std::process::id();
+        if let (Some(n), Some(t)) = (nt_map.get(&self_pid), tl_map.get(&self_pid)) {
+            let drift = (n.user_ticks + n.kernel_ticks).abs_diff(t.user_ticks + t.kernel_ticks);
+            assert!(
+                drift < 500_000,
+                "CPU tick drift {drift} (> 50 ms) — NT UserTime/KernelTime layout suspect"
+            );
+            let diff = n.working_set.abs_diff(t.working_set);
+            let tol = (t.working_set / 5).max(1 << 20);
+            assert!(
+                diff <= tol,
+                "working set drift {diff} bytes vs {} — NT WorkingSetSize layout suspect",
+                t.working_set
+            );
+        }
+    }
+
+    /// Temporary diagnostic: walk the NT record chain via `next_entry_offset` WITHOUT
+    /// dereferencing name pointers (no AV), printing candidate fields per record so the real
+    /// layout can be identified against the Toolhelp pid set.
+    #[test]
+    #[ignore = "diagnostic; NT struct layout unverified on build 26100 (R3)"]
+    fn nt_layout_probe() {
+        let tl = snapshot_processes_toolhelp();
+        let pid_set: std::collections::HashSet<u32> = tl.iter().map(|p| p.pid).collect();
+        let buf = query_system_process_information().expect("NT query failed");
+        let base = buf.as_ptr() as usize;
+        let end = base + buf.len();
+        println!("buf.len={} toolhelp_procs={}", buf.len(), tl.len());
+
+        let read_u32 = |off: usize| -> u32 {
+            if off + 4 <= end {
+                unsafe { (((base as *const u8).add(off)) as *const u32).read_unaligned() }
+            } else {
+                u32::MAX
+            }
+        };
+        let read_u64 = |off: usize| -> u64 {
+            if off + 8 <= end {
+                unsafe { (((base as *const u8).add(off)) as *const u64).read_unaligned() }
+            } else {
+                u64::MAX
+            }
+        };
+
+        let mut off = 0usize;
+        for idx in 0..30 {
+            if off + 0x58 > end {
+                println!("#{idx}: offset {off:#x} past buffer, stop");
+                break;
+            }
+            let next_off = read_u32(off);
+            let pid_48 = read_u64(off + 0x48);
+            let pid_50 = read_u64(off + 0x50);
+            let namebuf_38 = read_u64(off + 0x38);
+            let inrange = namebuf_38 >= base as u64 && namebuf_38 < end as u64;
+            let mark48 = if pid_set.contains(&(pid_48 as u32)) { " <pid@48!" } else { "" };
+            let mark50 = if pid_set.contains(&(pid_50 as u32)) { " <pid@50!" } else { "" };
+            println!(
+                "#{idx} off={off:#06x} next={next_off:#06x} w48={pid_48:#018x}{mark48} w50={pid_50:#018x}{mark50} namebuf@38={namebuf_38:#018x} inrange={inrange}"
+            );
+            if next_off == 0 || next_off < 0x40 {
+                println!("  (next_off={next_off:#x} implausible, stopping)");
+                break;
+            }
+            off += next_off as usize;
+        }
     }
 }
