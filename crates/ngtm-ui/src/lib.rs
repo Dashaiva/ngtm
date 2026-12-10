@@ -1,62 +1,22 @@
-//! ngtm-ui — design tokens and GPUI widgets (Phase 2).
+//! ngtm-ui — design tokens, widgets, and the NGTM window (Phase 2).
 //!
 //! Chunk 2.1: GPUI window bootstrap. Chunk 2.2a: [`tokens`] — the toolkit-agnostic design-token
-//! module (also the egui-fallback scaffolding the owner asked for). Widget kit lands in 2.2b.
+//! module (also the egui-fallback scaffolding the owner asked for). Chunk 2.2b/2.3: [`widgets`] +
+//! [`processes`] — the chrome kit and the Processes page fed by the background sampler.
 //!
 //! Layering rule: only `ngtm-ui` and `ngtm-app` touch GPUI. `ngtm-core`/`ngtm-platform` stay
 //! UI-free.
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod processes;
 pub mod tokens;
+pub mod widgets;
 
-/// Window bootstrap (chunk 2.1): opens the NGTM main window and runs the GPUI event loop until
-/// the window closes. Intentionally minimal — pages/tokens/widgets land in 2.2+.
+/// Open the NGTM main window (Processes page) and run the GPUI event loop until it closes.
 pub fn run() {
-    use gpui::{
-        App, Bounds, Context, SharedString, Window, WindowBounds, WindowOptions, div, prelude::*,
-        px, rgb, size,
-    };
+    use gpui::{prelude::*, App, Bounds, WindowBounds, WindowOptions, px, size};
     use gpui_platform::application;
-
-    let theme = tokens::Theme::dark();
-
-    struct Bootstrap {
-        version: SharedString,
-        theme: tokens::Theme,
-    }
-
-    impl Render for Bootstrap {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            let t = self.theme;
-            div()
-                .size_full()
-                .bg(rgb(t.window))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .items_center()
-                .gap_4()
-                .child(
-                    div()
-                        .text_size(px(tokens::type_scale::HERO_WORDMARK))
-                        .text_color(rgb(t.text))
-                        .child("NGTM"),
-                )
-                .child(
-                    div()
-                        .text_size(px(tokens::type_scale::BODY))
-                        .text_color(rgb(t.text_secondary))
-                        .child("Next Gen Task Manager — window bootstrap OK"),
-                )
-                .child(
-                    div()
-                        .text_size(px(tokens::type_scale::CAPTION))
-                        .text_color(rgb(t.text_tertiary))
-                        .child(format!("v{}", self.version)),
-                )
-        }
-    }
 
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(
@@ -69,7 +29,12 @@ pub fn run() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            move |_, cx| cx.new(move |_| Bootstrap { version: VERSION.into(), theme }),
+            |window, cx| {
+                let view = cx.new(|cx| processes::ProcessesView::new(cx));
+                let weak = view.downgrade();
+                processes::schedule_frame_pump(window, weak);
+                view
+            },
         )
         .detach_and_log_err(cx);
         cx.activate(true);

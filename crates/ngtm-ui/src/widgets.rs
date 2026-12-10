@@ -1,0 +1,115 @@
+//! Reusable window chrome widgets (chunk 2.2b), all routed through [`crate::tokens`].
+//!
+//! Pure builders: they take theme/state-in and return elements. No data logic lives here —
+//! views compose these with their own state. Keep them thin (egui-pivot scaffolding rule).
+
+use gpui::{div, IntoElement, prelude::*, px, rgb};
+
+use crate::tokens::{self, Theme};
+
+/// Sidebar width in px.
+pub const SIDEBAR_W: f32 = 200.0;
+/// Status-bar height in px.
+pub const STATUS_H: f32 = 26.0;
+/// Top-bar height in px.
+pub const TOPBAR_H: f32 = 48.0;
+
+/// Navigation sections (Task Manager parity order). Only entries flagged `ready` render as
+/// active pages for now; the rest show a placeholder until their chunk lands.
+pub const NAV_ITEMS: [(&str, bool); 6] = [
+    ("Processes", true),
+    ("Performance", false),
+    ("Startup", false),
+    ("Services", false),
+    ("Details", false),
+    ("Users", false),
+];
+
+/// Top bar with the signature centered pill search. `query` is the current text; the view owns
+/// focus + key capture (the pill is display-only here).
+pub fn top_bar(theme: Theme, query: &str, has_focus: bool) -> impl IntoElement {
+    let placeholder = query.is_empty() && !has_focus;
+    div()
+        .h(px(TOPBAR_H))
+        .bg(rgb(theme.window))
+        .border_b_1()
+        .border_color(rgb(theme.line))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(360.0))
+                .h(px(tokens::heights::CTRL_MD))
+                .px(px(tokens::spacing::S16))
+                .rounded(px(tokens::radii::FULL))
+                .bg(rgb(theme.card))
+                .border_1()
+                .border_color(rgb(if has_focus { theme.accent } else { theme.line }))
+                .flex()
+                .items_center()
+                .text_size(px(tokens::type_scale::BODY))
+                .text_color(rgb(if placeholder { theme.text_tertiary } else { theme.text }))
+                .child(if placeholder {
+                    "Search processes…".to_string()
+                } else {
+                    query.to_string()
+                }),
+        )
+}
+
+/// One column-header row above the process list.
+pub fn column_header(theme: Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .h(px(tokens::heights::CTRL_XS))
+        .px(px(tokens::spacing::S12))
+        .text_size(px(tokens::type_scale::CAPTION))
+        .text_color(rgb(theme.text_tertiary))
+        .child(div().flex_1().child("Name"))
+        .child(div().w(px(64.0)).text_right().child("PID"))
+        .child(div().w(px(64.0)).text_right().child("CPU"))
+        .child(div().w(px(80.0)).text_right().child("Mem"))
+}
+
+/// Bottom status bar: left-aligned summary text, right-aligned tick info.
+pub fn status_bar(theme: Theme, left: &str, right: &str) -> impl IntoElement {
+    div()
+        .h(px(STATUS_H))
+        .bg(rgb(theme.window))
+        .border_t_1()
+        .border_color(rgb(theme.line))
+        .px(px(tokens::spacing::S12))
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_size(px(tokens::type_scale::CAPTION))
+        .text_color(rgb(theme.text_tertiary))
+        .child(div().child(left.to_string()))
+        .child(div().child(right.to_string()))
+}
+
+/// Placeholder page for nav sections whose chunk hasn't landed yet.
+pub fn placeholder_page(theme: Theme, label: &str, when: &str) -> impl IntoElement {
+    div()
+        .size_full()
+        .bg(rgb(theme.sheet))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .child(
+            div()
+                .text_size(px(tokens::type_scale::PAGE_TITLE))
+                .text_color(rgb(theme.text))
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(tokens::type_scale::BODY))
+                .text_color(rgb(theme.text_secondary))
+                .child(format!("Lands in {when}")),
+        )
+}

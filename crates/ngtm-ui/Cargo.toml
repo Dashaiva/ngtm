@@ -9,3 +9,5 @@ publish = false
 [dependencies]
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
+ngtm-core = { workspace = true }
+ngtm-platform = { workspace = true }
