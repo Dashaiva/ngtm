@@ -23,15 +23,20 @@ recorded here before moving on.
   `SYSTEM_PROCESS_INFORMATION` layout does not verify on Win11 24H2 (build 26100); the chain-walk
   probe shows implausible strides. Code kept in `windows.rs` (tests `#[ignore]`d, commit `272356a`)
   pending a verified 26100 layout. Toolhelp stays primary (~3.6 ms/tick). — lead
-- ⬜ **1.3** System-wide counters: total CPU, memory (`GlobalMemoryStatusEx`), system disk, network
-  (`GetIfTable2`/ifman). — lead
-- ⬜ **1.4** Sampler thread: adaptive tick (1 Hz visible / 5–10 s hidden), bounded ring-buffer
-  history, process-tree model + Apps-vs-Background grouping (visible-window association). — lead
+- ✅ **1.3** System-wide counters: total CPU (`GetSystemTimes`), memory (`GlobalMemoryStatusEx`),
+  network (`GetIfTable2` octets). **17 tests green**; live: CPU 10%, MEM 89%, NET rx/tx working.
+  System disk deferred to the sampler (sums per-process IO). (`1ddf8b1`) — lead
+- ✅ **1.4a** Process tree + Apps-vs-Background grouping: `process_tree`/`group_processes` in core
+  (cycle-safe DFS, name-sorted siblings), `visible_pids()` via EnumWindows, `--tree` CLI.
+  **23 tests green**; live: 12 apps / 213 background, tick cost unchanged (EnumWindows ~free).
+  (`48e43ee`) — lead
+- ⬜ **1.4b** Sampler thread: adaptive tick (1 Hz visible / 5–10 s hidden), bounded ring-buffer
+  history, system disk = sum of per-process IO. — lead
 - ✅ **1.5a** **Services** enumerator + control (SCM): `list_services`/`start_service`/
   `stop_service` with state-poll outcomes. **713 services in <100 ms; 12 tests green.**
   (`b72d0ae`, worker `f88dde48`) — worker
-- ⬜ **1.5b** **Startup apps** (Run keys + Startup folders + StartupApproved state; Task Scheduler
-  deferred). — worker (reuse session)
+- 🔄 **1.5b** **Startup apps** (Run keys + Startup folders + StartupApproved state; Task Scheduler
+  deferred). — worker (reuse session, run `75c249da`)
 - ⬜ **1.5c** **Users/sessions** (`WTSEnumerateSessionsEx`; needs per-process session id — likely via
   1.1b's NT struct). — worker (reuse session)
 
@@ -64,16 +69,16 @@ recorded here before moving on.
 
 ## Current focus
 
-1.1b (NT bulk) is **blocked** on a build-26100-verified struct (see R3); Toolhelp stays primary.
-Lead proceeds with **1.3** (system-wide counters) and **1.4** (sampler thread + process tree), then
-the Phase 2 UI. Worker chunk **1.5b** (startup apps) queued — reuse session `f88dde48` via
-`sessions_send` at a clean separation point.
+1.1–1.3 done + **1.4a** (tree + grouping, `48e43ee`). NT bulk 1.1b **blocked** (R3; Toolhelp primary).
+In flight: **1.4b** sampler thread (lead, after 1.5b lands) and worker **1.5b** startup apps
+(reuse `f88dde48`). Then the **Phase 2 UI** (GPUI window + Arke-style tokens).
 
 ## Worker log (running)
 
 | Chunk | Session / run | Status | Commit |
 |-------|---------------|--------|--------|
 | 1.5a services | `f88dde48` | ✅ reviewed + committed | `b72d0ae` |
+| 1.5b startup apps | `f88dde48` / run `75c249da` | 🔄 building | — |
 
 ## Worker policy
 

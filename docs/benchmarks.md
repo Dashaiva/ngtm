@@ -41,3 +41,8 @@
 | 1.5a | 2026-12-10 | list_services() incl. per-service start-type query (713 services) | < 100 ms | ✅; cache/lazy start-types if it ever matters |
 | 1.1b | 2026-12-10 | NT bulk enumeration (NtQuerySystemInformation) | **BLOCKED** | canonical struct invalid on build 26100; chain-walk strides implausible (`272356a`, gated) |
 | 1.1b | 2026-12-10 | tick cost p50 / p99 (224 procs, Toolhelp, post-revert) | 3.60 ms / 3.96 ms | documented-API baseline; NT (<2 ms) pending a verified 26100 layout |
+| 1.3 | 2026-12-10 | tests (core+platform+ui) | 17 passed, 2 ignored | ✅ |
+| 1.3 | 2026-12-10 | system counters live (GetSystemTimes/GlobalMemoryStatusEx/GetIfTable2) | CPU 10%, MEM 89%, NET rx/tx Mbps | ✅ sane |
+| 1.4a | 2026-12-10 | tests (core+platform+ui) | 23 passed, 2 ignored | ✅ |
+| 1.4a | 2026-12-10 | tick cost p50 / p99 (225 procs, +EnumWindows visibility) | 3.52 ms / 3.91 ms | visibility pass ~free |
+| 1.4a | 2026-12-10 | live `--tree` | 12 apps / 213 background, nested tree correct | ✅ |
