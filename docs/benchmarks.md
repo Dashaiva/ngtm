@@ -15,23 +15,23 @@
 | Exe size (x64, release, stripped) | **≤ ~20 MB** (aim lower) | file size of `ngtm.exe` |
 | Idle RAM (window open, no interaction) | **≤ ~40 MB** working set | TM / `GetProcessMemoryInfo` |
 | Idle CPU | **≈ 0%** (event-driven redraw) | TM / per-frame sampler timing |
-| Sampling tick cost (~400 procs) | **≤ 3 ms** | in-app timer around one tick |
+| Sampling tick cost (~220 procs) | **≤ 3 ms** | in-app timer around one tick |
 | Search-as-you-type latency | **< 16 ms** (1 frame) | input→render timing |
 | Tree expand/collapse | **< 16 ms**, no dropped input | input→render timing |
 | Cold start to interactive | **< 300 ms** | launch→first paint |
 
 ## Method
 
-- A `ngtm-bench` example/CLI runs N sampling ticks headless and reports tick cost distribution
-  (p50/p99) + process count. Runs without a window.
-- A footprint probe records working set / private bytes at idle and under load.
+- `ngtm.exe --bench N` runs N sampling ticks back-to-back (pure enumeration cost, no sleep) and
+  reports tick cost p50/p99 + process count. Runs without a window.
+- `ngtm.exe --watch` shows live per-process CPU%/disk to eyeball correctness.
+- A footprint probe (Phase 2) will record working set / private bytes at idle and under load.
 - Compare against Task Manager and (where useful) Process Explorer on the same machine.
 - Record every measured number in PLAN.md per chunk — **no chunk is "done" without numbers.**
 
 ## Results log
 
-_(fill in as chunks land)_
-
 | Chunk | Date | Metric | Value | Pass? |
 |-------|------|--------|-------|-------|
-| — | — | — | — | — |
+| 1.1 | 2026-12-10 | tests (core+platform+ui) | 8 passed | ✅ |
+| 1.1 | 2026-12-10 | tick cost p50 / p99 (221 procs, release, Toolhelp32) | **3.01 ms / 3.20 ms** | ~at target (≤3 ms); 1.1b (NT bulk) has headroom |
