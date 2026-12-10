@@ -2,13 +2,14 @@
 
 ## Current state (2026-12-11)
 
-- **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 window bootstrap done**.
+- **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
+  done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
 - **Commits:** `1aeb7ad` (docs) · `faf8596` (scaffold + 1.1 spike) · `078659e` (docs) ·
   `e34b173` (1.2 memory column) · `b72d0ae` (1.5a services, worker) · `f86f7f5` (docs) ·
   `272356a` (1.1b NT spike, gated off) · `3fa5129` (docs) · `1ddf8b1` (1.3 system counters) ·
   `48e43ee` (1.4a tree + grouping) · `2ef9f22` (docs) · `8dd20fc` (1.5b startup apps, worker) ·
   `25975f1` (1.4b sampler) · `a8ff6b4` (docs) · `13dd68a` (1.5c sessions, worker) · `db924e2`
-  (docs) · **2.1 commit (GPUI bootstrap + footprint gate)**.
+  (docs) · `d380007` (2.1 bootstrap + footprint gate) · `6016302` (2.2a tokens).
 - **Builds/tests:** `cargo test` → **33 passed, 2 ignored** (15 core, 17 platform, 1 ui). Release bench
   (220–225 procs, Toolhelp + EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session
   lookups are on-demand (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in 1.5c review).
@@ -34,18 +35,22 @@
   windows-sys 0.61).
 - **Worker:** all Phase 1 chunks done (1.5a/1.5b/1.5c). Session `f88dde48` reusable via
   `sessions_send`; no chunks queued.
+- **egui contingency scaffolding (owner ask, 2026-12-10):** what carries over to a pivot —
+  `ngtm-core` (all data math, zero UI deps), `ngtm-platform` (all Win32 enumeration, zero UI deps),
+  `ngtm-ui/src/tokens.rs` (plain u32 colors + f32 sizes; gpui `rgb()`/`px()` and egui `Color32`/`
+  fe` map 1:1), and every data model (`ProcCounters`, `HistorySample`, `ServiceInfo`,
+  `StartupApp`, `SessionInfo`). What would be rebuilt — only `ngtm-ui` widgets/views + `ngtm-app`
+  wiring. Keep widgets thin and token-routed so the rebuild stays cheap; never put UI logic in
+  core/platform.
 
 ## Next task (exact, in order)
 
-1. **2.2 Design tokens + base widgets** (lead): Rust token module from docs/design-tokens.md
-   (palette light+dark, spacing, radii, control heights, type roles — no literals outside it);
-   sidebar + row + status-bar widgets; window title + Mica/Acrylic (`window_background`) study.
-   **If the owner redirects to egui on footprint (R9), stop and re-plan 2.2+ first.**
-2. **2.3 Processes page** (lead): virtualized tree list from `group_processes()` + Sampler frames;
-   columns CPU/Mem/Disk; search; status bar.
-3. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
+1. **2.2b Base widgets** (lead, now): GPUI widget kit routed through `tokens` — sidebar nav,
+   list rows (density variants), buttons, custom rounded context menu, dialog, status bar.
+   Then 2.3 Processes page (virtualized tree from `group_processes()` + Sampler frames).
+2. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
    (commit `272356a`, tests `#[ignore]`d). Do NOT hand-lay-out blind (R3).
-4. No worker chunks queued; Phase 1 data is complete.
+3. No worker chunks queued; Phase 1 data is complete.
 
 ## Gotchas (learned this session)
 
