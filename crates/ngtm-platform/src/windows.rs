@@ -18,6 +18,9 @@ use std::ffi::c_void;
 use std::mem;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -232,6 +235,7 @@ fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
                 write_bytes,
                 working_set: rec.working_set_size as u64,
                 private_bytes: (rec.private_page_count as u64).saturating_mul(page_size() as u64),
+                visible: false, // NT path is gated off; Toolhelp fills window visibility.
             });
             let off = rec.next_entry_offset as usize;
             if off == 0 {
@@ -323,6 +327,7 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
                     write_bytes,
                     working_set,
                     private_bytes,
+                    visible: false, // filled by snapshot_processes from the EnumWindows pass
                 });
 
                 if Process32NextW(snap, &mut pe) == 0 {
@@ -340,12 +345,52 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/// Snapshot every process: id, parent, name, thread count, CPU time, IO counters, and memory.
+/// Snapshot every process: id, parent, name, thread count, CPU time, IO counters, memory, and
+/// window visibility.
 ///
-/// Uses the documented Toolhelp32 path. The single-call NT bulk path is deferred — its struct
-/// layout does not verify on Windows 11 24H2 (build 26100); see `nt_layout_probe` and R3.
+/// Uses the documented Toolhelp32 path plus one `EnumWindows` pass for the Apps/Background
+/// grouping. The single-call NT bulk path is deferred — its struct layout does not verify on
+/// Windows 11 24H2 (build 26100); see `nt_layout_probe` and R3.
 pub fn snapshot_processes() -> Vec<ProcCounters> {
-    snapshot_processes_toolhelp()
+    let visible = visible_pids();
+    let mut out = snapshot_processes_toolhelp();
+    for p in &mut out {
+        p.visible = visible.contains(&p.pid);
+    }
+    out
+}
+
+/// `EnumWindows` callback: collect the pid of every window that reports itself visible.
+///
+/// # Safety
+/// `lparam` is a `*mut HashSet<u32>` cast to `LPARAM` by `visible_pids`.
+unsafe extern "system" fn collect_visible_window(hwnd: HANDLE, lparam: isize) -> i32 {
+    let set = &mut *(lparam as *mut std::collections::HashSet<u32>);
+    if IsWindowVisible(hwnd) != 0 {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            set.insert(pid);
+        }
+    }
+    1 // keep enumerating
+}
+
+/// Pids owning at least one visible top-level window (the Task Manager "Apps" set).
+///
+/// One cheap `EnumWindows` pass (~sub-millisecond). DWM-cloaked UWP windows are not filtered
+/// out yet; a false "Apps" member is cosmetic, never a crash.
+pub fn visible_pids() -> std::collections::HashSet<u32> {
+    let mut set = std::collections::HashSet::new();
+    // SAFETY: the callback only writes through the `lparam` pointer we pass here; `EnumWindows`
+    // invokes it synchronously on this thread before returning.
+    unsafe {
+        EnumWindows(
+            Some(collect_visible_window),
+            &mut set as *mut std::collections::HashSet<u32> as isize,
+        );
+    }
+    set
 }
 
 /// Sample system-wide counters: CPU times, physical memory, and network octets.
@@ -460,6 +505,30 @@ mod tests {
         assert!((0.0..=100.0).contains(&s.cpu_pct), "cpu_pct {} out of range", s.cpu_pct);
         assert!(s.mem_total_bytes > 0);
         assert!(s.net_rx_mbps >= 0.0 && s.net_tx_mbps >= 0.0);
+    }
+
+    #[test]
+    fn visible_pids_are_real_processes() {
+        let snap = snapshot_processes();
+        let vis = visible_pids();
+        // On an interactive desktop at least one window exists; every visible pid must be in
+        // the process table (a window for a dead pid would mean stale data).
+        let pids: std::collections::HashSet<u32> = snap.iter().map(|p| p.pid).collect();
+        for pid in &vis {
+            assert!(pids.contains(pid), "visible pid {pid} missing from snapshot");
+        }
+        // The `visible` flag on the snapshot must agree with the standalone pass.
+        assert_eq!(snap.iter().filter(|p| p.visible).count(), vis.len().min(snap.len()));
+    }
+
+    #[test]
+    fn tree_covers_every_process_exactly_once() {
+        let snap = snapshot_processes();
+        let tree = ngtm_core::process_tree(&snap);
+        assert_eq!(tree.len(), snap.len(), "tree must not drop or duplicate processes");
+        // Roots exist and depths are sane.
+        assert!(tree.iter().any(|r| r.depth == 0), "no root in tree");
+        assert!(tree.iter().all(|r| r.depth < 32), "implausible depth");
     }
 
     /// The NT struct is undocumented — verify its layout empirically against the documented

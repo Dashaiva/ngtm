@@ -3,9 +3,11 @@
 //! Pure logic and data types only: no UI, no OS calls. The platform layer fills in raw counters;
 //! this crate turns them into rates. Everything here is headless-testable.
 
+use std::collections::{HashMap, HashSet};
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// A point-in-time raw counter snapshot for one process.
+/// A point-in-time raw snapshot for one process (counters + window state).
 ///
 /// Time fields are in 100 ns ticks (the Windows FILETIME unit). Byte fields are cumulative
 /// counters or instantaneous sizes; rates come from differencing two snapshots.
@@ -23,6 +25,8 @@ pub struct ProcCounters {
     pub working_set: u64,
     /// Private bytes in bytes.
     pub private_bytes: u64,
+    /// True when the process owns at least one visible top-level window (the "Apps" grouping).
+    pub visible: bool,
 }
 
 impl ProcCounters {
@@ -125,9 +129,197 @@ pub fn system_stats(prev: &SystemCounters, cur: &SystemCounters, wall_ns: u64) -
     s
 }
 
+// ---------------------------------------------------------------------------
+// Process tree + Apps/Background grouping (chunk 1.4a)
+// ---------------------------------------------------------------------------
+
+/// One row of a flattened process tree: the process and its nesting depth (0 = root).
+#[derive(Debug, Clone, Copy)]
+pub struct TreeRow<'a> {
+    pub proc: &'a ProcCounters,
+    pub depth: usize,
+}
+
+/// Processes split the way Task Manager does: **Apps** (own a visible window, shown as a tree)
+/// and **Background** (everything else, flat, sorted by name).
+#[derive(Debug)]
+pub struct ProcessGroups<'a> {
+    pub apps: Vec<TreeRow<'a>>,
+    pub background: Vec<&'a ProcCounters>,
+}
+
+/// Depth-first flattening over a subset of `procs`, restricted to the given indices.
+///
+/// Roots are subset members whose parent is *not* in the subset (covers pid 0, gone parents,
+/// and the Apps-vs-Background boundary). Children are visited in (name, pid) order. A visited
+/// set makes parent cycles safe: a repeated node is simply not re-emitted.
+fn tree_over_subset(procs: &[ProcCounters], subset: &[usize]) -> Vec<(usize, usize)> {
+    if subset.is_empty() {
+        return Vec::new();
+    }
+    let subset_pids: HashSet<u32> = subset.iter().map(|&i| procs[i].pid).collect();
+    let mut children: HashMap<u32, Vec<usize>> = HashMap::with_capacity(subset.len());
+    for &i in subset {
+        children.entry(procs[i].ppid).or_default().push(i);
+    }
+    for v in children.values_mut() {
+        v.sort_by(|&a, &b| {
+            procs[a]
+                .name
+                .to_lowercase()
+                .cmp(&procs[b].name.to_lowercase())
+                .then(procs[a].pid.cmp(&procs[b].pid))
+        });
+    }
+
+    let mut roots: Vec<usize> = subset
+        .iter()
+        .copied()
+        .filter(|&i| !subset_pids.contains(&procs[i].ppid) || procs[i].ppid == procs[i].pid)
+        .collect();
+    roots.sort_by(|&a, &b| {
+        procs[a]
+            .name
+            .to_lowercase()
+            .cmp(&procs[b].name.to_lowercase())
+            .then(procs[a].pid.cmp(&procs[b].pid))
+    });
+
+    // Explicit stack (reverse-pushed to keep pre-order) — no recursion-depth worry on deep chains.
+    let mut stack: Vec<(usize, usize)> =
+        roots.into_iter().rev().map(|i| (i, 0)).collect();
+    let mut out = Vec::with_capacity(subset.len());
+    let mut visited = vec![false; procs.len()];
+    while let Some((i, depth)) = stack.pop() {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        out.push((i, depth));
+        if let Some(kids) = children.get(&procs[i].pid) {
+            for &k in kids.iter().rev() {
+                stack.push((k, depth + 1));
+            }
+        }
+    }
+
+    // Pure cycles (no root exists): seed each remaining member as a depth-0 root so nothing is
+    // dropped. Nesting inside the cycle is best-effort.
+    let mut leftover: Vec<usize> = subset.iter().copied().filter(|&i| !visited[i]).collect();
+    leftover.sort_by(|&a, &b| {
+        procs[a]
+            .name
+            .to_lowercase()
+            .cmp(&procs[b].name.to_lowercase())
+            .then(procs[a].pid.cmp(&procs[b].pid))
+    });
+    for seed in leftover {
+        if visited[seed] {
+            continue;
+        }
+        stack.push((seed, 0));
+        while let Some((i, depth)) = stack.pop() {
+            if visited[i] {
+                continue;
+            }
+            visited[i] = true;
+            out.push((i, depth));
+            if let Some(kids) = children.get(&procs[i].pid) {
+                for &k in kids.iter().rev() {
+                    stack.push((k, depth + 1));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Flatten the whole process table into a depth-first tree (Task Manager "Details" style).
+///
+/// Roots are processes whose parent is absent from the table (e.g. pid 0 / System Idle, or a
+/// parent that exited between snapshots).
+pub fn process_tree(procs: &[ProcCounters]) -> Vec<TreeRow<'_>> {
+    let subset: Vec<usize> = (0..procs.len()).collect();
+    tree_over_subset(procs, &subset)
+        .into_iter()
+        .map(|(i, depth)| TreeRow { proc: &procs[i], depth })
+        .collect()
+}
+
+/// Split processes into Apps (visible-window, tree-flattened among themselves) and
+/// Background (flat, name-sorted). An app whose parent is a background process becomes an
+/// app-tree root — matching Task Manager's Processes tab.
+pub fn group_processes(procs: &[ProcCounters]) -> ProcessGroups<'_> {
+    let apps_idx: Vec<usize> =
+        procs.iter().enumerate().filter(|(_, p)| p.visible).map(|(i, _)| i).collect();
+    let apps = tree_over_subset(procs, &apps_idx)
+        .into_iter()
+        .map(|(i, depth)| TreeRow { proc: &procs[i], depth })
+        .collect();
+    let mut background: Vec<&ProcCounters> =
+        procs.iter().filter(|p| !p.visible).collect();
+    background.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.pid.cmp(&b.pid))
+    });
+    ProcessGroups { apps, background }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn proc(pid: u32, ppid: u32, name: &str, visible: bool) -> ProcCounters {
+        ProcCounters { pid, ppid, name: name.to_string(), visible, ..Default::default() }
+    }
+
+    #[test]
+    fn tree_depths_and_sibling_order() {
+        // root(a) -> child(c), root(b); c -> grandchild(d). Children sort by name.
+        let procs = vec![
+            proc(1, 0, "b.exe", false),
+            proc(2, 0, "a.exe", false),
+            proc(3, 2, "c.exe", false),
+            proc(4, 3, "d.exe", false),
+        ];
+        let tree = process_tree(&procs);
+        let order: Vec<(&str, usize)> = tree.iter().map(|r| (r.proc.name.as_str(), r.depth)).collect();
+        assert_eq!(order, vec![("a.exe", 0), ("c.exe", 1), ("d.exe", 2), ("b.exe", 0)]);
+    }
+
+    #[test]
+    fn tree_orphans_become_roots() {
+        // Parent 99 is gone: its child must still appear, at depth 0.
+        let procs = vec![proc(10, 99, "orphan.exe", false), proc(11, 0, "root.exe", false)];
+        let tree = process_tree(&procs);
+        assert_eq!(tree.len(), 2);
+        assert!(tree.iter().all(|r| r.depth == 0), "orphans/roots must be depth 0");
+    }
+
+    #[test]
+    fn tree_survives_cycles() {
+        // 20 -> 21 -> 22 -> 20 (cycle). Nothing may panic or loop; every proc appears once.
+        let procs = vec![proc(20, 22, "x.exe", false), proc(21, 20, "y.exe", false), proc(22, 21, "z.exe", false)];
+        let tree = process_tree(&procs);
+        assert_eq!(tree.len(), 3, "cycle must not drop or duplicate rows");
+    }
+
+    #[test]
+    fn grouping_splits_apps_from_background() {
+        let procs = vec![
+            proc(1, 0, "app.exe", true),
+            proc(2, 1, "app-child.exe", true),
+            proc(3, 0, "svc.exe", false),
+        ];
+        let g = group_processes(&procs);
+        assert_eq!(g.apps.len(), 2);
+        assert_eq!(g.background.len(), 1);
+        assert_eq!(g.background[0].name, "svc.exe");
+        // The visible child's parent is visible too, so it nests at depth 1.
+        assert_eq!(g.apps[1].depth, 1);
+    }
 
     #[test]
     fn cpu_pct_single_core_half() {

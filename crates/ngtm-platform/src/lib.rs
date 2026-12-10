@@ -7,7 +7,7 @@
 pub mod windows;
 
 #[cfg(windows)]
-pub use windows::{sample_system, snapshot_processes};
+pub use windows::{sample_system, snapshot_processes, visible_pids};
 
 #[cfg(windows)]
 pub mod services;

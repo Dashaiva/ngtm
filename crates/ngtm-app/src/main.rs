@@ -1,7 +1,11 @@
-//! ngtm-app — the application. For the sampling spike (chunk 1.1/1.2) this is a headless CLI that
+//! ngtm-app — the application. For the sampling spike (chunks 1.1–1.4) this is a headless CLI that
 //! exercises the platform enumerator and the core delta math. The GPUI window lands in Phase 2.
+//!
+//! Modes: `--list` (default), `--watch [ms]`, `--bench [n]`, `--sys [ms]`, `--tree`.
 
-use ngtm_core::{cpu_pct, disk_mbps, system_stats, ProcCounters, SystemCounters};
+use ngtm_core::{
+    cpu_pct, disk_mbps, group_processes, system_stats, ProcCounters, SystemCounters,
+};
 use ngtm_platform::{sample_system, snapshot_processes};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -22,6 +26,7 @@ fn main() {
             let interval = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
             sys_watch(interval);
         }
+        "--tree" => tree(),
         _ => list(),
     }
 }
@@ -138,6 +143,44 @@ fn sys_watch(interval_ms: u64) {
         prev = Some((t, cur));
         std::thread::sleep(Duration::from_millis(interval_ms));
     }
+}
+
+/// Tree view: Apps (visible-window processes, nested) then Background processes (flat).
+fn tree() {
+    let snap = snapshot_processes();
+    let g = group_processes(&snap);
+
+    let apps_mem: f64 = g.apps.iter().map(|r| r.proc.mem_mib()).sum();
+    let bg_mem: f64 = g.background.iter().map(|p| p.mem_mib()).sum();
+
+    println!("== Apps ({}) ==", g.apps.len());
+    for row in &g.apps {
+        let indent = "  ".repeat(row.depth);
+        println!(
+            "{indent}{} {} {:>8.1}M",
+            truncate(&row.proc.name, 44),
+            row.proc.pid,
+            row.proc.mem_mib()
+        );
+    }
+    println!("   subtotal {apps_mem:.0} MiB");
+
+    println!();
+    println!("== Background processes ({}) ==", g.background.len());
+    for p in g.background.iter().take(40) {
+        println!("{} {} {:>8.1}M", truncate(&p.name, 44), p.pid, p.mem_mib());
+    }
+    if g.background.len() > 40 {
+        println!("   … {} more", g.background.len() - 40);
+    }
+    println!("   subtotal {bg_mem:.0} MiB");
+
+    println!(
+        "-- {} processes: {} apps, {} background --",
+        snap.len(),
+        g.apps.len(),
+        g.background.len()
+    );
 }
 
 fn truncate(s: &str, max: usize) -> String {
