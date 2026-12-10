@@ -1,8 +1,15 @@
-//! ngtm-app — the application. For the sampling spike (chunks 1.1–1.4) this is a headless CLI that
-//! exercises the platform enumerator and the core delta math. The GPUI window lands in Phase 2.
+//! ngtm-app — the application entry point.
 //!
-//! Modes: `--list` (default), `--watch [ms]`, `--bench [n]`, `--sys [ms]`, `--tree`, `--hist [n]`,
-//! `--ui` (GPUI window, chunk 2.1+).
+//! Launch behaviour:
+//! - **No args (double-click / Start menu): opens the GPUI window.** No console flashes —
+//!   the exe is built with the `windows` subsystem (see attribute below).
+//! - `--list`, `--watch [ms]`, `--bench [n]`, `--sys [ms]`, `--tree`, `--hist [n]`: headless CLI
+//!   modes for diagnostics. They still work from a terminal (stdout is inherited); with no
+//!   console attached their output simply goes nowhere.
+
+// No console window when launched from Explorer. CLI modes still print when run from a real
+// terminal (the child inherits the console handle).
+#![windows_subsystem = "windows"]
 
 use ngtm_core::{
     cpu_pct, disk_mbps, group_processes, system_stats, ProcCounters, SystemCounters,
@@ -13,7 +20,8 @@ use std::time::{Duration, Instant};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("--list");
+    // No args => desktop launch => the UI. CLI modes are explicit.
+    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("--ui");
     match mode {
         "--bench" => {
             let n = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(50);
