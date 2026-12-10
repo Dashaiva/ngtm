@@ -7,7 +7,7 @@
 pub mod windows;
 
 #[cfg(windows)]
-pub use windows::{sample_system, snapshot_processes, visible_pids};
+pub use windows::{sample_system, session_of_pid, snapshot_processes, visible_pids};
 
 #[cfg(windows)]
 pub mod services;
@@ -19,3 +19,6 @@ pub use sampler::{SampleFrame, Sampler};
 
 #[cfg(windows)]
 pub mod startup;
+
+#[cfg(windows)]
+pub mod users;

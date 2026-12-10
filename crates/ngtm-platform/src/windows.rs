@@ -376,6 +376,22 @@ unsafe extern "system" fn collect_visible_window(hwnd: HANDLE, lparam: isize) ->
     1 // keep enumerating
 }
 
+/// Session id owning a process (`ProcessIdToSessionId`); 0 when the lookup fails.
+///
+/// Deliberately on-demand rather than per-tick: ~225 handle-less lookups cost ~0.5 ms/tick,
+/// which matters against the ≤3 ms budget. The Users page resolves sessions for the rows it
+/// displays instead. (Chunk 1.5c review.)
+pub fn session_of_pid(pid: u32) -> u32 {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut sid = 0u32;
+    // SAFETY: documented kernel32 call; out parameter valid; failure degrades to 0 (R6).
+    if unsafe { ProcessIdToSessionId(pid, &mut sid) } == 0 {
+        0
+    } else {
+        sid
+    }
+}
+
 /// Pids owning at least one visible top-level window (the Task Manager "Apps" set).
 ///
 /// One cheap `EnumWindows` pass (~sub-millisecond). DWM-cloaked UWP windows are not filtered
