@@ -48,3 +48,6 @@
 | 1.4a | 2026-12-10 | live `--tree` | 12 apps / 213 background, nested tree correct | ✅ |
 | 1.4b | 2026-12-10 | tests (core+platform+ui) | 31 passed, 2 ignored | ✅ |
 | 1.4b | 2026-12-10 | live `--hist` (sampler, 100ms tick) | CPU 6–13%, MEM 89.3%, disk ~33–42 MiB/s | ✅ sane |
+| 2.1 | 2026-12-11 | footprint gate: release exe size | 9.7 MB (target ≤ ~20 MB) | ✅ |
+| 2.1 | 2026-12-11 | footprint gate: idle GUI process | WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles; bare gpui spike identical → framework baseline | ✗ vs ≤40 MB internal target (R9) |
+| 2.1 | 2026-12-11 | single-instance gate | 2nd launch exits 0 with message; 1st stays alive | ✅ |

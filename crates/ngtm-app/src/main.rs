@@ -1,7 +1,8 @@
 //! ngtm-app — the application. For the sampling spike (chunks 1.1–1.4) this is a headless CLI that
 //! exercises the platform enumerator and the core delta math. The GPUI window lands in Phase 2.
 //!
-//! Modes: `--list` (default), `--watch [ms]`, `--bench [n]`, `--sys [ms]`, `--tree`, `--hist [n]`.
+//! Modes: `--list` (default), `--watch [ms]`, `--bench [n]`, `--sys [ms]`, `--tree`, `--hist [n]`,
+//! `--ui` (GPUI window, chunk 2.1+).
 
 use ngtm_core::{
     cpu_pct, disk_mbps, group_processes, system_stats, ProcCounters, SystemCounters,
@@ -27,6 +28,7 @@ fn main() {
             sys_watch(interval);
         }
         "--tree" => tree(),
+        "--ui" => ui(),
         "--hist" => {
             let ticks = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
             hist(ticks);
@@ -147,6 +149,40 @@ fn sys_watch(interval_ms: u64) {
         prev = Some((t, cur));
         std::thread::sleep(Duration::from_millis(interval_ms));
     }
+}
+
+/// GPUI window (chunk 2.1). Single-instance: a second launch exits quietly.
+fn ui() {
+    if !claim_single_instance() {
+        eprintln!("NGTM is already running.");
+        std::process::exit(0);
+    }
+    ngtm_ui::run();
+}
+
+/// True when this process is the first NGTM instance (named-mutex claim).
+///
+/// The mutex handle is intentionally never closed: dropping it would release the claim while
+/// the first instance still runs.
+fn claim_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = "NGTM_SingleInstance_Mutex"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: documented kernel32 call; null attributes = default security; the returned
+    // handle is leaked on purpose (see doc).
+    let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if h.is_null() {
+        return true; // cannot create the mutex — allow start rather than block.
+    }
+    // HANDLE is Copy: there is nothing to forget. Leaving the handle open (never CloseHandle)
+    // is what holds the single-instance claim for the process lifetime.
+    let _ = h;
+    // SAFETY: GetLastError read immediately after the call that may have set it.
+    let last = unsafe { GetLastError() };
+    last != ERROR_ALREADY_EXISTS // first instance iff the mutex was newly created
 }
 
 /// Tree view: Apps (visible-window processes, nested) then Background processes (flat).

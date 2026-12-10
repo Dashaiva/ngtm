@@ -46,8 +46,11 @@ recorded here before moving on.
 
 ## Phase 2 — UI shell (ngtm-ui + ngtm-app, GPUI)
 
-- ⬜ **2.1** GPUI window bootstrap: win32 window, dark theme, Mica/Acrylic (Win11) / solid (Win10),
-  DPI, single-instance. **Footprint measurement gate** (idle RAM/CPU recorded). — lead
+- ✅ **2.1** GPUI window bootstrap: `ngtm-ui::run()` opens the dark charcoal window via
+  `gpui_platform::application()`; `--ui` CLI mode; single-instance named mutex; **footprint gate
+  measured** (exe 9.7 MB ✅; idle WS 59–66 MB / private ~130 MB ✗ vs ≤40 MB internal target —
+  R9 flagged to owner). Mica/Acrylic + window title deferred into 2.2 theme work.
+  (`<this commit>`) — lead
 - ⬜ **2.2** Design tokens (clean-room Arke-style) + base widgets: sidebar, rows, buttons, context
   menu, dialog, status bar. — lead
 - ⬜ **2.3** Processes page: virtualized tree list, columns (CPU/Mem/Disk/Net), search-as-you-type,
@@ -73,13 +76,10 @@ recorded here before moving on.
 
 ## Current focus
 
-**Phase 1 COMPLETE** (1.1–1.5c; NT bulk 1.1b remains **blocked**, R3; Toolhelp primary).
-Next: **Phase 2 UI** — 2.1 GPUI window bootstrap + footprint gate, 2.2 Arke-style tokens.
-GPUI spike (scratch, 2026-12-11): `gpui` 0.3.0 + `gpui_platform` 0.3.0 build clean on Win11;
-D3D11 renderer (`gpui_renderer_d3d11`), dev build 1m27s, release exe **11.8 MB** (before our code).
-API: `gpui_platform::application().run(|cx| cx.open_window(WindowOptions{..}, init))`.
-Note: gpui pulls `windows` 0.62 crate ecosystem alongside our windows-sys 0.61 — watch version
-skew at link time.
+Phase 1 complete (1.1–1.5c; NT bulk 1.1b **blocked**, R3; Toolhelp primary). **2.1 window bootstrap
+done** — GPUI window opens, single-instance works, footprint gate measured (R9: framework baseline
+~60–75 MB WS / ~130 MB commit; flagged to owner — keep GPUI vs egui fallback decision pending).
+Next: **2.2 tokens/widgets** (proceeding with GPUI unless owner redirects), then 2.3 Processes page.
 
 ## Worker log (running)
 

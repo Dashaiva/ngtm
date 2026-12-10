@@ -15,9 +15,13 @@ license = "MIT"
 [workspace.dependencies]
 ngtm-core = { path = "crates/ngtm-core" }
 ngtm-platform = { path = "crates/ngtm-platform" }
+ngtm-ui = { path = "crates/ngtm-ui" }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
 # ngtm-ui joins the shared table in Phase 2 when ngtm-app depends on it.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",

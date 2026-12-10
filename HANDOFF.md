@@ -1,13 +1,14 @@
 # NGTM — Handoff
 
-## Current state (2026-12-10)
+## Current state (2026-12-11)
 
-- **Phase:** 1 — Sampling engine. Chunks **0.2, 1.1, 1.2 done and committed.**
+- **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 window bootstrap done**.
 - **Commits:** `1aeb7ad` (docs) · `faf8596` (scaffold + 1.1 spike) · `078659e` (docs) ·
   `e34b173` (1.2 memory column) · `b72d0ae` (1.5a services, worker) · `f86f7f5` (docs) ·
   `272356a` (1.1b NT spike, gated off) · `3fa5129` (docs) · `1ddf8b1` (1.3 system counters) ·
   `48e43ee` (1.4a tree + grouping) · `2ef9f22` (docs) · `8dd20fc` (1.5b startup apps, worker) ·
-  `25975f1` (1.4b sampler) · `a8ff6b4` (docs) · `13dd68a` (1.5c sessions, worker).
+  `25975f1` (1.4b sampler) · `a8ff6b4` (docs) · `13dd68a` (1.5c sessions, worker) · `db924e2`
+  (docs) · **2.1 commit (GPUI bootstrap + footprint gate)**.
 - **Builds/tests:** `cargo test` → **33 passed, 2 ignored** (15 core, 17 platform, 1 ui). Release bench
   (220–225 procs, Toolhelp + EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session
   lookups are on-demand (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in 1.5c review).
@@ -17,22 +18,34 @@
   per-process CPU/IO/memory counters + EnumWindows visibility); `sample_system()` (CPU/mem/network);
   `list_services()`/start/stop; `list_startup_apps()`; `list_sessions()` + `session_of_pid()`;
   `Sampler` (adaptive tick + ring-buffer history); `ngtm-core` delta math + process tree/grouping;
-  `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`, `--hist`).
-- **Phase 2 prep:** GPUI spike done (scratch/gpui-spike): `gpui` 0.3.0 + `gpui_platform` 0.3.0 build
-  clean on Win11 x64; D3D11 renderer; release exe 11.8 MB before app code. Bootstrap pattern:
-  `gpui_platform::application().run(|cx| { cx.open_window(WindowOptions{..}, init); cx.activate(true); })`.
-- **Worker:** chunk **1.5a (services)** reviewed + committed (`b72d0ae`). Session `f88dde48` is
-  reusable for the next chunk (**1.5b startup apps**) via `sessions_send`.
+  `ngtm-ui::run()` GPUI window (dark charcoal, bootstrap view); `ngtm.exe` CLI (`--list`, `--watch`,
+  `--bench`, `--sys`, `--tree`, `--hist`, `--ui`).
+- **2.1 footprint gate (R9 — flagged to owner):** release exe **9.7 MB** (≤20 target ✅). Idle GUI:
+  **WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles** — bare gpui spike identical →
+  framework baseline, no feature trims. ✗ vs ≤40 MB internal target; likely still below TM
+  (TM not launchable in this env — compare in 3.4). Owner decision pending: keep GPUI vs egui
+  fallback. Proceeding with GPUI (approved stack, matches Arke) unless redirected.
+- **GPUI API notes (0.3.0, verified):** bootstrap = `gpui_platform::application().run(|cx| {
+  cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)),
+  ..Default::default() }, init).detach_and_log_err(cx); cx.activate(true); })`. `WindowOptions`
+  has NO title field (title deferred to 2.2/2.7); `div().size_full()` + `.text_size(px(N))` work;
+  examples live in the registry src (`gpui-0.3.0/examples/`). Renderer: D3D11
+  (`gpui_renderer_d3d11`); gpui pulls the `windows` 0.62 crate ecosystem (coexists with our
+  windows-sys 0.61).
+- **Worker:** all Phase 1 chunks done (1.5a/1.5b/1.5c). Session `f88dde48` reusable via
+  `sessions_send`; no chunks queued.
 
 ## Next task (exact, in order)
 
-1. **Phase 2 UI — 2.1 GPUI window bootstrap + footprint gate** (lead, now): add `gpui` 0.3.0 +
-   `gpui_platform` 0.3.0 to ngtm-ui/ngtm-app, open a window, wire the Sampler into it, record idle
-   RAM/CPU + exe size. Then 2.2 tokens/widgets, 2.3 Processes page.
-2. **1.1b — NT bulk enumeration: BLOCKED.** The canonical struct does not verify on build 26100
-   (chain-walk strides implausible; commit `272356a`, tests `#[ignore]`d). Revisit only with a
-   build-26100-verified struct definition. Do NOT hand-lay-out blind (R3).
-3. All Phase 1 data chunks (1.1–1.5c) are merged; no worker chunks are queued.
+1. **2.2 Design tokens + base widgets** (lead): Rust token module from docs/design-tokens.md
+   (palette light+dark, spacing, radii, control heights, type roles — no literals outside it);
+   sidebar + row + status-bar widgets; window title + Mica/Acrylic (`window_background`) study.
+   **If the owner redirects to egui on footprint (R9), stop and re-plan 2.2+ first.**
+2. **2.3 Processes page** (lead): virtualized tree list from `group_processes()` + Sampler frames;
+   columns CPU/Mem/Disk; search; status bar.
+3. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
+   (commit `272356a`, tests `#[ignore]`d). Do NOT hand-lay-out blind (R3).
+4. No worker chunks queued; Phase 1 data is complete.
 
 ## Gotchas (learned this session)
 
@@ -58,6 +71,15 @@
   without a build-26100-verified struct layout.
 - **PowerShell reports a bogus exit-1 on cargo stderr** — judge by output text, not `$LASTEXITCODE`.
 - **Clean-room is a hard rule.** Never paste Arke source. Tokens re-derived from observation.
+- **Single-instance gate gotcha (2.1):** `claim_single_instance` originally returned
+  `last_error == ERROR_ALREADY_EXISTS` — INVERTED: every first instance exited as "already
+  running" while the mutex was fine. Correct: first instance iff `last_error != ERROR_ALREADY_EXISTS`.
+  Test BOTH paths (first stays alive, second exits) — the symptom looked like an OS/namespace
+  mystery (stale mutex, .NET probe disagreeing) because the process died instantly each launch.
+- **Rust parse gotcha:** `unsafe { f() } == X` as a function tail parses as a statement block +
+  stray `==`. Assign first (`let v = unsafe { f() }; v == X`).
+- **`CreateMutexW` needs the `Win32_Security` feature** (SECURITY_ATTRIBUTES in its signature);
+  `mem::forget` on a Copy raw-pointer HANDLE warns no-op — just don't CloseHandle.
 - **GPUI version churn** (Phase 2): `gpui` 0.3.0 just landed; Arke pins a weekly Zed snapshot
   (`gpui-pre` 0.3.14) + patched Windows crates. Pin exact; vendor patches only if a Windows gap forces.
 - Keep this file, VISION.md, PLAN.md, docs/ current at the end of every task. Commit before reporting.

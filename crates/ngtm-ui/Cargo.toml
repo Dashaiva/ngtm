@@ -5,5 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# Phase 2: GPUI design tokens + widgets land here. Kept dependency-free until then.
+# Phase 2: the only crate (besides ngtm-app) that touches GPUI. Tokens + widgets land in 2.2.
 [dependencies]
+gpui = { workspace = true }
+gpui_platform = { workspace = true }
