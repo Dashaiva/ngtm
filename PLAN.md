@@ -30,15 +30,17 @@ recorded here before moving on.
   (cycle-safe DFS, name-sorted siblings), `visible_pids()` via EnumWindows, `--tree` CLI.
   **23 tests green**; live: 12 apps / 213 background, tick cost unchanged (EnumWindows ~free).
   (`48e43ee`) — lead
-- ⬜ **1.4b** Sampler thread: adaptive tick (1 Hz visible / 5–10 s hidden), bounded ring-buffer
-  history, system disk = sum of per-process IO. — lead
+- ✅ **1.4b** Sampler thread: adaptive tick (1 Hz visible / 5 s hidden via `set_visible`), bounded
+  `HistoryBuffer` (cap 120), system disk = sum of per-process IO (`total_disk_mbps`). **31 tests
+  green**; live `--hist`: CPU 6–13%, MEM 89.3%, disk ~33–42 MiB/s. (`25975f1`) — lead
 - ✅ **1.5a** **Services** enumerator + control (SCM): `list_services`/`start_service`/
   `stop_service` with state-poll outcomes. **713 services in <100 ms; 12 tests green.**
   (`b72d0ae`, worker `f88dde48`) — worker
-- 🔄 **1.5b** **Startup apps** (Run keys + Startup folders + StartupApproved state; Task Scheduler
-  deferred). — worker (reuse session, run `75c249da`)
-- ⬜ **1.5c** **Users/sessions** (`WTSEnumerateSessionsEx`; needs per-process session id — likely via
-  1.1b's NT struct). — worker (reuse session)
+- ✅ **1.5b** **Startup apps**: Run/RunOnce (HKCU+HKLM+Wow6432Node) + user/common Startup folders
+  + StartupApproved enabled-state. **26 tests green**; sub-ms on this box. (`8dd20fc`,
+  worker run `75c249da`) — worker
+- 🔄 **1.5c** **Users/sessions** (`WTSEnumerateSessionsEx` + per-process session ids via
+  `ProcessIdToSessionId`). — worker (reuse session)
 
 ## Phase 2 — UI shell (ngtm-ui + ngtm-app, GPUI)
 
@@ -69,16 +71,17 @@ recorded here before moving on.
 
 ## Current focus
 
-1.1–1.3 done + **1.4a** (tree + grouping, `48e43ee`). NT bulk 1.1b **blocked** (R3; Toolhelp primary).
-In flight: **1.4b** sampler thread (lead, after 1.5b lands) and worker **1.5b** startup apps
-(reuse `f88dde48`). Then the **Phase 2 UI** (GPUI window + Arke-style tokens).
+1.1–1.3, **1.4a**, **1.4b**, **1.5a**, **1.5b** done — Phase 1 data layer essentially complete
+(NT bulk 1.1b remains **blocked**, R3; Toolhelp primary). In flight: worker **1.5c** users/sessions.
+Next: **Phase 2 UI** — GPUI window bootstrap + footprint gate (2.1), Arke-style tokens (2.2).
 
 ## Worker log (running)
 
 | Chunk | Session / run | Status | Commit |
 |-------|---------------|--------|--------|
 | 1.5a services | `f88dde48` | ✅ reviewed + committed | `b72d0ae` |
-| 1.5b startup apps | `f88dde48` / run `75c249da` | 🔄 building | — |
+| 1.5b startup apps | `f88dde48` / run `75c249da` | ✅ reviewed + committed | `8dd20fc` |
+| 1.5c users/sessions | `f88dde48` | 🔄 dispatched | — |
 
 ## Worker policy
 

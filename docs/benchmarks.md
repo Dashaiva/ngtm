@@ -46,3 +46,5 @@
 | 1.4a | 2026-12-10 | tests (core+platform+ui) | 23 passed, 2 ignored | ✅ |
 | 1.4a | 2026-12-10 | tick cost p50 / p99 (225 procs, +EnumWindows visibility) | 3.52 ms / 3.91 ms | visibility pass ~free |
 | 1.4a | 2026-12-10 | live `--tree` | 12 apps / 213 background, nested tree correct | ✅ |
+| 1.4b | 2026-12-10 | tests (core+platform+ui) | 31 passed, 2 ignored | ✅ |
+| 1.4b | 2026-12-10 | live `--hist` (sampler, 100ms tick) | CPU 6–13%, MEM 89.3%, disk ~33–42 MiB/s | ✅ sane |
