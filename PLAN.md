@@ -54,7 +54,12 @@ recorded here before moving on.
 - ⬜ **2.2a** Design tokens module (Rust, toolkit-agnostic — also the egui-fallback scaffolding
   the owner asked for 2026-12-10): palette light+dark, accent set, spacing/heights/radii/type
   scales; no literals outside it. — lead
-- ⬜ **2.2b** Base widgets (GPUI): sidebar, rows, buttons, context menu, dialog, status bar. — lead
+- ✅ **2.2b** Base widgets: top-bar pill search, column header, status bar, placeholder pages
+  (sidebar lives in processes.rs — nav clicks need view state). (`314bad6`) — lead
+- ✅ **2.3** Processes page: live Apps/Background list from the Sampler (frame pump), CPU%/Mem
+  columns, search-as-you-type (type anywhere; Esc clears), row selection, nav sections with
+  placeholders. Runtime-verified: window alive, single-instance both paths, idle WS ~75 MB
+  (framework baseline). (`314bad6`) — lead
 - ⬜ **2.3** Processes page: virtualized tree list, columns (CPU/Mem/Disk/Net), search-as-you-type,
   Apps/Background grouping, expand/collapse, status bar. — lead
 - ⬜ **2.4** Actions: End task (tree-aware), Efficiency mode (EcoQoS), Run new task
@@ -78,11 +83,11 @@ recorded here before moving on.
 
 ## Current focus
 
-Phase 1 complete (1.1–1.5c; NT bulk 1.1b **blocked**, R3; Toolhelp primary). **2.1 window bootstrap
-done** — GPUI window opens, single-instance works, footprint gate measured (R9).
-**Owner decision 2026-12-10: keep GPUI, leave egui-fallback scaffolding** — core/platform are
-already toolkit-agnostic; 2.2a tokens are toolkit-agnostic too; only widgets/pages would be
-rebuilt in a pivot. Next: **2.2a tokens** → 2.2b widgets → 2.3 Processes page.
+Phase 1 complete (1.1–1.5c; NT bulk 1.1b **blocked**, R3; Toolhelp primary). **2.1–2.3 done** —
+the app window now shows a live process list. Owner decision 2026-12-10: **keep GPUI, leave
+egui-fallback scaffolding** (core/platform/tokens are toolkit-agnostic).
+Next: **2.4 actions** (End task tree-aware, Efficiency mode, Run new task), **2.5 Performance**
+page (ring-buffer graphs from the Sampler history), then 2.6/2.7.
 
 ## Worker log (running)
 

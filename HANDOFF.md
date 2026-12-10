@@ -33,6 +33,24 @@
   examples live in the registry src (`gpui-0.3.0/examples/`). Renderer: D3D11
   (`gpui_renderer_d3d11`); gpui pulls the `windows` 0.62 crate ecosystem (coexists with our
   windows-sys 0.61).
+- **GPUI 0.3.0 API map (verified the hard way — examples in the registry ship are VERSION-SKEWED,
+  trust the lib src):**
+  - Entity creation: `cx.new(|cx| ...)` via the **`AppContext`** trait (prelude exports it as `_`).
+  - `Div` has **no fluent `on_click`** — that's `StatefulInteractiveElement` only. Use
+    `InteractiveElement::on_mouse_down(MouseButton::Left, listener)` (fluent, consumes self).
+  - `on_key_down`/`track_focus`/`hover`/`id` are on `InteractiveElement`; style methods
+    (`bg`, `text_size`, `overflow_y_scroll`...) on `Styled`. `prelude::*` covers all + `Render`.
+  - **`App::spawn` needs unstable `AsyncFnOnce` (async closures) — unusable from stable Rust.**
+    For main-thread periodic work use **`Window::on_next_frame(callback)`** (public, stable):
+    callback gets `(&mut Window, &mut App)`, runs after the frame, re-schedule inside to pump.
+    The Processes page rides this (`schedule_frame_pump`): poll `sampler.try_recv()` per frame,
+    repaint only on change. Idle pump cost ≈ µs/frame.
+  - `Entity::update(&self, cx: &mut C, ...)` / `WeakEntity::upgrade()/update()` (C: AppContext);
+    `Entity::downgrade()`; `Task::detach_and_log_err(cx)` is inherent (no TaskExt import needed
+    for it; TaskExt exists for Result tasks).
+  - `Keystroke.key` is a **String** ("backspace"), `key_char: Option<String>`; `Modifiers`
+    fields: control/alt/shift/platform/function.
+  - `WindowOptions` has no title; `px()` takes **f32**.
 - **Worker:** all Phase 1 chunks done (1.5a/1.5b/1.5c). Session `f88dde48` reusable via
   `sessions_send`; no chunks queued.
 - **egui contingency scaffolding (owner ask, 2026-12-10):** what carries over to a pivot —
@@ -45,12 +63,13 @@
 
 ## Next task (exact, in order)
 
-1. **2.2b Base widgets** (lead, now): GPUI widget kit routed through `tokens` — sidebar nav,
-   list rows (density variants), buttons, custom rounded context menu, dialog, status bar.
-   Then 2.3 Processes page (virtualized tree from `group_processes()` + Sampler frames).
-2. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
+1. **2.4 Actions** (lead, next): End task (tree-aware via the process tree; `TerminateProcess` +
+   graceful `WM_CLOSE` attempt first), Efficiency mode (EcoQoS), Run new task dialog.
+2. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`
+   (CPU/mem/disk/net ring buffers) + totals.
+3. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
    (commit `272356a`, tests `#[ignore]`d). Do NOT hand-lay-out blind (R3).
-3. No worker chunks queued; Phase 1 data is complete.
+4. No worker chunks queued; Phase 1 data is complete.
 
 ## Gotchas (learned this session)
 

@@ -51,3 +51,4 @@
 | 2.1 | 2026-12-11 | footprint gate: release exe size | 9.7 MB (target ≤ ~20 MB) | ✅ |
 | 2.1 | 2026-12-11 | footprint gate: idle GUI process | WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles; bare gpui spike identical → framework baseline | ✗ vs ≤40 MB internal target (R9) |
 | 2.1 | 2026-12-11 | single-instance gate | 2nd launch exits 0 with message; 1st stays alive | ✅ |
+| 2.3 | 2026-12-11 | runtime verify: Processes page live | window alive; single-instance both paths; idle WS 74.6 MB / private 138.6 MB / 67 threads / 630 handles; exe 9.8 MB | ✅ (framework baseline + ~13 MB list) |
