@@ -1,0 +1,10 @@
+//! ngtm-platform — everything that calls the operating system, behind neutral functions.
+//!
+//! Only the Windows implementation exists for now (target is Win10/Win11). Future systems add
+//! modules beside `windows` with the same signatures.
+
+#[cfg(windows)]
+pub mod windows;
+
+#[cfg(windows)]
+pub use windows::snapshot_processes;

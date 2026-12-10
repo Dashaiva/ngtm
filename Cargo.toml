@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ngtm-core",
+    "crates/ngtm-platform",
+    "crates/ngtm-ui",
+    "crates/ngtm-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+ngtm-core = { path = "crates/ngtm-core" }
+ngtm-platform = { path = "crates/ngtm-platform" }
+# ngtm-ui joins the shared table in Phase 2 when ngtm-app depends on it.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+strip = "debuginfo"
+
+# Fast iteration build (no LTO, incremental). Use for dev loops; use `release`
+# for size/perf numbers, which stay on the full `release` profile.
+[profile.release-fast]
+inherits = "release"
+lto = "off"
+codegen-units = 256
+incremental = true

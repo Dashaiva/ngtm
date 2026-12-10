@@ -1,0 +1,105 @@
+//! ngtm-app — the application. For the sampling spike (chunk 1.1) this is a headless CLI that
+//! exercises the platform enumerator and the core delta math. The GPUI window lands in Phase 2.
+
+use ngtm_core::{cpu_pct, disk_mbps, ProcCounters};
+use ngtm_platform::snapshot_processes;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("--list");
+    match mode {
+        "--bench" => {
+            let n = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(50);
+            bench(n);
+        }
+        "--watch" => {
+            let interval = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
+            watch(interval);
+        }
+        _ => list(),
+    }
+}
+
+fn num_cpus() -> usize {
+    std::thread::available_parallelism().map(|x| x.get()).unwrap_or(1)
+}
+
+fn list() {
+    let mut v = snapshot_processes();
+    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    println!("{:<40} {:>8} {:>8} {:>8}", "Name", "PID", "PPID", "Threads");
+    for p in &v {
+        println!("{:<40} {:>8} {:>8} {:>8}", p.name, p.pid, p.ppid, p.threads);
+    }
+    println!("-- {} processes --", v.len());
+}
+
+/// Measure raw snapshot cost back-to-back (the per-tick enumeration cost, no sleep).
+fn bench(n: usize) {
+    let mut times = Vec::with_capacity(n);
+    let mut last_count = 0;
+    for _ in 0..n {
+        let t0 = Instant::now();
+        let snap = snapshot_processes();
+        times.push(t0.elapsed());
+        last_count = snap.len();
+    }
+    times.sort();
+    let p50 = times[times.len() / 2];
+    let p99 = times[((times.len() - 1) * 99) / 100];
+    println!("bench: {n} ticks, procs={last_count}");
+    println!("tick cost  p50={:?}  p99={:?}   (target <= 3ms)", p50, p99);
+}
+
+/// Sample every `interval_ms`, print the top processes by CPU with live rates.
+fn watch(interval_ms: u64) {
+    let cpus = num_cpus();
+    let mut prev: Option<(Instant, Vec<ProcCounters>)> = None;
+    println!("watching (Ctrl+C to stop), interval={interval_ms}ms, {cpus} logical cpus");
+    loop {
+        let t = Instant::now();
+        let snap = snapshot_processes();
+
+        let mut rows: Vec<(f64, f64, &ProcCounters)> = Vec::new();
+        if let Some((pt, pv)) = &prev {
+            let wall = pt.elapsed().as_nanos() as u64;
+            let map: HashMap<u32, &ProcCounters> = pv.iter().map(|p| (p.pid, p)).collect();
+            for p in &snap {
+                if let Some(pp) = map.get(&p.pid) {
+                    rows.push((cpu_pct(pp, p, wall, cpus), disk_mbps(pp, p, wall), p));
+                }
+            }
+            rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        }
+
+        print!("\x1B[2J\x1B[H"); // clear + home
+        println!("{:<32} {:>7} {:>6} {:>9} {:>9}", "Name", "PID", "CPU", "Disk", "Threads");
+        for (cpu, disk, p) in rows.iter().take(20) {
+            println!(
+                "{:<32} {:>7} {:>5.1}% {:>7.1}M {:>9}",
+                truncate(&p.name, 32),
+                p.pid,
+                cpu,
+                disk,
+                p.threads
+            );
+        }
+        if rows.is_empty() {
+            println!("(first sample — rates appear next tick)  procs={}", snap.len());
+        }
+
+        prev = Some((t, snap));
+        std::thread::sleep(Duration::from_millis(interval_ms));
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}

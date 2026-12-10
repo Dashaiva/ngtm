@@ -1,0 +1,10 @@
+[package]
+name = "ngtm-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ngtm-core = { workspace = true }
+windows-sys = { workspace = true }

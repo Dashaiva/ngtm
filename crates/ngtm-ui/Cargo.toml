@@ -1,0 +1,9 @@
+[package]
+name = "ngtm-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Phase 2: GPUI design tokens + widgets land here. Kept dependency-free until then.
+[dependencies]
