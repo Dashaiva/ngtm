@@ -6,28 +6,33 @@
 - **Commits:** `1aeb7ad` (docs) · `faf8596` (scaffold + 1.1 spike) · `078659e` (docs) ·
   `e34b173` (1.2 memory column) · `b72d0ae` (1.5a services, worker) · `f86f7f5` (docs) ·
   `272356a` (1.1b NT spike, gated off) · `3fa5129` (docs) · `1ddf8b1` (1.3 system counters) ·
-  `48e43ee` (1.4a tree + grouping) · `2ef9f22` (docs) · `8dd20fc` (1.5b startup apps, worker).
-- **Builds/tests:** `cargo test` → **26 passed, 2 ignored** (13 core, 12 platform, 1 ui). Release bench
-  (225 procs, Toolhelp + EnumWindows): **tick p50 3.52 ms / p99 3.91 ms** — the visibility pass is
-  ~free. The NT bulk path (1.1b) that would cut this is **blocked** on a build-26100-verified
-  struct (R3); Toolhelp is primary.
+  `48e43ee` (1.4a tree + grouping) · `2ef9f22` (docs) · `8dd20fc` (1.5b startup apps, worker) ·
+  `25975f1` (1.4b sampler) · `a8ff6b4` (docs) · `13dd68a` (1.5c sessions, worker).
+- **Builds/tests:** `cargo test` → **33 passed, 2 ignored** (15 core, 17 platform, 1 ui). Release bench
+  (220–225 procs, Toolhelp + EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session
+  lookups are on-demand (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in 1.5c review).
+  The NT bulk path (1.1b) that would cut this is **blocked** on a build-26100-verified struct
+  (R3); Toolhelp is primary.
 - **What exists:** workspace (`ngtm-core/platform/ui/app`); `snapshot_processes()` (Toolhelp32 +
   per-process CPU/IO/memory counters + EnumWindows visibility); `sample_system()` (CPU/mem/network);
-  `list_services()`/start/stop; `list_startup_apps()` (Run keys + folders + approved state);
-  `ngtm-core` delta math + process tree/grouping (`process_tree`, `group_processes`);
-  `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`).
+  `list_services()`/start/stop; `list_startup_apps()`; `list_sessions()` + `session_of_pid()`;
+  `Sampler` (adaptive tick + ring-buffer history); `ngtm-core` delta math + process tree/grouping;
+  `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`, `--hist`).
+- **Phase 2 prep:** GPUI spike done (scratch/gpui-spike): `gpui` 0.3.0 + `gpui_platform` 0.3.0 build
+  clean on Win11 x64; D3D11 renderer; release exe 11.8 MB before app code. Bootstrap pattern:
+  `gpui_platform::application().run(|cx| { cx.open_window(WindowOptions{..}, init); cx.activate(true); })`.
 - **Worker:** chunk **1.5a (services)** reviewed + committed (`b72d0ae`). Session `f88dde48` is
   reusable for the next chunk (**1.5b startup apps**) via `sessions_send`.
 
 ## Next task (exact, in order)
 
-1. **Phase 2 UI** (lead, next): GPUI window bootstrap + footprint gate (2.1), Arke-style tokens +
-   widgets (2.2), then the Processes page (2.3) and the rest. All Phase 1 data is ready:
-   processes+tree+grouping, system counters, sampler+history, services, startup apps.
+1. **Phase 2 UI — 2.1 GPUI window bootstrap + footprint gate** (lead, now): add `gpui` 0.3.0 +
+   `gpui_platform` 0.3.0 to ngtm-ui/ngtm-app, open a window, wire the Sampler into it, record idle
+   RAM/CPU + exe size. Then 2.2 tokens/widgets, 2.3 Processes page.
 2. **1.1b — NT bulk enumeration: BLOCKED.** The canonical struct does not verify on build 26100
    (chain-walk strides implausible; commit `272356a`, tests `#[ignore]`d). Revisit only with a
    build-26100-verified struct definition. Do NOT hand-lay-out blind (R3).
-3. **1.5c — users/sessions** (worker, reuse `f88dde48`): dispatched now, lands beside Phase 2 work.
+3. All Phase 1 data chunks (1.1–1.5c) are merged; no worker chunks are queued.
 
 ## Gotchas (learned this session)
 

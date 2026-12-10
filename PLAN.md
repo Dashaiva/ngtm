@@ -39,8 +39,10 @@ recorded here before moving on.
 - ✅ **1.5b** **Startup apps**: Run/RunOnce (HKCU+HKLM+Wow6432Node) + user/common Startup folders
   + StartupApproved enabled-state. **26 tests green**; sub-ms on this box. (`8dd20fc`,
   worker run `75c249da`) — worker
-- 🔄 **1.5c** **Users/sessions** (`WTSEnumerateSessionsEx` + per-process session ids via
-  `ProcessIdToSessionId`). — worker (reuse session)
+- ✅ **1.5c** **Users/sessions**: `list_sessions()` (WTSEnumerateSessionsExW level 1) +
+  on-demand `session_of_pid()`. **33 tests green.** Lead review moved session lookup OFF the tick
+  path (per-tick ProcessIdToSessionId cost ~0.5 ms; Users page resolves per displayed row).
+  (`13dd68a`, worker run `9911d3ce`) — worker
 
 ## Phase 2 — UI shell (ngtm-ui + ngtm-app, GPUI)
 
@@ -71,9 +73,13 @@ recorded here before moving on.
 
 ## Current focus
 
-1.1–1.3, **1.4a**, **1.4b**, **1.5a**, **1.5b** done — Phase 1 data layer essentially complete
-(NT bulk 1.1b remains **blocked**, R3; Toolhelp primary). In flight: worker **1.5c** users/sessions.
-Next: **Phase 2 UI** — GPUI window bootstrap + footprint gate (2.1), Arke-style tokens (2.2).
+**Phase 1 COMPLETE** (1.1–1.5c; NT bulk 1.1b remains **blocked**, R3; Toolhelp primary).
+Next: **Phase 2 UI** — 2.1 GPUI window bootstrap + footprint gate, 2.2 Arke-style tokens.
+GPUI spike (scratch, 2026-12-11): `gpui` 0.3.0 + `gpui_platform` 0.3.0 build clean on Win11;
+D3D11 renderer (`gpui_renderer_d3d11`), dev build 1m27s, release exe **11.8 MB** (before our code).
+API: `gpui_platform::application().run(|cx| cx.open_window(WindowOptions{..}, init))`.
+Note: gpui pulls `windows` 0.62 crate ecosystem alongside our windows-sys 0.61 — watch version
+skew at link time.
 
 ## Worker log (running)
 
@@ -81,7 +87,7 @@ Next: **Phase 2 UI** — GPUI window bootstrap + footprint gate (2.1), Arke-styl
 |-------|---------------|--------|--------|
 | 1.5a services | `f88dde48` | ✅ reviewed + committed | `b72d0ae` |
 | 1.5b startup apps | `f88dde48` / run `75c249da` | ✅ reviewed + committed | `8dd20fc` |
-| 1.5c users/sessions | `f88dde48` | 🔄 dispatched | — |
+| 1.5c users/sessions | `f88dde48` / run `9911d3ce` | ✅ reviewed + committed | `13dd68a` |
 
 ## Worker policy
 
