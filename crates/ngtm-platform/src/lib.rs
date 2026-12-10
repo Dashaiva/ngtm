@@ -8,3 +8,6 @@ pub mod windows;
 
 #[cfg(windows)]
 pub use windows::snapshot_processes;
+
+#[cfg(windows)]
+pub mod services;
