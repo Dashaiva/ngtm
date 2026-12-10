@@ -1,6 +1,6 @@
-//! Windows process enumeration via documented Toolhelp32 + kernel32 counter APIs.
+//! Windows process enumeration via documented Toolhelp32 + kernel32/psapi counter APIs.
 //!
-//! This is the correctness-first baseline (chunk 1.1). The single-syscall
+//! This is the correctness-first baseline (chunk 1.1/1.2). The single-syscall
 //! `NtQuerySystemInformation(SystemProcessInformation)` optimization is queued as 1.1b once the
 //! struct layout is verified against a reference header (see docs/risks.md R3).
 
@@ -9,6 +9,9 @@ use std::mem;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::{
     GetProcessIoCounters, GetProcessTimes, OpenProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -30,7 +33,7 @@ fn wide_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// Snapshot every process: id, parent, name, thread count, CPU time, and IO counters.
+/// Snapshot every process: id, parent, name, thread count, CPU time, IO counters, and memory.
 ///
 /// Processes we cannot open (protected / anti-cheat) still appear with zeroed counters — one bad
 /// PID never fails the tick (docs/risks.md R6).
@@ -58,6 +61,8 @@ pub fn snapshot_processes() -> Vec<ProcCounters> {
                 let mut kernel_ticks = 0u64;
                 let mut read_bytes = 0u64;
                 let mut write_bytes = 0u64;
+                let mut working_set = 0u64;
+                let mut private_bytes = 0u64;
 
                 let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                 if !bad_handle(h) {
@@ -74,6 +79,16 @@ pub fn snapshot_processes() -> Vec<ProcCounters> {
                         read_bytes = io.ReadTransferCount;
                         write_bytes = io.WriteTransferCount;
                     }
+                    let mut pmc: PROCESS_MEMORY_COUNTERS_EX = mem::zeroed();
+                    pmc.cb = mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                    // GetProcessMemoryInfo is typed to the base struct, but fills the _EX tail
+                    // (PrivateUsage) when cb is the EX size; the layouts are prefix-compatible.
+                    let pmc_ptr =
+                        &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS;
+                    if GetProcessMemoryInfo(h, pmc_ptr, pmc.cb) != 0 {
+                        working_set = pmc.WorkingSetSize as u64;
+                        private_bytes = pmc.PrivateUsage as u64;
+                    }
                     CloseHandle(h);
                 }
 
@@ -86,6 +101,8 @@ pub fn snapshot_processes() -> Vec<ProcCounters> {
                     kernel_ticks,
                     read_bytes,
                     write_bytes,
+                    working_set,
+                    private_bytes,
                 });
 
                 if Process32NextW(snap, &mut pe) == 0 {
@@ -135,5 +152,16 @@ mod tests {
         assert!(snap.iter().all(|p| !p.name.is_empty()), "empty process name");
         // Every process except System Idle (pid 0) has a recorded parent.
         assert!(snap.iter().any(|p| p.ppid != 0 || p.pid == 0));
+    }
+
+    #[test]
+    fn current_process_has_a_nonzero_working_set() {
+        let snap = snapshot_processes();
+        let self_pid = std::process::id();
+        let me = snap.iter().find(|p| p.pid == self_pid).expect("self not enumerated");
+        assert!(
+            me.working_set > 0,
+            "working set is 0 for pid {self_pid} (GetProcessMemoryInfo may need more access)"
+        );
     }
 }

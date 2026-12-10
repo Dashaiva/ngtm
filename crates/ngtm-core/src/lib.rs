@@ -8,7 +8,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A point-in-time raw counter snapshot for one process.
 ///
 /// Time fields are in 100 ns ticks (the Windows FILETIME unit). Byte fields are cumulative
-/// counters; rates come from differencing two snapshots.
+/// counters or instantaneous sizes; rates come from differencing two snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProcCounters {
     pub pid: u32,
@@ -19,6 +19,18 @@ pub struct ProcCounters {
     pub kernel_ticks: u64,
     pub read_bytes: u64,
     pub write_bytes: u64,
+    /// Current working set size in bytes.
+    pub working_set: u64,
+    /// Private bytes in bytes.
+    pub private_bytes: u64,
+}
+
+impl ProcCounters {
+    /// Working set in MiB (for display).
+    #[inline]
+    pub fn mem_mib(&self) -> f64 {
+        self.working_set as f64 / (1024.0 * 1024.0)
+    }
 }
 
 /// CPU percent of total system capacity between two samples of the same process.
@@ -92,5 +104,11 @@ mod tests {
         let prev = ProcCounters { user_ticks: 100, ..Default::default() };
         let cur = ProcCounters { user_ticks: 50, ..Default::default() }; // process restarted / wrapped
         assert_eq!(cur.user_ticks.saturating_sub(prev.user_ticks), 0);
+    }
+
+    #[test]
+    fn mem_mib_converts_working_set() {
+        let p = ProcCounters { working_set: 5 * 1024 * 1024, ..Default::default() };
+        assert!((p.mem_mib() - 5.0).abs() < 0.001);
     }
 }

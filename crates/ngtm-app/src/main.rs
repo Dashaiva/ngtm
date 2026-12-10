@@ -1,4 +1,4 @@
-//! ngtm-app — the application. For the sampling spike (chunk 1.1) this is a headless CLI that
+//! ngtm-app — the application. For the sampling spike (chunk 1.1/1.2) this is a headless CLI that
 //! exercises the platform enumerator and the core delta math. The GPUI window lands in Phase 2.
 
 use ngtm_core::{cpu_pct, disk_mbps, ProcCounters};
@@ -29,9 +29,19 @@ fn num_cpus() -> usize {
 fn list() {
     let mut v = snapshot_processes();
     v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    println!("{:<40} {:>8} {:>8} {:>8}", "Name", "PID", "PPID", "Threads");
+    println!(
+        "{:<40} {:>8} {:>8} {:>8} {:>10}",
+        "Name", "PID", "PPID", "Threads", "Mem"
+    );
     for p in &v {
-        println!("{:<40} {:>8} {:>8} {:>8}", p.name, p.pid, p.ppid, p.threads);
+        println!(
+            "{:<40} {:>8} {:>8} {:>8} {:>9.1}M",
+            p.name,
+            p.pid,
+            p.ppid,
+            p.threads,
+            p.mem_mib()
+        );
     }
     println!("-- {} processes --", v.len());
 }
@@ -75,13 +85,17 @@ fn watch(interval_ms: u64) {
         }
 
         print!("\x1B[2J\x1B[H"); // clear + home
-        println!("{:<32} {:>7} {:>6} {:>9} {:>9}", "Name", "PID", "CPU", "Disk", "Threads");
+        println!(
+            "{:<32} {:>7} {:>6} {:>9} {:>9} {:>9}",
+            "Name", "PID", "CPU", "Mem", "Disk", "Threads"
+        );
         for (cpu, disk, p) in rows.iter().take(20) {
             println!(
-                "{:<32} {:>7} {:>5.1}% {:>7.1}M {:>9}",
+                "{:<32} {:>7} {:>5.1}% {:>8.1}M {:>7.1}M {:>9}",
                 truncate(&p.name, 32),
                 p.pid,
                 cpu,
+                p.mem_mib(),
                 disk,
                 p.threads
             );
