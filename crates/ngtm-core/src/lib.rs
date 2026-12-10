@@ -63,6 +63,68 @@ pub fn disk_mbps(prev: &ProcCounters, cur: &ProcCounters, wall_ns: u64) -> f64 {
     bytes / secs / (1024.0 * 1024.0)
 }
 
+/// A raw system-wide counter snapshot (one sample).
+///
+/// CPU ticks are 100 ns units from `GetSystemTimes` (on Windows the kernel value *includes*
+/// idle). Network octets are cumulative interface counters. Memory is instantaneous.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SystemCounters {
+    pub idle_ticks: u64,
+    pub kernel_ticks: u64,
+    pub user_ticks: u64,
+    pub mem_total_bytes: u64,
+    pub mem_avail_bytes: u64,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+}
+
+/// Computed system-wide stats between two samples.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SystemStats {
+    /// Total CPU utilization percent (0-100) across all cores.
+    pub cpu_pct: f64,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub mem_pct: f64,
+    /// Receive throughput in megabits per second.
+    pub net_rx_mbps: f64,
+    /// Transmit throughput in megabits per second.
+    pub net_tx_mbps: f64,
+}
+
+/// Compute system stats from two samples `wall_ns` apart.
+///
+/// CPU: Windows `GetSystemTimes` reports kernel time *including* idle, so
+/// busy = (kernel + user) - idle and total = kernel + user.
+pub fn system_stats(prev: &SystemCounters, cur: &SystemCounters, wall_ns: u64) -> SystemStats {
+    let mut s = SystemStats::default();
+
+    // Memory is instantaneous (not a delta).
+    s.mem_total_bytes = cur.mem_total_bytes;
+    s.mem_used_bytes = cur.mem_total_bytes.saturating_sub(cur.mem_avail_bytes);
+    if cur.mem_total_bytes > 0 {
+        s.mem_pct = s.mem_used_bytes as f64 / cur.mem_total_bytes as f64 * 100.0;
+    }
+
+    if wall_ns > 0 {
+        let d_kernel = cur.kernel_ticks.saturating_sub(prev.kernel_ticks);
+        let d_user = cur.user_ticks.saturating_sub(prev.user_ticks);
+        let d_idle = cur.idle_ticks.saturating_sub(prev.idle_ticks);
+        let d_total = d_kernel.saturating_add(d_user);
+        if d_total > 0 {
+            let d_busy = d_total.saturating_sub(d_idle);
+            s.cpu_pct = (d_busy as f64 / d_total as f64 * 100.0).clamp(0.0, 100.0);
+        }
+        let secs = wall_ns as f64 * 1e-9;
+        let d_rx = cur.net_rx_bytes.saturating_sub(prev.net_rx_bytes) as f64;
+        let d_tx = cur.net_tx_bytes.saturating_sub(prev.net_tx_bytes) as f64;
+        s.net_rx_mbps = d_rx * 8.0 / secs / 1e6;
+        s.net_tx_mbps = d_tx * 8.0 / secs / 1e6;
+    }
+
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +172,31 @@ mod tests {
     fn mem_mib_converts_working_set() {
         let p = ProcCounters { working_set: 5 * 1024 * 1024, ..Default::default() };
         assert!((p.mem_mib() - 5.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn system_cpu_pct_busy() {
+        let prev = SystemCounters::default();
+        let cur = SystemCounters { kernel_ticks: 1000, user_ticks: 200, idle_ticks: 300, ..Default::default() };
+        // total = kernel+user = 1200; busy = 1200 - idle(300) = 900 -> 75%
+        let s = system_stats(&prev, &cur, 1_000_000_000);
+        assert!((s.cpu_pct - 75.0).abs() < 0.01, "got {}", s.cpu_pct);
+    }
+
+    #[test]
+    fn system_mem_used_and_pct() {
+        let cur = SystemCounters { mem_total_bytes: 16 * 1024, mem_avail_bytes: 4 * 1024, ..Default::default() };
+        let s = system_stats(&cur, &cur, 0);
+        assert_eq!(s.mem_used_bytes, 12 * 1024);
+        assert!((s.mem_pct - 75.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn system_net_mbps() {
+        let prev = SystemCounters::default();
+        let cur = SystemCounters { net_rx_bytes: 1_250_000, ..Default::default() };
+        let s = system_stats(&prev, &cur, 1_000_000_000);
+        // 1_250_000 B * 8 = 10 Mbit over 1 s = 10 Mbps
+        assert!((s.net_rx_mbps - 10.0).abs() < 0.01, "got {}", s.net_rx_mbps);
     }
 }

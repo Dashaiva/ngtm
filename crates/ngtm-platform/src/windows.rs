@@ -13,7 +13,7 @@
 //! `CloseHandle`); processes that cannot be opened get zeroed counters — one bad PID never fails
 //! the tick (docs/risks.md R6).
 
-use ngtm_core::ProcCounters;
+use ngtm_core::{ProcCounters, SystemCounters};
 use std::ffi::c_void;
 use std::mem;
 use std::sync::OnceLock;
@@ -24,9 +24,13 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
-use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows_sys::Win32::System::SystemInformation::{
+    GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+};
 use windows_sys::Win32::System::Threading::{
-    GetProcessIoCounters, GetProcessTimes, OpenProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessIoCounters, GetProcessTimes, GetSystemTimes, OpenProcess, IO_COUNTERS,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 /// True when a returned handle is unusable (null or the invalid sentinel).
@@ -344,6 +348,53 @@ pub fn snapshot_processes() -> Vec<ProcCounters> {
     snapshot_processes_toolhelp()
 }
 
+/// Sample system-wide counters: CPU times, physical memory, and network octets.
+///
+/// Feeds the Performance tab. Disk throughput is derived from the per-process IO counters in the
+/// process table (the sampler sums them), so it is not repeated here.
+pub fn sample_system() -> SystemCounters {
+    let mut c = SystemCounters::default();
+    // SAFETY: all calls are plain Win32 APIs with documented contracts; out-parameters are
+    // zero-initialized with the sizes the APIs expect.
+    unsafe {
+        // CPU times (100 ns ticks). On Windows the kernel value includes idle.
+        let mut idle = mem::zeroed();
+        let mut kernel = mem::zeroed();
+        let mut user = mem::zeroed();
+        if GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
+            c.idle_ticks = filetime_to_ticks(&idle);
+            c.kernel_ticks = filetime_to_ticks(&kernel);
+            c.user_ticks = filetime_to_ticks(&user);
+        }
+
+        // Physical memory.
+        let mut ms: MEMORYSTATUSEX = mem::zeroed();
+        ms.dwLength = mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut ms) != 0 {
+            c.mem_total_bytes = ms.ullTotalPhys;
+            c.mem_avail_bytes = ms.ullAvailPhys;
+        }
+
+        // Network octets summed across all interfaces (GetIfTable2 returns 0 on success).
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table) == 0 && !table.is_null() {
+            let t = &*table;
+            let rows = t.Table.as_ptr();
+            let mut rx = 0u64;
+            let mut tx = 0u64;
+            for i in 0..t.NumEntries as usize {
+                let row = &*rows.add(i);
+                rx = rx.saturating_add(row.InOctets);
+                tx = tx.saturating_add(row.OutOctets);
+            }
+            c.net_rx_bytes = rx;
+            c.net_tx_bytes = tx;
+            FreeMibTable(table as *const c_void);
+        }
+    }
+    c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +442,24 @@ mod tests {
             me.working_set > 0,
             "working set is 0 for pid {self_pid} (memory query may need more access)"
         );
+    }
+
+    #[test]
+    fn sample_system_returns_sane_values() {
+        let c = sample_system();
+        assert!(c.mem_total_bytes > 0, "mem total is 0");
+        assert!(c.mem_avail_bytes <= c.mem_total_bytes, "avail > total");
+    }
+
+    #[test]
+    fn sample_system_delta_is_bounded() {
+        let a = sample_system();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let b = sample_system();
+        let s = ngtm_core::system_stats(&a, &b, 50_000_000);
+        assert!((0.0..=100.0).contains(&s.cpu_pct), "cpu_pct {} out of range", s.cpu_pct);
+        assert!(s.mem_total_bytes > 0);
+        assert!(s.net_rx_mbps >= 0.0 && s.net_tx_mbps >= 0.0);
     }
 
     /// The NT struct is undocumented — verify its layout empirically against the documented

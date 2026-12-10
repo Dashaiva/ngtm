@@ -1,8 +1,8 @@
 //! ngtm-app — the application. For the sampling spike (chunk 1.1/1.2) this is a headless CLI that
 //! exercises the platform enumerator and the core delta math. The GPUI window lands in Phase 2.
 
-use ngtm_core::{cpu_pct, disk_mbps, ProcCounters};
-use ngtm_platform::snapshot_processes;
+use ngtm_core::{cpu_pct, disk_mbps, system_stats, ProcCounters, SystemCounters};
+use ngtm_platform::{sample_system, snapshot_processes};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,10 @@ fn main() {
         "--watch" => {
             let interval = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
             watch(interval);
+        }
+        "--sys" => {
+            let interval = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
+            sys_watch(interval);
         }
         _ => list(),
     }
@@ -105,6 +109,33 @@ fn watch(interval_ms: u64) {
         }
 
         prev = Some((t, snap));
+        std::thread::sleep(Duration::from_millis(interval_ms));
+    }
+}
+
+/// Sample system-wide counters every `interval_ms` and print CPU / memory / network.
+fn sys_watch(interval_ms: u64) {
+    let mut prev: Option<(Instant, SystemCounters)> = None;
+    println!("system counters (Ctrl+C to stop), interval={interval_ms}ms");
+    loop {
+        let t = Instant::now();
+        let cur = sample_system();
+        print!("\x1B[2J\x1B[H"); // clear + home
+        if let Some((pt, pv)) = &prev {
+            let wall = pt.elapsed().as_nanos() as u64;
+            let s = system_stats(pv, &cur, wall);
+            println!("CPU   {:6.1}%", s.cpu_pct);
+            println!(
+                "MEM   {:6.1}%   {:.0} / {:.0} MiB",
+                s.mem_pct,
+                s.mem_used_bytes as f64 / 1048576.0,
+                s.mem_total_bytes as f64 / 1048576.0
+            );
+            println!("NET   rx {:8.2} Mbps    tx {:8.2} Mbps", s.net_rx_mbps, s.net_tx_mbps);
+        } else {
+            println!("(first sample — rates appear next tick)");
+        }
+        prev = Some((t, cur));
         std::thread::sleep(Duration::from_millis(interval_ms));
     }
 }
