@@ -51,8 +51,10 @@ recorded here before moving on.
   measured** (exe 9.7 MB ✅; idle WS 59–66 MB / private ~130 MB ✗ vs ≤40 MB internal target —
   R9 flagged to owner). Mica/Acrylic + window title deferred into 2.2 theme work.
   (`<this commit>`) — lead
-- ⬜ **2.2** Design tokens (clean-room Arke-style) + base widgets: sidebar, rows, buttons, context
-  menu, dialog, status bar. — lead
+- ⬜ **2.2a** Design tokens module (Rust, toolkit-agnostic — also the egui-fallback scaffolding
+  the owner asked for 2026-12-10): palette light+dark, accent set, spacing/heights/radii/type
+  scales; no literals outside it. — lead
+- ⬜ **2.2b** Base widgets (GPUI): sidebar, rows, buttons, context menu, dialog, status bar. — lead
 - ⬜ **2.3** Processes page: virtualized tree list, columns (CPU/Mem/Disk/Net), search-as-you-type,
   Apps/Background grouping, expand/collapse, status bar. — lead
 - ⬜ **2.4** Actions: End task (tree-aware), Efficiency mode (EcoQoS), Run new task
@@ -77,9 +79,10 @@ recorded here before moving on.
 ## Current focus
 
 Phase 1 complete (1.1–1.5c; NT bulk 1.1b **blocked**, R3; Toolhelp primary). **2.1 window bootstrap
-done** — GPUI window opens, single-instance works, footprint gate measured (R9: framework baseline
-~60–75 MB WS / ~130 MB commit; flagged to owner — keep GPUI vs egui fallback decision pending).
-Next: **2.2 tokens/widgets** (proceeding with GPUI unless owner redirects), then 2.3 Processes page.
+done** — GPUI window opens, single-instance works, footprint gate measured (R9).
+**Owner decision 2026-12-10: keep GPUI, leave egui-fallback scaffolding** — core/platform are
+already toolkit-agnostic; 2.2a tokens are toolkit-agnostic too; only widgets/pages would be
+rebuilt in a pivot. Next: **2.2a tokens** → 2.2b widgets → 2.3 Processes page.
 
 ## Worker log (running)
 
