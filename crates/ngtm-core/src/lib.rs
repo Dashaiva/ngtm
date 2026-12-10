@@ -3,7 +3,7 @@
 //! Pure logic and data types only: no UI, no OS calls. The platform layer fills in raw counters;
 //! this crate turns them into rates. Everything here is headless-testable.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -127,6 +127,84 @@ pub fn system_stats(prev: &SystemCounters, cur: &SystemCounters, wall_ns: u64) -
     }
 
     s
+}
+
+/// Combined disk throughput (read + write) in MiB/s between two samples.
+///
+/// System-wide disk = sum over processes present in both snapshots (a process that appears or
+/// disappears mid-interval contributes nothing rather than corrupting the rate).
+pub fn total_disk_mbps(prev: &[ProcCounters], cur: &[ProcCounters], wall_ns: u64) -> f64 {
+    if wall_ns == 0 {
+        return 0.0;
+    }
+    let prev_map: HashMap<u32, &ProcCounters> = prev.iter().map(|p| (p.pid, p)).collect();
+    let mut bytes = 0f64;
+    for p in cur {
+        if let Some(pp) = prev_map.get(&p.pid) {
+            bytes += p.read_bytes.saturating_sub(pp.read_bytes) as f64;
+            bytes += p.write_bytes.saturating_sub(pp.write_bytes) as f64;
+        }
+    }
+    let secs = wall_ns as f64 * 1e-9;
+    bytes / secs / (1024.0 * 1024.0)
+}
+
+/// One computed point of system history (what the Performance-tab graphs plot).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HistorySample {
+    pub cpu_pct: f64,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    /// Receive throughput, megabits per second.
+    pub net_rx_mbps: f64,
+    /// Transmit throughput, megabits per second.
+    pub net_tx_mbps: f64,
+    /// System disk throughput, MiB/s (sum of per-process IO).
+    pub disk_mbps: f64,
+}
+
+/// Bounded ring buffer of [`HistorySample`]s — oldest points evict when full.
+///
+/// The sampler feeds it at tick rate; the UI drains a snapshot for graphing. Capacity bounds
+/// memory regardless of uptime (120 samples ≈ 2 minutes at 1 Hz).
+#[derive(Debug, Clone)]
+pub struct HistoryBuffer {
+    cap: usize,
+    samples: VecDeque<HistorySample>,
+}
+
+impl HistoryBuffer {
+    pub fn new(cap: usize) -> Self {
+        HistoryBuffer { cap: cap.max(1), samples: VecDeque::with_capacity(cap.max(1)) }
+    }
+
+    pub fn push(&mut self, s: HistorySample) {
+        if self.samples.len() == self.cap {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(s);
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Oldest-first view of the retained samples.
+    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, HistorySample> {
+        self.samples.iter()
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +397,33 @@ mod tests {
         assert_eq!(g.background[0].name, "svc.exe");
         // The visible child's parent is visible too, so it nests at depth 1.
         assert_eq!(g.apps[1].depth, 1);
+    }
+
+    #[test]
+    fn total_disk_mbps_sums_processes_and_ignores_churn() {
+        let a = vec![
+            proc(1, 0, "x.exe", false),
+            proc(2, 0, "y.exe", false), // disappears before the next sample
+        ];
+        let mut c1 = a[0].clone();
+        c1.read_bytes = 5 * 1024 * 1024;
+        c1.write_bytes = 5 * 1024 * 1024;
+        let mut c2 = proc(3, 0, "z.exe", false); // fresh pid: true churn, not in prev
+        c2.read_bytes = 99 * 1024 * 1024; // must not count
+        let c = vec![c1, c2];
+        let mbps = total_disk_mbps(&a, &c, 1_000_000_000); // over 1 s
+        assert!((mbps - 10.0).abs() < 0.01, "got {mbps}");
+    }
+
+    #[test]
+    fn history_buffer_evicts_oldest_and_keeps_order() {
+        let mut h = HistoryBuffer::new(3);
+        for i in 0..5 {
+            h.push(HistorySample { cpu_pct: i as f64, ..Default::default() });
+        }
+        assert_eq!(h.len(), 3);
+        let vals: Vec<f64> = h.iter().map(|s| s.cpu_pct).collect();
+        assert_eq!(vals, vec![2.0, 3.0, 4.0]);
     }
 
     #[test]

@@ -13,4 +13,9 @@ pub use windows::{sample_system, snapshot_processes, visible_pids};
 pub mod services;
 
 #[cfg(windows)]
+pub mod sampler;
+#[cfg(windows)]
+pub use sampler::{SampleFrame, Sampler};
+
+#[cfg(windows)]
 pub mod startup;

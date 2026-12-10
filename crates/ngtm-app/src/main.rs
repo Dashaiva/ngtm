@@ -1,7 +1,7 @@
 //! ngtm-app — the application. For the sampling spike (chunks 1.1–1.4) this is a headless CLI that
 //! exercises the platform enumerator and the core delta math. The GPUI window lands in Phase 2.
 //!
-//! Modes: `--list` (default), `--watch [ms]`, `--bench [n]`, `--sys [ms]`, `--tree`.
+//! Modes: `--list` (default), `--watch [ms]`, `--bench [n]`, `--sys [ms]`, `--tree`, `--hist [n]`.
 
 use ngtm_core::{
     cpu_pct, disk_mbps, group_processes, system_stats, ProcCounters, SystemCounters,
@@ -27,6 +27,10 @@ fn main() {
             sys_watch(interval);
         }
         "--tree" => tree(),
+        "--hist" => {
+            let ticks = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
+            hist(ticks);
+        }
         _ => list(),
     }
 }
@@ -181,6 +185,41 @@ fn tree() {
         g.apps.len(),
         g.background.len()
     );
+}
+
+/// Run the background sampler for `ticks` frames and dump the ring-buffer history.
+fn hist(ticks: usize) {
+    use ngtm_platform::Sampler;
+    println!("sampler: collecting {ticks} frames (100ms tick), then history dump");
+    let s = Sampler::start_with(100, 5000, 60);
+    let mut frames = 0;
+    while frames < ticks {
+        match s.recv_timeout(std::time::Duration::from_secs(3)) {
+            Some(_) => frames += 1,
+            None => break,
+        }
+    }
+    let hist = s.history_snapshot();
+    println!(
+        "{:>4} {:>8} {:>8} {:>10} {:>10} {:>9}",
+        "#", "CPU%", "MEM%", "NET rx", "NET tx", "DISK"
+    );
+    for (i, h) in hist.iter().enumerate() {
+        let mem_pct = if h.mem_total_bytes > 0 {
+            h.mem_used_bytes as f64 / h.mem_total_bytes as f64 * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "{i:>4} {:>7.1}% {:>7.1}% {:>9.2}M {:>9.2}M {:>8.2}M",
+            h.cpu_pct,
+            mem_pct,
+            h.net_rx_mbps,
+            h.net_tx_mbps,
+            h.disk_mbps
+        );
+    }
+    println!("-- {} history samples (cap 60) --", hist.len());
 }
 
 fn truncate(s: &str, max: usize) -> String {
