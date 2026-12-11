@@ -1,0 +1,572 @@
+//! Global hotkey + tray shell (chunk 2.7b): a self-contained Win32 message window on a
+//! dedicated thread ("ngtm-shell") that owns the global hotkey (Ctrl+Alt+T), the tray icon,
+//! and the tray menu.
+//!
+//! Why its own thread/window: gpui owns the main window's message loop and gpui 0.3 exposes
+//! no raw message hook on Windows — hotkey/tray messages cannot be routed through the view.
+//! Instead this module creates a hidden window, pumps its own messages, and does the
+//! show/raise work right there (the shell thread is the thread that received the summoning
+//! input, so Windows foreground rules are satisfied without tricks). Only two kinds of events
+//! cross into the UI: informational "was summoned" notes and the tray menu's Exit.
+//!
+//! The tray icon is drawn in code (charcoal rounded tile + accent pulse line — the app's own
+//! brand colors from the design tokens), so no icon resource file is needed.
+//!
+//! R6 everywhere: hotkey already taken → tray-only shell; icon creation fails → no tray icon;
+//! window creation fails → no shell (the app is unaffected). Nothing here can crash the app.
+
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
+
+use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
+    DIB_RGB_COLORS,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_T,
+};
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetMessageW, GetCursorPos, GetWindowLongPtrW,
+    IsIconic, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON,
+    ICONINFO, MF_STRING, MSG, SW_RESTORE, SW_SHOW, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP,
+};
+
+/// Hotkey id (arbitrary; process-unique). "NG" in ASCII.
+const HOTKEY_ID: i32 = 0x4E47;
+/// Tray callback message (app-private range starts at WM_APP).
+const WM_TRAY: u32 = WM_APP + 1;
+/// Private shutdown message: UI → shell thread ("retire cleanly").
+const WM_SHELL_SHUTDOWN: u32 = WM_APP + 2;
+/// Tray menu item ids.
+const MENU_SHOW: usize = 101;
+const MENU_EXIT: usize = 102;
+/// Tray icon size (px). The notification area scales it; 32 is the safe standard.
+const ICON_SIZE: usize = 32;
+
+/// Brand colors for the tray icon — the app's own design tokens (window charcoal +
+/// default warm orange). Kept as plain bytes so the pure pixel functions stay token-free.
+const ICON_BG: [u8; 4] = [0x18, 0x18, 0x1C, 0xFF];
+const ICON_ACCENT: [u8; 4] = [0xE0, 0x8A, 0x3C, 0xFF];
+
+/// Events that cross from the shell thread into the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellEvent {
+    /// Ctrl+Alt+T was pressed. The window was already shown/raised by the shell thread.
+    Hotkey,
+    /// The tray icon was double-clicked. The window was already shown/raised.
+    TrayActivate,
+    /// The user chose Exit in the tray menu — the UI must quit the app.
+    Quit,
+}
+
+/// Handle to the running shell. Stored in the view; polled by the frame pump.
+/// Fully Send (the HWND travels as isize) — gpui view entities must stay Send.
+pub struct ShellHandle {
+    events: Receiver<ShellEvent>,
+    shell_hwnd: isize,
+    thread: thread::JoinHandle<()>,
+}
+
+impl ShellHandle {
+    /// Non-blocking event poll (same pattern as the sampler/svc channels).
+    pub fn try_recv(&self) -> Result<ShellEvent, TryRecvError> {
+        self.events.try_recv()
+    }
+
+    /// Retire the shell politely: tray icon out, hotkey unregistered, window destroyed,
+    /// thread exits. Fire-and-forget PostMessage — safe even if the thread already exited.
+    pub fn shutdown(&self) {
+        // SAFETY: shell_hwnd is the shell thread's own window for its whole life (created
+        // before the handle exists, destroyed only in its own thread after this message).
+        unsafe {
+            PostMessageW(self.shell_hwnd as HWND, WM_SHELL_SHUTDOWN, 0, 0);
+        }
+    }
+
+    /// Block until the shell thread retires (tests/lifecycle only).
+    pub fn wait(self) {
+        let _ = self.thread.join();
+    }
+}
+
+/// Spawn the shell thread: hidden message window + global hotkey + tray icon, watching
+/// `main_hwnd` (the gpui window, as a raw HWND value) for show/raise targets.
+/// Returns None when anything fails (R6 — the app runs fine without a shell).
+pub fn spawn_shell(main_hwnd: isize) -> Option<ShellHandle> {
+    let (tx, rx) = mpsc::channel::<ShellEvent>();
+    let (hwnd_tx, hwnd_rx) = mpsc::channel::<isize>();
+    let thread = thread::Builder::new()
+        .name("ngtm-shell".to_string())
+        .spawn(move || shell_thread(main_hwnd as HWND, tx, hwnd_tx))
+        .ok()?;
+    // The thread creates its window synchronously before handing the HWND back, so this
+    // blocking recv is bounded by window creation (~ms). R6: any failure = no shell.
+    let shell_hwnd = hwnd_rx.recv().ok()?;
+    Some(ShellHandle {
+        events: rx,
+        shell_hwnd,
+        thread,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Thread body
+// ---------------------------------------------------------------------------
+
+/// State parked in GWLP_USERDATA (owned by the shell thread; freed on WM_DESTROY).
+struct ShellState {
+    tx: Sender<ShellEvent>,
+    main_hwnd: HWND,
+}
+
+unsafe extern "system" fn wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+) -> isize {
+    if msg == WM_DESTROY {
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if raw != 0 {
+            // SAFETY: the pointer came from our own Box::into_raw in the thread body and is
+            // written exactly once; WM_DESTROY fires exactly once per window.
+            drop(unsafe { Box::from_raw(raw as *mut ShellState) });
+        }
+        PostQuitMessage(0);
+        return 0;
+    }
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if raw == 0 {
+        // Before USERDATA is set (creation-time messages) or after teardown: default.
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    // SAFETY: the pointer is a live ShellState for the window's working life (freed only on
+    // WM_DESTROY, handled above before any other message can observe a stale pointer).
+    let state = &*(raw as *const ShellState);
+    match msg {
+        WM_HOTKEY => {
+            if (wp as u32) == HOTKEY_ID as u32 {
+                show_and_raise(state.main_hwnd);
+                let _ = state.tx.send(ShellEvent::Hotkey);
+            }
+            0
+        }
+        WM_TRAY => {
+            // The tray callback carries the mouse message in the low word of lParam.
+            match (lp as u32) & 0xFFFF {
+                WM_LBUTTONDBLCLK => {
+                    show_and_raise(state.main_hwnd);
+                    let _ = state.tx.send(ShellEvent::TrayActivate);
+                }
+                WM_RBUTTONUP => show_tray_menu(hwnd),
+                _ => {}
+            }
+            0
+        }
+        WM_COMMAND => {
+            match (wp as u32 & 0xFFFF) as usize {
+                MENU_SHOW => show_and_raise(state.main_hwnd),
+                MENU_EXIT => {
+                    let _ = state.tx.send(ShellEvent::Quit);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_SHELL_SHUTDOWN => {
+            // DestroyWindow → WM_DESTROY → PostQuitMessage → the message loop exits →
+            // the thread body runs its cleanup (NIM_DELETE etc.).
+            DestroyWindow(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Show the main window (restoring it if minimized) and bring it to the foreground.
+/// Called on the shell thread — the thread that received the summoning input — so the
+/// Windows foreground lock is satisfied without tricks. Null target = harmless no-ops.
+fn show_and_raise(hwnd: HWND) {
+    // SAFETY: documented Win32 calls; a null/invalid hwnd fails the calls and returns.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// Right-click menu at the cursor: Show NGTM / Exit.
+fn show_tray_menu(shell_hwnd: HWND) {
+    // SAFETY: all calls documented; failures (null menu, etc.) degrade to "no menu".
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let show_text = wide("Show NGTM");
+        let exit_text = wide("Exit");
+        AppendMenuW(menu, MF_STRING, MENU_SHOW, show_text.as_ptr());
+        AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_text.as_ptr());
+        let mut pt = zeroed::<POINT>();
+        GetCursorPos(&mut pt);
+        // The tray window must be foreground or the menu can stay stuck until the next click.
+        SetForegroundWindow(shell_hwnd);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, shell_hwnd, ptr::null());
+        DestroyMenu(menu);
+    }
+}
+
+fn shell_thread(main_hwnd: HWND, tx: Sender<ShellEvent>, hwnd_tx: Sender<isize>) {
+    // SAFETY: every call below is documented Win32; each failure path degrades (R6) and
+    // the thread simply retires without a shell. Pointers handed to the API are live
+    // locals (wide-string buffers, zeroed structs) or thread-owned state.
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let class_name = wide("NGTMShell");
+        let mut wc: WNDCLASSEXW = zeroed();
+        wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class_name.as_ptr();
+        if RegisterClassExW(&wc) == 0 {
+            return; // R6: no class -> no shell, app unaffected
+        }
+
+        // Hidden WS_POPUP window (never shown; not in taskbar/alt-tab because it has no
+        // WS_VISIBLE and is a popup).
+        let shell_hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        );
+        if shell_hwnd.is_null() {
+            return; // R6: no window -> no shell
+        }
+        let state = Box::new(ShellState {
+            tx,
+            main_hwnd,
+        });
+        SetWindowLongPtrW(shell_hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+        // Hand the HWND back so spawn_shell can build the handle.
+        let _ = hwnd_tx.send(shell_hwnd as isize);
+
+        // Hotkey (R6: taken hotkey -> tray-only shell).
+        let hotkey_registered =
+            RegisterHotKey(shell_hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_T as u32)
+                != 0;
+
+        // Tray icon (R6: icon/window failures -> no tray icon, hotkey still works).
+        let hicon = build_tray_icon(ICON_SIZE);
+        let mut tray_added = false;
+        if !hicon.is_null() {
+            let tip = wide("NGTM — press Ctrl+Alt+T to open");
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = shell_hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAY;
+            nid.hIcon = hicon;
+            for (i, &ch) in tip.iter().enumerate().take(128) {
+                nid.szTip[i] = ch;
+            }
+            tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+        }
+
+        // Message loop (0 = WM_QUIT, -1 = error: retire quietly either way).
+        let mut msg = zeroed::<MSG>();
+        loop {
+            let r = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+            if r <= 0 {
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // Cleanup (reverse order of setup).
+        if tray_added {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = shell_hwnd;
+            nid.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        if hotkey_registered {
+            UnregisterHotKey(shell_hwnd, HOTKEY_ID);
+        }
+        if !hicon.is_null() {
+            DestroyIcon(hicon);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tray icon: pure pixel math + GDI assembly
+// ---------------------------------------------------------------------------
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Rounded-rectangle containment (SDF test): inside except beyond the corner quarter-circles.
+fn in_tile(x: f64, y: f64, s: f64, r: f64) -> bool {
+    let nx = x.clamp(r, s - r);
+    let ny = y.clamp(r, s - r);
+    let dx = x - nx;
+    let dy = y - ny;
+    dx * dx + dy * dy <= r * r
+}
+
+/// Pulse line center-y at column x: flat baseline, one spike (rise to peak, fall back).
+fn pulse_y(x: f64, baseline: f64, peak: f64, x1: f64, x2: f64, x3: f64) -> f64 {
+    if x < x1 || x > x3 {
+        baseline
+    } else if x < x2 {
+        baseline + (peak - baseline) * (x - x1) / (x2 - x1)
+    } else {
+        peak + (baseline - peak) * (x - x2) / (x3 - x2)
+    }
+}
+
+/// Top-down RGBA pixel buffer for the tray icon: charcoal rounded tile + accent pulse
+/// line (flat → spike → flat). Pure + unit-tested — no GDI needed for the math.
+pub fn tray_icon_rgba(size: usize) -> Vec<u8> {
+    let s = size as f64;
+    let r = (size / 5).max(2) as f64;
+    let baseline = 0.62 * s;
+    let peak = 0.30 * s;
+    let x1 = 0.28 * s;
+    let x2 = 0.46 * s;
+    let x3 = 0.64 * s;
+    let mut px = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let xf = x as f64 + 0.5;
+            let yf = y as f64 + 0.5;
+            if !in_tile(xf, yf, s, r) {
+                continue; // stays (0,0,0,0) — transparent corner
+            }
+            let yc = pulse_y(xf, baseline, peak, x1, x2, x3);
+            let color = if (yf - yc).abs() <= 1.5 {
+                ICON_ACCENT
+            } else {
+                ICON_BG
+            };
+            let i = (y * size + x) * 4;
+            px[i..i + 4].copy_from_slice(&color);
+        }
+    }
+    px
+}
+
+/// 1-bit AND mask (rows DWORD-padded, MSB first): 1 = transparent. Matches the RGBA
+/// corners exactly (both derive from `in_tile`).
+pub fn tray_icon_mask(size: usize) -> Vec<u8> {
+    let s = size as f64;
+    let r = (size / 5).max(2) as f64;
+    let stride = (size + 31) / 32 * 4;
+    let mut mask = vec![0u8; stride * size];
+    for y in 0..size {
+        for x in 0..size {
+            if !in_tile(x as f64 + 0.5, y as f64 + 0.5, s, r) {
+                mask[y * stride + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    mask
+}
+
+/// Assemble the HICON: 32bpp top-down DIB (pixels from the pure functions) + 1bpp mask
+/// → CreateIconIndirect. Source bitmaps are deleted (the icon owns copies). None on any
+/// GDI failure (R6 — the shell just runs without a tray icon).
+fn build_tray_icon(size: usize) -> HICON {
+    // SAFETY: GDI calls documented; every handle checked before use; the DIB bits pointer
+    // is written exactly `rgba.len()` bytes into an allocation of that exact size.
+    unsafe {
+        let rgba = tray_icon_rgba(size);
+        let mask_bits = tray_icon_mask(size);
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = size as i32;
+        bmi.bmiHeader.biHeight = -(size as i32); // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        // biCompression = 0 (BI_RGB) from zeroed.
+        let hdc = GetDC(ptr::null_mut());
+        let mut bits: *mut c_void = ptr::null_mut();
+        let hbm_color = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        ReleaseDC(ptr::null_mut(), hdc);
+        if hbm_color.is_null() || bits.is_null() {
+            return ptr::null_mut();
+        }
+        ptr::copy_nonoverlapping(rgba.as_ptr() as *const u8, bits as *mut u8, rgba.len());
+        let hbm_mask = CreateBitmap(size as i32, size as i32, 1, 1, mask_bits.as_ptr() as *const c_void);
+        if hbm_mask.is_null() {
+            DeleteObject(hbm_color);
+            return ptr::null_mut();
+        }
+        let mut ii = zeroed::<ICONINFO>();
+        ii.fIcon = 1;
+        ii.hbmMask = hbm_mask;
+        ii.hbmColor = hbm_color;
+        let hicon = CreateIconIndirect(&ii);
+        // The icon owns copies; release the sources.
+        DeleteObject(hbm_mask);
+        DeleteObject(hbm_color);
+        if hicon.is_null() {
+            return ptr::null_mut();
+        }
+        hicon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_rgba_shape_and_colors() {
+        let px = tray_icon_rgba(32);
+        assert_eq!(px.len(), 32 * 32 * 4);
+        // Corner (0,0): outside the rounded tile -> fully transparent.
+        assert_eq!(px[3], 0, "corner pixel must be transparent");
+        // Interior below the pulse (y=25, x=16): opaque charcoal.
+        let bi = (25 * 32 + 16) * 4;
+        assert_eq!(px[bi + 3], 255, "interior pixel must be opaque");
+        assert_eq!(&px[bi..bi + 3], &ICON_BG[..3], "interior is the charcoal tile");
+        // The pulse paints dozens of accent pixels (spike + flats).
+        let accents = px
+            .chunks(4)
+            .filter(|p| p[0] == ICON_ACCENT[0] && p[1] == ICON_ACCENT[1] && p[2] == ICON_ACCENT[2])
+            .count();
+        assert!(accents > 20, "pulse line too thin: {accents} accent pixels");
+        // Spike region: above the baseline near the peak column there must be accent.
+        let mut spike_found = false;
+        for y in 0..16 {
+            let i = (y * 32 + 14) * 4; // x=14 ~ peak column (0.46*32 ≈ 14.7)
+            if px[i] == ICON_ACCENT[0] && px[i + 3] == 255 {
+                spike_found = true;
+                break;
+            }
+        }
+        assert!(spike_found, "no accent pixels in the spike region");
+    }
+
+    #[test]
+    fn icon_mask_corners_transparent_interior_opaque() {
+        let mask = tray_icon_mask(32);
+        assert_eq!(mask.len(), 4 * 32, "32px rows are 4 bytes (DWORD-padded)");
+        // (0,0): MSB of byte 0 must be SET (transparent corner).
+        assert_ne!(mask[0] & 0x80, 0, "corner must be transparent in the mask");
+        // (16,16): interior — byte row 16*4, x/8 = 2, MSB must be CLEAR (opaque).
+        assert_eq!(mask[16 * 4 + 2] & 0x80, 0, "interior must be opaque in the mask");
+        // Mask and RGBA agree on the corner: both derive from in_tile.
+        let rgba = tray_icon_rgba(32);
+        assert_eq!(rgba[3], 0);
+    }
+
+    #[test]
+    fn pulse_geometry_sanity() {
+        let s = 32.0;
+        let (baseline, peak) = (0.62 * s, 0.30 * s);
+        let (x1, x2, x3) = (0.28 * s, 0.46 * s, 0.64 * s);
+        // Flat outside the spike span.
+        assert_eq!(pulse_y(2.0, baseline, peak, x1, x2, x3), baseline);
+        assert_eq!(pulse_y(30.0, baseline, peak, x1, x2, x3), baseline);
+        // Endpoints hit baseline; the peak column hits the peak.
+        assert!((pulse_y(x1, baseline, peak, x1, x2, x3) - baseline).abs() < 1e-9);
+        assert!((pulse_y(x2, baseline, peak, x1, x2, x3) - peak).abs() < 1e-9);
+        assert!((pulse_y(x3, baseline, peak, x1, x2, x3) - baseline).abs() < 1e-9);
+        // Mid-rise is between peak and baseline.
+        let mid = pulse_y((x1 + x2) / 2.0, baseline, peak, x1, x2, x3);
+        assert!(mid > peak && mid < baseline);
+    }
+
+    /// Live probe (ignored, run once manually — same convention as the other live probes):
+    /// the full shell lifecycle — spawn (hidden window + tray + hotkey), shutdown message,
+    /// thread retires. `main_hwnd = 0`: show/raise targets are null (harmless no-ops, R6);
+    /// the lifecycle is what's under test. If another NGTM instance holds Ctrl+Alt+T the
+    /// hotkey degrades to tray-only (still a valid shell).
+    #[test]
+    #[ignore = "live probe: spawns a real tray/hotkey shell; verified once manually at 2.7b"]
+    fn shell_live_spawns_and_shuts_down() {
+        let handle = spawn_shell(0).expect("shell thread should spawn");
+        // Give the thread a moment to finish tray/hotkey registration (it happens right
+        // after the HWND handoff that spawn_shell blocks on).
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        handle.shutdown();
+        handle.wait(); // must return: the thread retires on WM_DESTROY
+    }
+
+    /// Live probe (ignored, run once manually against the RUNNING app, from this foreign
+    /// test process): registering Ctrl+Alt+T must fail with ERROR_HOTKEY_ALREADY_REGISTERED
+    /// (1409) while the app's shell holds it. This is the hotkey verification when no input
+    /// simulation is available: "the key is taken" == "we have it". Requires a window to
+    /// receive messages, so a message-only window (HWND_MESSAGE) is created for the probe.
+    #[test]
+    #[ignore = "live probe: verifies the running app holds Ctrl+Alt+T; verified once manually at 2.7b"]
+    fn hotkey_probe_running_app_holds_ctrl_alt_t() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+        // SAFETY: documented Win32 calls; the probe degrades to an assertion failure (never
+        // a crash) on any unexpected state.
+        let ok = unsafe {
+            let hinst = GetModuleHandleW(ptr::null());
+            let class_name = wide("NGTMHotkeyProbe");
+            let mut wc: WNDCLASSEXW = zeroed();
+            wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class_name.as_ptr();
+            assert_ne!(RegisterClassExW(&wc), 0, "probe class registration failed");
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                hinst,
+                ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "probe message-only window failed");
+            RegisterHotKey(hwnd, 0x1234, MOD_CONTROL | MOD_ALT, VK_T as u32)
+        };
+        if ok != 0 {
+            panic!("Ctrl+Alt+T registered from the probe: the running app does NOT hold it");
+        }
+        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        assert_eq!(
+            err,
+            1409, // ERROR_HOTKEY_ALREADY_REGISTERED
+            "hotkey registration failed for an unexpected reason ( GetLastError()=={err} )"
+        );
+    }
+}

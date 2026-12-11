@@ -3002,6 +3002,7 @@ dependencies = [
  "gpui_platform",
  "ngtm-core",
  "ngtm-platform",
+ "raw-window-handle",
 ]
 
 [[package]]

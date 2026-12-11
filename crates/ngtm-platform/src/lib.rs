@@ -44,3 +44,8 @@ pub use app_icons::{app_icon_for_path, app_icon_for_pid, encode_bmp32, exe_path_
 pub mod process_details;
 #[cfg(windows)]
 pub use process_details::{details_of_pid, ProcessDetails};
+
+#[cfg(windows)]
+pub mod shell;
+#[cfg(windows)]
+pub use shell::{spawn_shell, ShellEvent, ShellHandle};

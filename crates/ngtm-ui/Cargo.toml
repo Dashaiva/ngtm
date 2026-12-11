@@ -11,6 +11,9 @@ gpui = { workspace = true }
 gpui_platform = { workspace = true }
 ngtm-core = { workspace = true }
 ngtm-platform = { workspace = true }
+# 2.7b: the window's HWND comes from gpui's HasWindowHandle impl; this is the same
+# crate+version gpui itself uses (0.6.x), so the handle types line up.
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 # test-support brings TestAppContext (headless window + input simulation) for the

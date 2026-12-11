@@ -28,6 +28,7 @@ use ngtm_platform::{
 use ngtm_platform::startup::list_startup_apps;
 use ngtm_platform::users::list_sessions;
 use ngtm_platform::session_of_pid;
+use ngtm_platform::shell::{ShellEvent, ShellHandle};
 use ngtm_platform::services::{list_services, start_service, stop_service};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -168,6 +169,9 @@ pub struct ProcessesView {
     last_cpu_map: HashMap<u32, f64>,
     /// Users page (2.7a): activation-time snapshot (sessions + one-shot pid→session map).
     users: Option<Vec<UserRow>>,
+    /// Global hotkey + tray shell (2.7b): installed by the window init (lib.rs) once the
+    /// shell thread is up; polled by the frame pump.
+    shell: Option<ShellHandle>,
     /// Test-only render counter: how many times `render()` actually ran (cached prepaints do
     /// not call it). Used by `hover_repaint_tests` to prove pointer-driven repaints happen
     /// independently of the sampler tick — owner report 2026-12-11: hover highlight only
@@ -544,6 +548,7 @@ impl ProcessesView {
             details: None,
             last_cpu_map: HashMap::new(),
             users: None,
+            shell: None,
             #[cfg(test)]
             render_count: 0,
         }
@@ -774,6 +779,13 @@ impl ProcessesView {
             &self.last_cpu_map,
             &sid_map,
         ));
+    }
+
+    /// Install the global-hotkey/tray shell (2.7b) — called from the window init (lib.rs)
+    /// once the shell thread is up. The view's fields stay private, so installation is a
+    /// method (same convention as `select_service`).
+    pub(crate) fn install_shell(&mut self, shell: ShellHandle) {
+        self.shell = Some(shell);
     }
 
     /// Display name of the selected service (falls back to the SCM key when the list hasn't
@@ -2459,6 +2471,7 @@ impl Render for ProcessesView {
 pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<ProcessesView>) {
     window.on_next_frame(move |window, cx| {
         let mut changed = false;
+        let mut quit = false;
         let alive = weak
             .update(cx, |v, vcx| {
                 while let Some(frame) = v.sampler.try_recv() {
@@ -2473,12 +2486,35 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
                 if v.pump_svc_actions() {
                     changed = true;
                 }
+                // Shell events (2.7b): hotkey/tray summons were already handled on the
+                // shell thread (window shown/raised there); the UI only reports them and
+                // honors Exit (retire the tray cleanly first, then quit the app).
+                if let Some(shell) = v.shell.as_ref() {
+                    while let Ok(ev) = shell.try_recv() {
+                        match ev {
+                            ShellEvent::Hotkey => {
+                                v.status_msg = Some("Summoned with Ctrl+Alt+T".to_string());
+                            }
+                            ShellEvent::TrayActivate => {
+                                v.status_msg = Some("Summoned from the tray".to_string());
+                            }
+                            ShellEvent::Quit => {
+                                shell.shutdown();
+                                quit = true;
+                            }
+                        }
+                        changed = true;
+                    }
+                }
                 if changed {
                     vcx.notify();
                 }
             })
             .is_ok();
-        if alive {
+        if quit {
+            cx.quit();
+        }
+        if alive && !quit {
             schedule_frame_pump(window, weak);
         }
     });

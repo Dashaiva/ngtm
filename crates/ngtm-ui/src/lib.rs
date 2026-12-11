@@ -47,6 +47,27 @@ pub fn run() {
                 let view = cx.new(|cx| processes::ProcessesView::new(cx));
                 let weak = view.downgrade();
                 processes::schedule_frame_pump(window, weak);
+                // 2.7b: global hotkey + tray shell. gpui owns the main window's message
+                // loop and gpui 0.3 has no raw message hook, so the shell runs as its own
+                // hidden Win32 window on its own thread (ngtm_platform::shell). The HWND
+                // comes from gpui's HasWindowHandle impl; failures degrade silently (R6 —
+                // eprintln lands in the smoke log, nowhere in production).
+                {
+                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    match window.window_handle() {
+                        Ok(handle) => match handle.as_raw() {
+                            RawWindowHandle::Win32(wh) => {
+                                if let Some(shell) =
+                                    ngtm_platform::shell::spawn_shell(wh.hwnd.get())
+                                {
+                                    view.update(cx, |v, _| v.install_shell(shell));
+                                }
+                            }
+                            _ => eprintln!("shell: non-Windows window handle; hotkey/tray disabled"),
+                        },
+                        Err(_) => eprintln!("shell: window handle unavailable; hotkey/tray disabled"),
+                    }
+                }
                 view
             },
         )
