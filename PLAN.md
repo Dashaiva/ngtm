@@ -215,11 +215,11 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   THIRD_PARTY_LICENSES.md generated from the REAL build graph (`cargo tree --workspace`:
   268 crates, zero unknown) by scripts/third_party_licenses.py; docs/distribution.md.
   **Portable exe VERIFIED standalone** (zip extracted clean, ran with no other instance,
-  liveness + 70 threads + 794 handles + responding). **Owner blockers:** (1) code-signing
-  cert (everything unsigned → SmartScreen), (2) Scoop bucket repo + release URLs (manifest
-  placeholders OWNER_REPO), (3) update infrastructure (nothing phones home today),
-  (4) Inno Setup install decision (declined-by-default per the 2026-12-11 no-install
-  ruling — say the word and `winget install JRSoftware.InnoSetup` goes in).
+  liveness + 70 threads + 794 handles + responding). **Owner blockers — RESOLVED (owner
+  23:05 UTC):** (1) code-signing cert → **defer for now**; (2) Scoop bucket repo + release
+  URLs → **defer for now**; (3) update infrastructure → **acknowledged, no action**;
+  (4) Inno Setup install → **noted, added to the owner to-do list** (install only on
+  explicit go-ahead).
   Delivered instance redeployed with 3.2: pid 9336, WS 69.9 MB.
 - ✅ **3.4** Benchmarks vs TM / Process Explorer; ARM64 build; crash-isolation review. — lead.
   **Benchmark round 1 DONE (2026-12-11 20:23 UTC):** 5-round cold-start protocol (alternating
@@ -294,6 +294,34 @@ GPU detail pane → per-process Net.
 - ⬜ Per-process GPU counters. ⬜ App history. ⬜ Auto-update hardening.
 - Memory tile already at parity (used/total + %).
 
+## Phase 5+ — Post-parity roadmap (owner-authored spec, 2026-12-11 23:05 UTC)
+
+**Spec: `docs/post_parity_roadmap.md`** — owner-authored detailed feature spec for
+everything after feature parity. **This is what we work on after Phase 4 parity is done
+and signed off.** Headlines:
+
+- ⬜ **Phase 5 — Power-user UX & table ergonomics:** freeze-list toggle + anti-jump sort,
+  Grouped/Flat/Tree view modes, multi-select & batch ops, omnibox filter tokens
+  (`pid:1234`, `cpu:>10`, `mem:>500m`, `-svchost`…), window-picker crosshair, reversible
+  taskmgr.exe IFEO takeover (Shift escape hatch).
+- ⬜ **Phase 6 — Developer & deep inspection:** Ports tab, lock finder, Details inspector
+  (CWD/env/PATH/modules), threads/wait chains/stacks, Chromium/Electron + WSL2
+  attribution, companion CLI `--json`.
+- ⬜ **Phase 7 — Process control & rules engine:** suspend/resume, topology-aware core
+  picker + persistent `rules.ini`, persistent EcoQoS, power plans/keep-awake,
+  smart-restraint governor (dry-run first).
+- ⬜ **Phase 8 — Observability & security:** bounded flight recorder, per-file disk paths
+  (on-tab ETW), sensor bridge (NVML/ADLX/HWiNFO), multi-tray + click-through mini-graphs,
+  Authenticode cache / privacy indicators / Autoruns-lite.
+
+**Activation gate (from the spec):** no Phase 5 chunks while Phase 4 parity work is open,
+unless explicitly instructed. The spec also carries the standing guardrails: zero-dep
+ngtm-core, no serde/toml/tokio without owner approval, no per-process syscalls on the
+1 Hz tick (heavy inspection on-demand/throttled/cached), hot-path budget protection
+(re-run `--bench 200` on hot-path-touching chunks), `catch_unwind`-isolated workers,
+lenient `key=value` persistence, standard user by default + on-demand UAC via the
+elevated-child pattern.
+
 ## Current focus
 
 Phase 1 complete (1.1–1.5c; NT bulk 1.1b **LANDED** `29834ad` — NT primary, Toolhelp fallback). **2.1–2.3 done** —
@@ -325,6 +353,12 @@ window on launch — direct-exe schtasks pattern); live instance pid 15308 on `0
 spec — indented children, group-wide hover wash in the mouse-over shade, per-column utilization
 heat gradient incl. header totals (TM screenshot reference). Implemented + tested (220/0/7),
 release delivered as pid 2280. See the 3.5 board line + HANDOFF.
+**Update 2026-12-11 (23:05 UTC round):** **Phase 3 COMPLETE** — 3.2 + 3.3 buildable scope
+landed, portable exe verified standalone, delivered pid 9336. Owner ruled the 3.3
+distribution blockers (cert + Scoop deferred; update infra acknowledged; Inno Setup on the
+owner to-do list). Owner authored `docs/post_parity_roadmap.md` (Phases 5–8 spec) — now
+referenced on the board as **Phase 5+**; that is the post-parity work queue. Next: **Phase 4
+parity items on the owner's go** (recommended internal order on the board).
 
 ## Worker log (running)
 

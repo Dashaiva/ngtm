@@ -19,11 +19,20 @@
     iscc), THIRD_PARTY_LICENSES.md from the real build graph (`cargo tree --workspace`, 268
     crates, zero unknown; scripts/third_party_licenses.py), docs/distribution.md. **Portable
     exe verified standalone** (clean-dir extract, ran with no other instance, liveness/threads/
-    handles/responding). **Owner blockers surfaced, not guessed:** code-signing cert, Scoop
-    bucket repo + release URLs (OWNER_REPO placeholders), update infra (app never phones home),
-    Inno Setup install decision (no-install ruling stands until owner says otherwise).
+    handles/responding). **Owner blockers RESOLVED (23:05 UTC):** code-signing cert →
+    **defer**; Scoop bucket repo + release URLs → **defer**; update infra → acknowledged,
+    no action; Inno Setup install → **owner to-do list** (install only on explicit go-ahead).
   - Delivered instance redeployed WITH 3.2: **pid 9336** via schtasks "NGTM" (WS 69.9 MB,
     70 threads, 771 handles, responding).
+- **PHASE 5+ ROADMAP LANDED (owner 23:05 UTC).** Owner authored `docs/post_parity_roadmap.md`
+  (committed with this handoff): detailed Phases 5–8 spec — 5 power-user UX (freeze list,
+  view modes, multi-select, filter tokens, window-picker, IFEO takeover), 6 deep inspection
+  (ports, lock finder, details inspector, wait chains, attribution, CLI --json), 7 process
+  control + rules engine, 8 flight recorder / sensors / security. Board carries it as the
+  **Phase 5+ section**; its activation gate: **no Phase 5 chunks while Phase 4 parity work
+  is open, unless explicitly instructed.** Guardrails in the spec: zero-dep ngtm-core, no
+  serde/toml/tokio without owner approval, no per-process syscalls on the 1 Hz tick, re-run
+  `--bench 200` on hot-path-touching chunks.
 
 - **3.5 visual pass DONE (owner 22:30 UTC: "3.5 looks great").** Grouping parity + heat gradient
   confirmed. Owner then asked when old-TM **feature parity** lands (Processes has no Net column;
@@ -426,53 +435,19 @@
 
 ## Next task (exact, in order)
 
-1. **3.4 COMPLETE (owner "finish 3.4" 21:42 UTC).** All three sub-items landed: benchmark round
-   1 (reported 20:25 UTC — footprint 23.0 vs TM 71.7 MB, window 0.21 vs 0.38 s, idle CPU 0.09%
-   vs 0.17%, tick p50 2.76 ms), crash isolation (hardening `740030b` + doc, see Current state),
-   ARM64 (code type-checks for aarch64-pc-windows-msvc; artifact link blocked on the
-   un-installed VS ARM64 build-tools component — owner approval pending). **Nothing
-   user-requested outstanding; awaiting owner steer.** Optional (unanswered offers, do not act
-   without steer): reopen TM comparison; benchmark round 2 refresh.
-2. **Owner visual pass on `03f28f4` — DONE (16:18 UTC round):** theme switches + density
-   confirmed good; the three fixes (Disk "MB/s", generic icon, no DOS window) shipped and the
-   owner moved on to the nav-rail ask. Current visual ask: the nav rail (collapse/expand,
-   icon-only strip, persistence across restart).
-
-3. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
-   vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
-   match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
-   Rust 1.100. Owner data-refresh principle (2026-12-11): a refresh may only affect where its
-   data is visible — the hover fix restores that separation for repaints.
-   **2.6b Services follow-ups (documented deltas, deliberately not half-built):** Restart
-   action (needs stop→start state machine + state polling), Services context menu (the existing
-   menu is pid-keyed; services need a name-keyed variant), on-demand UAC for service control
-   (currently access-denied surfaces as a mapped Win32 message — the app runs non-elevated).
-3. **2.4c UI-basics remaining** (lead, per owner UX review + docs/design-language.md):
-   **LANDED pass 1 (`3da6035`):** hand-drawn 16px glyph icons (`icons.rs`: canvas +
-   `paint_path` — gpui 0.3 has no `svg()`), nav glyphs (accent when active), toolbar
-   icon+label buttons; persistent toolbar (Run new task / End task) in the top bar's trailing
-   slot. **Deferred with rationale:** status glyphs (eco readback broken on 26100; no
-   suspended-state query). **LANDED pass 2 (`ce75e80`):** app identity icons — platform
-   `app_icons.rs` (SHGetFileInfo → GetDIBits 32bpp top-down → RGBA, exe-path cache; build-26100
-   finding: GetDIBits needs a real DC — NULL fails err 87) + dependency-free top-down BMP
-   encoder + UI icon worker thread + reserved 16+6px row slot + owner naming rule (with an icon,
-   drop the exe extension — `row_label()` shared by renderer and autofit). Worker `f88dde48`
-   stays parked (not revived). LANDED earlier: columns
-   sort/resize/shift + double-click auto-fit `d22fb7c` + refit-on-resize `6061cd7`, interaction
-   batch `95bee7a`, carets, virtualization, hover layer, nav labels + collapsible sections
-   `7201aee`, hover repaint fix `29f2fec`.
-4. **2.4b Run new task — LANDED `1beb3d1`** (dialog + ShellExecuteEx/runas on-demand UAC +
-   persistent toolbar slot). Design decisions recorded in design-language.md §3 (toolbar lives
-   in the top bar's trailing slot; Efficiency mode stays context-menu-only until the EcoQoS
-   readback works on 24H2). Owner check when back: the dialog flow (type → Run → new process
-   appears; blank → Run disabled-look; bad name → error line; checkbox → UAC prompt).
-5. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`.
-6. **1.1b — NT bulk enumeration: LANDED `29834ad`.** Build-26100 layout decoded empirically
-   (`nt_offset_discovery`, ignored test), struct offsets guarded in code
-   (`nt_struct_offsets_match_verified_layout`), startup self-check falls back to Toolhelp on
-   mismatch. If a Windows update shifts the layout: re-run the discovery test, update the
-   struct, re-run `nt_matches_toolhelp_baseline`. Do NOT hand-lay-out blind (R3).
-7. No worker chunks queued; Phase 1 data is complete.
+1. **Phase 4 — TM feature parity (next work; owner has NOT yet given the go).** Board order:
+   per-adapter Net tiles → per-disk tiles → CPU GHz → machine-wide GPU → GPU detail pane →
+   per-process Net (plus per-process GPU / app history / auto-update hardening as listed).
+2. **After Phase 4 sign-off: Phase 5+ per `docs/post_parity_roadmap.md`** (activation gate
+   forbids starting while Phase 4 work is open). Follow the spec's chunk discipline
+   (design note → core → platform → ui → app, tests + clippy + bench deltas, one-worker cap).
+3. **Owner to-do (not agent action):** Inno Setup install decision; code-signing cert and
+   Scoop bucket deferred by owner 23:05 UTC — revisit only if owner raises them.
+4. **Optional follow-ups (values-aligned, do not act without steer):** event-driven sampler
+   wake (vsync-paced `on_next_frame` today; re-verify `App::spawn`/`AsyncFnOnce` on stable
+   Rust first); scroll-into-view for arrow navigation (selection can move off-screen);
+   2.6b services deltas (Restart action, name-keyed context menu, on-demand UAC for service
+   control); benchmark round 2 refresh; TM comparison reopen.
 
 ## Gotchas (learned this session)
 
