@@ -73,8 +73,19 @@
   Scrollbar: list `track_scroll(&handle)` + 12px gutter column; thumb geometry from
   handle `bounds()/max_offset()/offset()`; drag via thumb `on_mouse_down` + window-level
   mouse-move/up listeners (weak entity) writing `handle.set_offset()`.
-- **Worker:** all Phase 1 chunks done (1.5a/1.5b/1.5c). Session `f88dde48` reusable via
-  `sessions_send`; no chunks queued.
+- **2.4a platform actions (worker, `8e4e1d5`):** `actions.rs` — `terminate_process(pid, tree)`
+  (WM_CLOSE grace 2s → TerminateProcess; post-order cycle-safe tree), `set_efficiency_mode` /
+  `efficiency_mode` (EcoQoS). Build-26100 findings: set needs `PROCESS_SET_INFORMATION` (quota
+  alone → err 5); **readback `GetProcessInformation(ProcessPowerThrottling)` is broken on this
+  build (err 87 even on own process)** → `efficiency_mode` returns `Ok(None)` here, checkmark
+  state unavailable on 24H2 (set path works; toggle functional). windows-sys class is
+  `ProcessPowerThrottling`/`PROCESS_POWER_THROTTLING_STATE {Version, ControlMask, StateMask}` —
+  semantics live in the `StateMask` bit, there is NO `PowerThrottlingOff` field.
+- **2.4 UI (lead, `e84b34b`):** right-click context menu (End task tree-aware for apps /
+  End process tree / End process / Efficiency mode toggle) + Delete-key end task + geometry-checked
+  dismiss layer (no stop_propagation needed). Headless menu tests in-process (real view + real
+  sampler frames + simulated input). 46 tests green.
+- **Worker:** 2.4a done. Session `f88dde48` reusable via `sessions_send`; no chunks queued.
 - **egui contingency scaffolding (owner ask, 2026-12-10):** what carries over to a pivot —
   `ngtm-core` (all data math, zero UI deps), `ngtm-platform` (all Win32 enumeration, zero UI deps),
   `ngtm-ui/src/tokens.rs` (plain u32 colors + f32 sizes; gpui `rgb()`/`px()` and egui `Color32`/`
@@ -85,8 +96,10 @@
 
 ## Next task (exact, in order)
 
-1. **2.4 Actions** (lead, next): End task (tree-aware via the process tree; `TerminateProcess` +
-   graceful `WM_CLOSE` attempt first), Efficiency mode (EcoQoS), Run new task dialog.
+1. **2.4b Run new task** (lead): top-bar "New task" button + dialog (text input, "with admin
+   rights" checkbox) → platform `run_new_task` (ShellExecuteEx; `runas` verb for the elevation
+   checkbox — on-demand UAC is an owner-confirmed feature). End task + Efficiency mode +
+   context menu + Delete key already landed (`8e4e1d5`, `e84b34b`).
 2. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`
    (CPU/mem/disk/net ring buffers) + totals.
 3. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
