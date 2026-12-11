@@ -16,9 +16,10 @@
   (hover repaint immediate — id fix) · `29b1b5d` (docs) · `f072a14`
   (tiny-window resize crash fixed) · `e9efb4b` (docs) · `6232d52`
   (friendly process names) · `9b3707b` (truncate long labels) · `7efdd80` (docs) ·
-  **`d22fb7c`** (double-click column auto-fit; current).
-- **Builds/tests:** `cargo test --workspace` → **72 passed, 2 ignored** (19 core, 23 platform,
-  27 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
+  `d22fb7c` (double-click column auto-fit) · **`6061cd7`** (columns refit to window width on
+  resize; current).
+- **Builds/tests:** `cargo test --workspace` → **77 passed, 2 ignored** (19 core, 23 platform,
+  32 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
   EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session lookups are on-demand
   (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in 1.5c review). The NT bulk path
   (1.1b) that would cut this is **blocked** on a build-26100-verified struct (R3); Toolhelp is
@@ -166,14 +167,18 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the auto-fit build** (relaunched 2026-12-11 ~06:00 UTC): hover fix +
+1. **Owner test pass on the refit build** (relaunched 2026-12-11 ~06:20 UTC): hover fix +
    tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
    names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
-   friendly AND raw exe name; `9b3707b` truncates long labels) and **double-click column
+   friendly AND raw exe name; `9b3707b` truncates long labels), **double-click column
    auto-fit** (`d22fb7c` — double-click a `<>` boundary resizes that column to its widest
-   content). Ask him to (a) eyeball names vs TM, (b) try double-click column autofit. **App
-   icons** (companion ask) are the separate 2.4c platform chunk — queued to worker `f88dde48`,
-   not yet wired. Nav labels + section collapse still await confirmation.
+   content), and **columns refit to window width on resize** (`6061cd7` — narrowing the window
+   compresses columns to fit instead of overflowing behind the horizontal scrollbar; Name is the
+   flexible column, numeric columns squeeze by headroom-share only when Name bottoms out).
+   Ask him to (a) eyeball names vs TM, (b) try double-click column autofit, (c) resize the window
+   horizontally and confirm columns compress to fit + re-expand makes room. **App icons**
+   (companion ask) are the separate 2.4c platform chunk — queued to worker `f88dde48`, not yet
+   wired. Nav labels + section collapse still await confirmation.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
@@ -187,8 +192,9 @@
    the icon chunk (2026-12-11): when a row shows an icon, drop the file extension from the
    displayed name** ("Google Chrome", not "GoogleChrome.exe") — applies to the exe-name fallback;
    friendly FileDescription already has none. LANDED so far: columns sort/resize/shift +
-   double-click auto-fit `d22fb7c`, interaction batch `95bee7a`, carets, virtualization, hover
-   layer, nav labels + collapsible sections `7201aee`, hover repaint fix `29f2fec`.
+   double-click auto-fit `d22fb7c` + refit-on-resize `6061cd7`, interaction batch `95bee7a`,
+   carets, virtualization, hover layer, nav labels + collapsible sections `7201aee`, hover
+   repaint fix `29f2fec`.
 4. **2.4b Run new task** (lead): dialog + ShellExecuteEx/runas (on-demand UAC).
 5. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`.
 6. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct

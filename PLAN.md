@@ -87,7 +87,7 @@ Phase 1 complete (1.1–1.5c; NT bulk 1.1b **blocked**, R3; Toolhelp primary). *
 the app window now shows a live process list. Owner decision 2026-12-10: **keep GPUI, leave
 egui-fallback scaffolding** (core/platform/tokens are toolkit-agnostic). Since: **friendly process
 names** (`6232d52`, TM-style FileDescription display) + **double-click column auto-fit**
-(`d22fb7c`). Next: **app identity icons** (2.4c platform chunk — HICON→RGBA→PNG cache→gpui `img()`;
+(`d22fb7c`) + **columns refit to window width on resize** (`6061cd7`). Next: **app identity icons** (2.4c platform chunk — HICON→RGBA→PNG cache→gpui `img()`;
 owner rule: **with an icon, drop the file extension from the displayed name**), **2.4 actions**
 (End task tree-aware, Efficiency mode, Run new task), **2.5 Performance** page (ring-buffer
 graphs from the Sampler history), then 2.6/2.7.
