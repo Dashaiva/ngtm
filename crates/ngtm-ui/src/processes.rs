@@ -22,8 +22,8 @@ use gpui::{
 };
 use ngtm_core::{cpu_pct, group_processes, ProcCounters};
 use ngtm_platform::{
-    app_icon_for_path, app_icon_for_pid, encode_bmp32, set_efficiency_mode, terminate_process,
-    efficiency_mode, SampleFrame, Sampler, TerminateOutcome,
+    app_icon_for_path, app_icon_for_pid, details_of_pid, encode_bmp32, exe_path_of_pid,
+    set_efficiency_mode, terminate_process, efficiency_mode, SampleFrame, Sampler, TerminateOutcome,
 };
 use ngtm_platform::startup::list_startup_apps;
 use ngtm_platform::services::{list_services, start_service, stop_service};
@@ -32,6 +32,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 
+use crate::details::{self as details_page, DetailsData};
 use crate::icons::{self, IconName};
 use crate::performance;
 use crate::run_dialog::RunDialog;
@@ -156,6 +157,9 @@ pub struct ProcessesView {
     /// and the selection (SCM key name).
     services: Option<Vec<services_page::ServiceRow>>,
     selected_service: Option<String>,
+    /// Details page (2.6c): activation-time snapshot of the selected process (row +
+    /// on-demand extras). None = no selection (caption path).
+    details: Option<DetailsData>,
     /// Test-only render counter: how many times `render()` actually ran (cached prepaints do
     /// not call it). Used by `hover_repaint_tests` to prove pointer-driven repaints happen
     /// independently of the sampler tick — owner report 2026-12-11: hover highlight only
@@ -292,7 +296,7 @@ fn content_w(col_w: &[f32; 4]) -> f32 {
 /// - ≥ 10 MiB → whole ("23M", "19088M") so big sets don't carry a meaningless fraction.
 /// Shared by the row renderer and [`col_content`] so the auto-fit width measures exactly
 /// what gets painted.
-fn fmt_mem(mib: f64) -> String {
+pub(crate) fn fmt_mem(mib: f64) -> String {
     if mib <= 0.0 {
         "0M".to_string()
     } else if mib < 0.1 {
@@ -529,6 +533,7 @@ impl ProcessesView {
             svc_rx,
             services: None,
             selected_service: None,
+            details: None,
             #[cfg(test)]
             render_count: 0,
         }
@@ -709,6 +714,34 @@ impl ProcessesView {
     fn load_services(&mut self) {
         let svcs = list_services();
         self.services = Some(services_page::build_rows(&svcs));
+    }
+
+    /// Load the Details snapshot (2.6c): the selected process's latest per-tick row merged
+    /// with the on-demand extras (command line, handle count) + exe path. Re-fetched on
+    /// every page activation. The platform reads are bounded-fast (unlike SCM, nothing here
+    /// can block for seconds), so they run inline — no worker.
+    fn load_details(&mut self) {
+        let pid = match self.selected {
+            Some(pid) => pid,
+            None => {
+                self.details = None;
+                return;
+            }
+        };
+        let row = self
+            .prev
+            .as_ref()
+            .and_then(|procs| procs.iter().find(|p| p.pid == pid));
+        let ppid_name = row
+            .and_then(|r| {
+                self.prev
+                    .as_ref()
+                    .and_then(|procs| procs.iter().find(|p| p.pid == r.ppid))
+            })
+            .map(|p| p.display_name().to_string());
+        let extras = details_of_pid(pid);
+        let path = exe_path_of_pid(pid);
+        self.details = Some(DetailsData::from_parts(pid, row, &extras, path, ppid_name));
     }
 
     /// Display name of the selected service (falls back to the SCM key when the list hasn't
@@ -2019,9 +2052,18 @@ impl Render for ProcessesView {
                         cx,
                     )),
             );
+        } else if self.active_page == "Details" {
+            // Chunk 2.6c: activation-time snapshot of the selected process's details.
+            content = content.child(
+                div()
+                    .id("details-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(details_page::page(theme, self.details.as_ref())),
+            );
         } else {
             let when = match self.active_page.as_str() {
-                "Details" => "chunk 2.6",
                 "Users" => "chunk 2.7",
                 _ => "a later chunk",
             };
@@ -2069,6 +2111,10 @@ impl Render for ProcessesView {
                 }
                 if target == "Services" {
                     this.load_services();
+                }
+                // 2.6c: the Details sheet is an activation-time snapshot of the selection.
+                if target == "Details" {
+                    this.load_details();
                 }
                 cx.notify();
             }));
@@ -4008,6 +4054,90 @@ mod services_page_tests {
         // The snapshot refreshed after the reply (state changed by definition — even a
         // failed one leaves the list coherent).
         assert!(win.read(|v, _| v.services.is_some()));
+        win.draw();
+    }
+}
+
+/// Details page (2.6c): caption path (no selection), vanished-selection degradation, and a
+/// synthetic full sheet render. All deterministic — no sampler frames, no machine-dependent
+/// row counts (the one live read is the self-process probe, already covered platform-side).
+#[cfg(test)]
+mod details_page_tests {
+    use super::test_harness::open_view;
+    use ngtm_core::ProcCounters;
+    use ngtm_platform::ProcessDetails;
+
+    #[test]
+    fn no_selection_renders_caption() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Details".to_string();
+            v.load_details(); // no selection -> details stays None
+            cx.notify();
+        });
+        assert!(win.read(|v, _| v.details.is_none()));
+        win.draw(); // caption path must render
+    }
+
+    #[test]
+    fn stale_selection_degrades_to_vanished_sheet() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            // u32::MAX can never be a live pid: the row lookup misses and the platform
+            // reads degrade to None (R6 — the sheet renders, never fails).
+            v.selected = Some(u32::MAX);
+            v.active_page = "Details".to_string();
+            v.load_details();
+            cx.notify();
+        });
+        let vanished = win.update(|v, _, _| {
+            let d = v.details.as_ref().expect("sheet data must exist");
+            (d.vanished(), d.pid)
+        });
+        assert!(vanished.0, "missing pid must render as vanished");
+        assert_eq!(vanished.1, u32::MAX);
+        win.draw(); // vanished path must render
+    }
+
+    #[test]
+    fn full_sheet_renders_with_synthetic_row() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            let row = ProcCounters {
+                pid: 4242,
+                ppid: 1,
+                name: "synthetic.exe".to_string(),
+                friendly_name: Some("Synthetic App".to_string()),
+                threads: 3,
+                user_ticks: 500_000,
+                kernel_ticks: 700_000,
+                read_bytes: 0,
+                write_bytes: 0,
+                working_set: 8 * 1024 * 1024,
+                private_bytes: 2 * 1024 * 1024,
+                visible: false,
+            };
+            let extras = ProcessDetails {
+                command_line: Some("synthetic.exe --test".to_string()),
+                handle_count: Some(99),
+            };
+            v.details = Some(super::details_page::DetailsData::from_parts(
+                4242,
+                Some(&row),
+                &extras,
+                Some("C:\\synthetic.exe".to_string()),
+                Some("System (native)".to_string()),
+            ));
+            v.active_page = "Details".to_string();
+            cx.notify();
+        });
+        let ok = win.update(|v, _, _| {
+            v.details
+                .as_ref()
+                .map(|d| !d.vanished() && d.cpu_ticks == Some(1_200_000))
+                .unwrap_or(false)
+        });
+        assert!(ok, "synthetic sheet must carry the merged row");
         win.draw();
     }
 }

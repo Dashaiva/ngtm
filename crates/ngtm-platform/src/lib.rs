@@ -39,3 +39,8 @@ pub use launch::{run_new_task, LaunchResult};
 pub mod app_icons;
 #[cfg(windows)]
 pub use app_icons::{app_icon_for_path, app_icon_for_pid, encode_bmp32, exe_path_of_pid, AppIcon};
+
+#[cfg(windows)]
+pub mod process_details;
+#[cfg(windows)]
+pub use process_details::{details_of_pid, ProcessDetails};
