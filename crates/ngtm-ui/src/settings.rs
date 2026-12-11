@@ -253,6 +253,10 @@ pub struct Settings {
     pub density: Density,
     /// Left nav rail style (3.2: owner ask 2026-12-11).
     pub nav: NavStyle,
+    /// Layout editor (3.2b): whether the toolbar shows the "Run new task" button.
+    pub show_run_button: bool,
+    /// Layout editor (3.2b): whether the toolbar shows the "End task" button.
+    pub show_end_button: bool,
     /// Remappable shortcuts (3.2), indexed by [`Action`] as usize; `None` = unassigned.
     pub bindings: [Option<KeyChord>; Action::COUNT],
 }
@@ -268,6 +272,8 @@ impl Default for Settings {
             accent: tokens::accents::DEFAULT,
             density: Density::Base,
             nav: NavStyle::Expanded,
+            show_run_button: true,
+            show_end_button: true,
             bindings,
         }
     }
@@ -307,6 +313,8 @@ impl Settings {
                 "theme_mode" => s.theme_mode = ThemeMode::parse(value),
                 "density" => s.density = Density::parse(value),
                 "nav" => s.nav = NavStyle::parse(value),
+                "show_run_task" => s.show_run_button = parse_bool(value, true),
+                "show_end_task" => s.show_end_button = parse_bool(value, true),
                 "accent" => {
                     if let Some(color) = parse_hex(value) {
                         if tokens::accents::ALL.contains(&color) {
@@ -323,11 +331,13 @@ impl Settings {
     /// The serialized form (round-trips through [`Settings::parse`]).
     pub fn to_string_form(&self) -> String {
         let mut out = format!(
-            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\n",
+            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\nshow_run_task={}\nshow_end_task={}\n",
             self.theme_mode.as_str(),
             self.accent,
             self.density.as_str(),
-            self.nav.as_str()
+            self.nav.as_str(),
+            self.show_run_button,
+            self.show_end_button
         );
         for action in Action::ALL {
             let chord = self.bindings[action as usize]
@@ -337,6 +347,17 @@ impl Settings {
             out.push_str(&format!("key_{}={}\n", action.id(), chord));
         }
         out
+    }
+}
+
+/// Lenient boolean for the ini: `1/true/yes/on` → true, `0/false/no/off` → false;
+/// anything else (including empty and unknown garbage) keeps the fallback — a bad
+/// value must never hide a toolbar button.
+fn parse_bool(value: &str, fallback: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => fallback,
     }
 }
 
@@ -530,6 +551,24 @@ mod tests {
         assert_eq!(KeyChord::parse("ctrl+"), None);
         // "control" alias normalizes to ctrl.
         assert!(KeyChord::parse("control+a").unwrap().ctrl);
+    }
+
+    #[test]
+    fn layout_toggles_round_trip_and_degrade() {
+        // Default: both toolbar buttons visible.
+        let s = Settings::default();
+        assert!(s.show_run_button && s.show_end_button);
+        // Both hidden round-trips.
+        let hidden = Settings { show_run_button: false, show_end_button: false, ..Settings::default() };
+        assert_eq!(Settings::parse(&hidden.to_string_form()), hidden);
+        // Mixed round-trips.
+        let mixed = Settings { show_end_button: false, ..Settings::default() };
+        assert_eq!(Settings::parse(&mixed.to_string_form()), mixed);
+        // Lenient parse: explicit tokens flip; garbage keeps the visible default.
+        assert!(!Settings::parse("show_run_task=0\n").show_run_button);
+        assert!(!Settings::parse("SHOW_END_TASK = FALSE \n").show_end_button);
+        assert!(Settings::parse("show_run_task=maybe\n").show_run_button);
+        assert!(Settings::parse("show_end_task=\n").show_end_button, "empty keeps default");
     }
 
     #[test]

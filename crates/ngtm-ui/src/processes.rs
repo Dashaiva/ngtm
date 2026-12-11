@@ -139,6 +139,9 @@ pub struct ProcessesView {
     settings_path: Option<std::path::PathBuf>,
     /// Settings dialog open (toolbar gear, 3.1).
     settings_open: bool,
+    /// 3.2b: while the settings dialog captures a keystroke, the action waiting to be
+    /// rebound (its next key press replaces the binding; Esc cancels, Backspace clears).
+    key_capture: Option<settings::Action>,
     /// Transient status-bar message (e.g. access denied on End task).
     status_msg: Option<String>,
     /// Sort state: `None` = default (natural) order.
@@ -444,11 +447,20 @@ const DLG_BASE_H: f32 = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S8
 const SETTINGS_DLG_W: f32 = 380.0;
 const SETTINGS_LABEL_H: f32 = 18.0;
 const SETTINGS_SWATCH: f32 = 20.0;
+/// Keyboard-shortcut / toolbar-toggle rows (3.2b): compact fixed-height rows.
+const SETTINGS_KEY_ROW_H: f32 = 22.0;
+/// The capture hint caption under the shortcut rows (3.2b).
+const SETTINGS_HINT_H: f32 = 14.0;
 const SETTINGS_DLG_H: f32 = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S8
     + SETTINGS_LABEL_H + tokens::spacing::S4 + tokens::heights::CTRL_MD + tokens::spacing::S12
     + SETTINGS_LABEL_H + tokens::spacing::S4 + SETTINGS_SWATCH + tokens::spacing::S16
     + SETTINGS_LABEL_H + tokens::spacing::S4 + tokens::heights::CTRL_MD + tokens::spacing::S12
     + SETTINGS_LABEL_H + tokens::spacing::S4 + tokens::heights::CTRL_MD + tokens::spacing::S12
+    // Keyboard shortcuts (3.2b): label + four rows + hint caption.
+    + SETTINGS_LABEL_H + tokens::spacing::S4 + SETTINGS_KEY_ROW_H * 4.0 + tokens::spacing::S12
+    + SETTINGS_HINT_H + tokens::spacing::S12
+    // Toolbar layout (3.2b): label + two toggle rows.
+    + SETTINGS_LABEL_H + tokens::spacing::S4 + SETTINGS_KEY_ROW_H * 2.0 + tokens::spacing::S12
     + DLG_BTN_H;
 /// Settings gear button width (px) — icon-only; appended to every page's trailing slot (3.1).
 const TB_BTN_SETTINGS_W: f32 = 36.0;
@@ -761,6 +773,7 @@ impl ProcessesView {
             settings,
             settings_path,
             settings_open: false,
+        key_capture: None,
             status_msg: None,
             sort: None,
             col_w: [0.0, 64.0, 64.0, 80.0, 80.0],
@@ -1318,6 +1331,35 @@ impl ProcessesView {
         // While the settings dialog is open it owns the keyboard: Escape closes it, the
         // controls are click-driven (3.1).
         if self.settings_open {
+            // 3.2b: key capture owns the keyboard — the next keystroke rebinds the chosen
+            // action (Esc cancels the capture, Backspace unassigns). Bare modifiers never
+            // arrive as key events on Windows (gpui emits ModifiersChanged instead), but the
+            // filter keeps simulated chords honest too.
+            if let Some(action) = self.key_capture {
+                match ks.key.as_str() {
+                    "escape" => {
+                        self.key_capture = None;
+                        cx.notify();
+                    }
+                    "backspace" => {
+                        self.settings.bindings[action as usize] = None;
+                        self.key_capture = None;
+                        self.apply_settings(cx);
+                    }
+                    "control" | "alt" | "shift" | "platform" | "function" => {}
+                    _ => {
+                        self.settings.bindings[action as usize] = Some(settings::KeyChord {
+                            ctrl: ks.modifiers.control,
+                            alt: ks.modifiers.alt,
+                            shift: ks.modifiers.shift,
+                            key: ks.key.to_ascii_lowercase(),
+                        });
+                        self.key_capture = None;
+                        self.apply_settings(cx);
+                    }
+                }
+                return;
+            }
             if ks.key == "escape" {
                 self.settings_open = false;
                 cx.notify();
@@ -2781,6 +2823,7 @@ impl ProcessesView {
                 let ey = event.position.y.as_f32();
                 if !(ex >= dx && ex <= dx + dw && ey >= dy && ey <= dy + dh) {
                     this.settings_open = false;
+                    this.key_capture = None;
                     cx.notify();
                 }
             })
@@ -2962,6 +3005,142 @@ impl ProcessesView {
         }
         panel = panel.child(nav_row);
 
+        // Keyboard shortcuts (3.2b): one row per remappable action — label left, current
+        // chord right. Clicking a row starts capture: the next keystroke rebinds it
+        // (Esc cancels, Backspace unassigns). Capture state lives in the view, not the
+        // dialog, so on_key can own the keyboard while the dialog is open.
+        panel = panel.child(settings_section_label(&theme, "Keyboard shortcuts"));
+        let mut keys = div().flex().flex_col().mb(px(tokens::spacing::S12));
+        for action in settings::Action::ALL {
+            let capturing = self.key_capture == Some(action);
+            let chord_text = if capturing {
+                "press keys…".to_string()
+            } else {
+                match &self.settings.bindings[action as usize] {
+                    Some(chord) => chord.format(),
+                    None => "None".to_string(),
+                }
+            };
+            let mut row = div()
+                .id(("settings-key", action as usize))
+                .h(px(SETTINGS_KEY_ROW_H))
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(tokens::spacing::S8))
+                .rounded(px(tokens::radii::R8))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child(
+                    div()
+                        .text_size(px(tokens::type_scale::SECONDARY))
+                        .text_color(rgb(theme.text))
+                        .child(action.label()),
+                )
+                .child(
+                    div()
+                        .h(px(tokens::heights::CTRL_SM))
+                        .px(px(tokens::spacing::S8))
+                        .rounded(px(tokens::radii::R8))
+                        .border_1()
+                        .border_color(rgb(if capturing {
+                            theme.accent
+                        } else {
+                            theme.line_strong
+                        }))
+                        .flex()
+                        .items_center()
+                        .text_size(px(tokens::type_scale::SECONDARY))
+                        .text_color(rgb(if capturing {
+                            theme.accent
+                        } else {
+                            theme.text_secondary
+                        }))
+                        .child(chord_text),
+                );
+            row = row.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.key_capture = Some(action);
+                cx.notify();
+            }));
+            keys = keys.child(row);
+        }
+        panel = panel.child(keys);
+
+        // Capture hint (fixed height keeps the dialog estimate exact).
+        panel = panel.child(
+            div()
+                .h(px(SETTINGS_HINT_H))
+                .mb(px(tokens::spacing::S12))
+                .text_size(px(tokens::type_scale::CAPTION))
+                .text_color(rgb(theme.text_tertiary))
+                .child("Click a shortcut, press the new key — Esc cancels, Backspace clears."),
+        );
+
+        // Toolbar layout (3.2b): show/hide the two Processes-page toolbar buttons.
+        panel = panel.child(settings_section_label(&theme, "Toolbar"));
+        let mut toolbar = div().flex().flex_col().mb(px(tokens::spacing::S12));
+        for (idx, label) in [
+            "Show “Run new task” button",
+            "Show “End task” button",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let show = if idx == 0 {
+                self.settings.show_run_button
+            } else {
+                self.settings.show_end_button
+            };
+            let mut row = div()
+                .id(("settings-toolbar", idx))
+                .h(px(SETTINGS_KEY_ROW_H))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child(
+                    div()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .flex_shrink_0()
+                        .rounded(px(tokens::radii::R4))
+                        .border_1()
+                        .border_color(rgb(if show {
+                            theme.accent
+                        } else {
+                            theme.line_strong
+                        }))
+                        .bg(rgb(if show {
+                            theme.accent
+                        } else {
+                            theme.card
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(tokens::icons::SM))
+                        .text_color(rgb(theme.on_accent))
+                        .child(if show { "✓" } else { "" }),
+                )
+                .child(
+                    div()
+                        .pl(px(tokens::spacing::S8))
+                        .text_size(px(tokens::type_scale::SECONDARY))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(label),
+                );
+            row = row.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                if idx == 0 {
+                    this.settings.show_run_button = !this.settings.show_run_button;
+                } else {
+                    this.settings.show_end_button = !this.settings.show_end_button;
+                }
+                this.apply_settings(cx);
+            }));
+            toolbar = toolbar.child(row);
+        }
+        panel = panel.child(toolbar);
+
         // Done button (right-aligned accent surface, run-dialog button metrics).
         let mut done = div()
             .id("settings-done")
@@ -2979,6 +3158,7 @@ impl ProcessesView {
             .child("Done");
         done = done.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
             this.settings_open = false;
+            this.key_capture = None;
             cx.notify();
         }));
         panel = panel.child(div().flex().justify_end().child(done));
@@ -3571,6 +3751,7 @@ impl Render for ProcessesView {
             |this, _, _, cx| {
                 this.menu = None;
                 this.run_dialog = None;
+                this.key_capture = None;
                 // System mode may have changed since startup — re-resolve on open.
                 if this.settings.theme_mode == ThemeMode::System {
                     this.theme = this.settings.resolve_theme();
@@ -3677,7 +3858,16 @@ impl Render for ProcessesView {
                 .child(stop_btn)
                 .child(restart_btn)
         } else if self.active_page == "Processes" {
-            div().flex().items_center().gap_2().child(run_btn).child(end_btn)
+            // Layout editor (3.2b): each primary action can be hidden in Settings > Toolbar;
+            // the gear keeps its right-edge slot either way.
+            let mut page_actions = div().flex().items_center().gap_2();
+            if self.settings.show_run_button {
+                page_actions = page_actions.child(run_btn);
+            }
+            if self.settings.show_end_button {
+                page_actions = page_actions.child(end_btn);
+            }
+            page_actions
         } else {
             // Performance/Startup/…: no primary page actions yet — empty trailing slot (the
             // search pill centers in the freed space).
@@ -4046,13 +4236,22 @@ mod test_harness {
         app.run_until_parked();
         // Determinism rule (owner machine, 2026-12-11): `new` loads the persisted
         // %APPDATA% settings, and geometry tests are written against the DEFAULTS — pin
-        // density Base + nav Expanded so a saved preference can never shift test geometry
-        // (the comfort-density incident broke the scroll-extent test exactly this way).
+        // them to defaults so a saved preference can never shift test geometry (the
+        // comfort-density incident broke the scroll-extent test exactly this way). The
+        // 2026-12-11 settings-file pollution (a scan test toggling toolbar buttons wrote
+        // show_end_task=false into the real ini) made this a full reset + hermetic path:
+        // tests must never READ live preferences and must never WRITE the real file.
         // Applied BEFORE the first frame: the initial render computes column widths from
         // the viewport, and a non-default density would bake wrong heights into col_w.
-        win.update(|v, _, _| {
-            v.settings.density = Density::Base;
-            v.settings.nav = NavStyle::Expanded;
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let scratch = std::env::temp_dir().join(format!(
+            "ngtm-ui-test-settings-{}-{}.ini",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        win.update(move |v, _, _| {
+            v.settings = Settings::default();
+            v.settings_path = Some(scratch.clone());
             v.theme = v.settings.resolve_theme();
         });
         // Force one layout pass with the pinned settings before any geometry is read.
@@ -4821,15 +5020,17 @@ mod disk_tests {
     }
 }
 
-/// Settings dialog (3.1 + 3.2): gear entry point, live theme/accent/density/nav application,
-/// persistence, dismissal. Geometry (MEASURED — gpui 0.3's `gap_2()` contributes no
-/// inter-child spacing): the nav toggle (3.2) leads the top bar at [208, 244], center 226;
-/// the trailing gear stays at [852, 888], center 870, y 24 (see run_dialog_tests notes).
-/// Settings panel: 380 wide × 332 est (3.1b added density, 3.2 added the nav section:
-/// label 18 + S4 + ctrl 30 + S12 = 64) → x (900-380)/2 = 260, y (600-332)/2 = 134. Theme
-/// segments y 200-230 (centers 331/450/569); accent swatches y 264-284 (centers 286 +
-/// 28·i → 258 + 28·i); density segments y 322-352 (same centers); nav segments y 388-418
-/// (centers 331/569); Done (580, 455).
+/// Settings dialog (3.1 + 3.2 + 3.2b): gear entry point, live theme/accent/density/nav
+/// application, shortcut rebind editor, toolbar layout toggles, persistence, dismissal.
+/// Geometry (MEASURED — gpui 0.3's `gap_2()` contributes no inter-child spacing): the nav
+/// toggle (3.2) leads the top bar at [208, 244], center 226; the trailing gear stays at
+/// [852, 888], center 870, y 24 (see run_dialog_tests notes). Settings panel: 380 wide ×
+/// 566 est (3.2b added the shortcut rows + toolbar toggles) → x (900-380)/2 = 260,
+/// y (600-566)/2 = 17. Click-scan centers: theme segments y 98 (x 331/450/569); accent
+/// swatches y 157 (x 286 + 28·i → 258 + 28·i); density y 220 (same centers); nav y 284
+/// (centers 331/569); shortcut rows y 344/366/388/410 (22px pitch, x 400); toolbar
+/// toggles y 492/514 (x 400); Done (580, 552). The dialog grew vs 3.2, so every y shifted
+/// up when the taller panel re-centers — re-derive these by click-scan if it grows again.
 #[cfg(test)]
 mod settings_tests {
     use super::test_harness::open_view;
@@ -4841,15 +5042,23 @@ mod settings_tests {
     // the top-left corner and does NOT move when the rail collapses: pl S8 = 8, center = 8+18.
     const NAV_TOGGLE_X: f32 = 26.0;
     const SEG_LIGHT_X: f32 = 450.0;
-    const SEG_Y: f32 = 215.0;
+    const SEG_Y: f32 = 98.0;
     const SW_BLUE_X: f32 = 314.0;
-    const SW_Y: f32 = 274.0;
+    const SW_Y: f32 = 157.0;
     const DEN_COMFORT_X: f32 = 569.0;
-    const DEN_Y: f32 = 337.0;
+    const DEN_Y: f32 = 220.0;
     const NAV_COLLAPSED_X: f32 = 569.0;
-    const NAV_Y: f32 = 403.0;
+    const NAV_Y: f32 = 284.0;
+    // 3.2b sections (MEASURED): shortcut rows (EndTask/RunNewTask/FocusSearch/Efficiency),
+    // toolbar toggles, Done. The dialog grew (keyboard shortcuts + toolbar layout), so every
+    // y shifted up when the taller dialog re-centers.
+    const KEY_ROW_END_X: f32 = 400.0;
+    const KEY_ROW_END_Y: f32 = 344.0;
+    const TOGGLE_RUN_X: f32 = 400.0;
+    const TOGGLE_RUN_Y: f32 = 492.0;
+    const TOGGLE_END_Y: f32 = 514.0;
     const DONE_X: f32 = 580.0;
-    const DONE_Y: f32 = 440.0;
+    const DONE_Y: f32 = 552.0;
 
     /// Keep test writes out of the real %APPDATA% (the gear test changes nothing, so it
     /// needs no override; the change test redirects the path BEFORE any change).
@@ -4968,6 +5177,118 @@ mod settings_tests {
             (vp1 - 688.0).abs() < 1.0,
             "viewport must refit after re-expand: {vp1}"
         );
+    }
+
+    /// 3.2b: clicking a shortcut row starts capture; the next keystroke rebinds the
+    /// action (the real click → capture → key round trip, persisted).
+    #[test]
+    fn shortcut_row_click_captures_and_rebinds() {
+        let (_app, mut win) = open_view();
+        let path = temp_settings_path("capture-click");
+        let _ = std::fs::remove_file(&path);
+        win.update(|v, _, _| v.settings_path = Some(path.clone()));
+        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.settings_open), "setup: dialog must be open");
+        // Click the first shortcut row (End task).
+        win.simulate_mouse_down(point(px(KEY_ROW_END_X), px(KEY_ROW_END_Y)), MouseButton::Left);
+        assert_eq!(
+            win.read(|v, _| v.key_capture),
+            Some(settings::Action::EndTask),
+            "clicking the row must start capture"
+        );
+        // The next keystroke rebinds it and persists.
+        win.simulate_keystroke("f2");
+        let bound = win.read(|v, _| {
+            v.settings
+                .bindings[settings::Action::EndTask as usize]
+                .as_ref()
+                .map(|c| c.format())
+        });
+        assert_eq!(bound.as_deref(), Some("f2"));
+        assert_eq!(win.read(|v, _| v.key_capture), None, "capture must end after binding");
+        let on_disk = settings::load(&path);
+        assert_eq!(
+            on_disk.bindings[settings::Action::EndTask as usize].as_ref().map(|c| c.format()),
+            Some("f2".to_string())
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 3.2b capture semantics: modifier chords rebind, bare modifiers never complete a
+    /// capture, Esc cancels (dialog stays open), Backspace unassigns.
+    #[test]
+    fn shortcut_capture_esc_cancel_backspace_clear_and_modifier_filter() {
+        let (_app, mut win) = open_view();
+        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.settings_open));
+        // Modifier chord rebinds.
+        win.update(|v, _, _| v.key_capture = Some(settings::Action::RunNewTask));
+        win.simulate_keystroke("ctrl-shift-e");
+        let bound = win.read(|v, _| {
+            v.settings
+                .bindings[settings::Action::RunNewTask as usize]
+                .as_ref()
+                .map(|c| c.format())
+        });
+        assert_eq!(bound.as_deref(), Some("ctrl+shift+e"));
+        // Bare modifiers do not complete a capture.
+        win.update(|v, _, _| v.key_capture = Some(settings::Action::Efficiency));
+        win.simulate_keystroke("control");
+        assert_eq!(
+            win.read(|v, _| v.key_capture),
+            Some(settings::Action::Efficiency),
+            "a bare modifier must not complete capture"
+        );
+        // Esc cancels without touching the binding or closing the dialog.
+        win.simulate_keystroke("escape");
+        assert_eq!(win.read(|v, _| v.key_capture), None);
+        assert!(
+            win.read(|v, _| v.settings.bindings[settings::Action::Efficiency as usize].is_none())
+        );
+        assert!(win.read(|v, _| v.settings_open), "Esc must only cancel the capture");
+        // Backspace during capture unassigns.
+        win.update(|v, _, _| v.key_capture = Some(settings::Action::RunNewTask));
+        win.simulate_keystroke("backspace");
+        assert!(
+            win.read(|v, _| v.settings.bindings[settings::Action::RunNewTask as usize].is_none())
+        );
+        assert!(win.read(|v, _| v.settings_open), "dialog must stay open");
+    }
+
+    /// 3.2b layout editor: the toolbar toggles hide/show the buttons and persist; a hidden
+    /// button leaves the toolbar (its old center reacts to nothing), and the gear keeps
+    /// its right-edge slot on every page.
+    #[test]
+    fn toolbar_toggles_hide_buttons_and_persist() {
+        let (_app, mut win) = open_view();
+        let path = temp_settings_path("toolbar");
+        let _ = std::fs::remove_file(&path);
+        win.update(|v, _, _| v.settings_path = Some(path.clone()));
+        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.settings_open), "setup: dialog must be open");
+        // Hide "Run new task" (the click lands in the dialog, not the toolbar).
+        win.simulate_mouse_down(point(px(TOGGLE_RUN_X), px(TOGGLE_RUN_Y)), MouseButton::Left);
+        assert!(!win.read(|v, _| v.settings.show_run_button));
+        assert!(win.read(|v, _| v.settings.show_end_button));
+        // The hidden button leaves the bar: clicking its old center opens nothing. (It also
+        // dismisses the dialog — the click is outside the panel — which is fine here.)
+        win.simulate_mouse_down(point(px(674.0), px(TB_Y)), MouseButton::Left);
+        assert!(
+            win.read(|v, _| v.run_dialog.is_none()),
+            "a hidden toolbar button must not react to clicks"
+        );
+        // The gear keeps its slot and reopens settings.
+        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.settings_open), "the gear must stay reachable");
+        // Show run again; hide end; both persist.
+        win.simulate_mouse_down(point(px(TOGGLE_RUN_X), px(TOGGLE_RUN_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.settings.show_run_button));
+        win.simulate_mouse_down(point(px(TOGGLE_RUN_X), px(TOGGLE_END_Y)), MouseButton::Left);
+        assert!(!win.read(|v, _| v.settings.show_end_button));
+        let on_disk = settings::load(&path);
+        assert!(on_disk.show_run_button);
+        assert!(!on_disk.show_end_button);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The top-bar toggle collapses the expanded rail (owner ask 2026-12-11): clicking the
