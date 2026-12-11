@@ -459,17 +459,18 @@ pub(crate) fn fmt_mem(mib: f64) -> String {
     }
 }
 
-/// Disk-column formatting (2.c5): combined read+write throughput in MiB/s, adaptive precision
-/// mirroring [`fmt_mem`]'s no-misleading-zero rule — genuinely idle shows "0", small rates get
-/// one decimal, big rates stay whole. Shared by the row renderer and [`col_content`] so the
-/// auto-fit width measures exactly what gets painted.
+/// Disk-column formatting (2.c5, owner ask 2026-12-11): combined read+write throughput with
+/// an explicit "MB/s" unit next to the number, adaptive precision mirroring [`fmt_mem`]'s
+/// no-misleading-zero rule — genuinely idle shows "0 MB/s", small rates get one decimal,
+/// big rates stay whole. Shared by the row renderer and [`col_content`] so the auto-fit
+/// width measures exactly what gets painted.
 pub(crate) fn fmt_disk(mbps: f64) -> String {
     if mbps < 0.05 {
-        "0".to_string()
+        "0 MB/s".to_string()
     } else if mbps < 10.0 {
-        format!("{:.1}", mbps)
+        format!("{:.1} MB/s", mbps)
     } else {
-        format!("{:.0}", mbps)
+        format!("{:.0} MB/s", mbps)
     }
 }
 
@@ -728,7 +729,7 @@ impl ProcessesView {
             settings_open: false,
             status_msg: None,
             sort: None,
-            col_w: [0.0, 64.0, 64.0, 80.0, 56.0],
+            col_w: [0.0, 64.0, 64.0, 80.0, 80.0],
             last_viewport: 0.0,
             col_drag: None,
             expanded: HashSet::new(),
@@ -1900,13 +1901,19 @@ impl ProcessesView {
             name_cell = name_cell.pl(px(indent_extra));
         }
         // App identity icon slot (chunk 2.4c): reserved for EVERY row, so names never jump
-        // when the icon worker delivers — or definitively finds nothing.
+        // when the icon worker delivers — or definitively finds nothing. Owner ask
+        // (2026-12-11): rows without an extractable icon (protected/system processes) get
+        // the generic app glyph instead of an empty slot — every row shows an icon. Pending
+        // rows show the glyph too; the real icon swaps in when the worker delivers (the
+        // slot is fixed-size, so names never shift). The name extension-drop rule stays
+        // keyed to REAL icons (`has_icon` below), not the placeholder.
         let icon_slot: gpui::AnyElement = match self.icons.get(&pid) {
             Some(Some(image)) => img(ImageSource::Image(Arc::clone(image)))
                 .w(px(ICON_SIZE))
                 .h(px(ICON_SIZE))
                 .into_any_element(),
-            _ => div().into_any_element(),
+            _ => icons::icon(IconName::GenericApp, ICON_SIZE, theme.text_secondary)
+                .into_any_element(),
         };
         name_cell = name_cell.child(
             div()
@@ -3967,25 +3974,25 @@ mod run_dialog_tests {
 ///
 /// Geometry for the 900×600 test window: sidebar 200 → content [200, 900]; list viewport
 /// [200, 888] (688 px; 12 px vertical scrollbar). Name initializes to viewport − fixed
-/// columns − chrome = 688 − 343 = 345 (chrome 79 = pads+caret+5 gaps; fixed columns
-/// 64+64+80+56 = 264, 2.c5 added the 56px Disk column). Header row y [48, 72] (top bar 48 +
-/// CTRL_XS 24). At scroll_x = 0: Name [232, 577] | h0 [577, 584] | PID [584, 648] |
-/// h1 [648, 655] | CPU [655, 719] | h2 [719, 726] | Mem [726, 790] | h3 [790, 797] |
-/// Disk [797, 853] | h4 [853, 860].
+/// columns − chrome = 688 − 367 = 321 (chrome 79 = pads+caret+5 gaps; fixed columns
+/// 64+64+80+80 = 288 — the Disk column carries the "MB/s" unit, owner ask 2026-12-11).
+/// Header row y [48, 72] (top bar 48 + CTRL_XS 24). At scroll_x = 0: Name [232, 553] |
+/// h0 [553, 560] | PID [560, 624] | h1 [624, 631] | CPU [631, 695] | h2 [695, 702] |
+/// Mem [702, 782] | h3 [782, 789] | Disk [789, 869] | h4 [869, 876].
 #[cfg(test)]
 mod column_tests {
-    use super::test_harness::open_view;
+    use super::test_harness::{open_view, sproc, synthetic_frame};
     use super::*;
 
     const HDR_Y: f32 = 60.0;
     const X_NAME: f32 = 400.0;
-    const X_PID: f32 = 610.0;
-    const X_CPU: f32 = 680.0;
-    const X_DISK: f32 = 820.0;
-    // COL_GAP 7 geometry (Name = 345, cells/pads per column_tests doc comment above):
-    // h0 strip [577, 584] center 580.5; PID [584, 648]; h1 strip [648, 655] center 651.5.
-    const H0_X: f32 = 580.5;
-    const H1_X: f32 = 651.5;
+    const X_PID: f32 = 590.0;
+    const X_CPU: f32 = 660.0;
+    const X_DISK: f32 = 825.0;
+    // COL_GAP 7 geometry (Name = 321, cells/pads per column_tests doc comment above):
+    // h0 strip [553, 560] center 556.5; PID [560, 624]; h1 strip [624, 631] center 627.5.
+    const H0_X: f32 = 556.5;
+    const H1_X: f32 = 627.5;
 
     fn spec(col: SortColumn, desc: bool) -> SortSpec {
         SortSpec { column: col, desc }
@@ -4094,17 +4101,17 @@ mod column_tests {
         assert!(cw > 688.0, "expected horizontal overflow, content_w={cw}");
 
         // Minimum clamp: drag h1 far left. The boundary moved after the resize (PID now
-        // ends at 584 + pid1, where 584 is the PID cell's left edge under COL_GAP 7); the
+        // ends at 560 + pid1, where 560 is the PID cell's left edge under COL_GAP 7); the
         // drag-catcher receives moves anywhere in the window, but events outside the window
         // never reach the app - stay inside.
-        let h1_x2 = 584.0 + pid1 + 3.5;
+        let h1_x2 = 560.0 + pid1 + 3.5;
         win.simulate_mouse_down(point(px(h1_x2), px(HDR_Y)), MouseButton::Left);
         win.simulate_mouse_move(point(px(300.0), px(HDR_Y)));
         win.simulate_mouse_up(point(px(300.0), px(HDR_Y)), MouseButton::Left);
         assert_eq!(win.read(|v, _| v.col_w[1]), MIN_COL_W[1], "min clamp failed");
 
         // Name|PID boundary (h0): drag +50px right → Name grows (PID shifts, width kept).
-        // Name width didn't change, so h0 is still at 580.5.
+        // Name width didn't change, so h0 is still at 556.5.
         win.simulate_mouse_down(point(px(H0_X), px(HDR_Y)), MouseButton::Left);
         win.simulate_mouse_move(point(px(H0_X + 50.0), px(HDR_Y)));
         win.simulate_mouse_up(point(px(H0_X + 50.0), px(HDR_Y)), MouseButton::Left);
@@ -4142,6 +4149,39 @@ mod column_tests {
     fn virtualization_keeps_full_scroll_extent() {
         let (app, mut win) = open_view();
         assert!(win.read(|v, _| !v.rows.is_empty()));
+        // Pin density to Base: `new` loads the owner's persisted settings, and a non-Base
+        // density shifts every row height — the extent math below is written in Base pixels.
+        win.update(|v, _, _| {
+            v.settings.density = Density::Base;
+        });
+        // Deterministic table (the live machine's list churns mid-suite — it grew ~24 rows
+        // during the 2026-12-11 run and broke the one-shot read): stop the sampler from
+        // refilling rows, then apply a synthetic frame through the REAL pipeline.
+        win.update(|v, _, _| {
+            v.sampler.shutdown();
+        });
+        win.update(|v, _, cx| {
+            v.apply_frame(synthetic_frame(vec![
+                sproc(900_001, 4, "virt-a.exe", true),
+                sproc(900_002, 900_001, "virt-b.exe", false),
+                sproc(900_003, 1, "virt-c.exe", false),
+            ]));
+            // 600 background rows at Base (32px): ~19k px of content — far beyond any viewport.
+            for i in 0..600 {
+                v.rows.push(Row {
+                    kind: RowKind::Proc,
+                    pid: 910_000 + i,
+                    depth: 0,
+                    name: format!("virt-bg-{i}.exe"),
+                    friendly: None,
+                    cpu: 0.0,
+                    mem_mib: 50.0,
+                    disk: 0.0,
+                    count: 0,
+                });
+            }
+            cx.notify();
+        });
         // Force a layout pass so the ScrollHandle carries bounds + max_offset.
         win.update(|_, _, cx| cx.notify());
         app.run_until_parked();
@@ -4156,7 +4196,7 @@ mod column_tests {
                 v.scroll_handle.max_offset().y.as_f32(),
             )
         });
-        // Real machines have ~200 processes; virtualization must not shrink the extent.
+        // 603 rows: virtualization must not shrink the extent.
         assert!(total > 4000.0, "expected a long list, got {total}px");
         // gpui convention (div.rs): max_offset = content_size - bounds, POSITIVE when the
         // content overflows; scroll offsets are the negative counterpart.
@@ -4194,16 +4234,17 @@ mod fmt_mem_tests {
         assert_eq!(fmt_mem(19088.4), "19088M", "large working sets stay clean");
     }
 
-    /// 2.c5: Disk formatting bands — same no-misleading-zero spirit as [`fmt_mem`].
+    /// 2.c5: Disk formatting bands — same no-misleading-zero spirit as [`fmt_mem`], with the
+    /// owner-required "MB/s" unit next to the number.
     #[test]
     fn fmt_disk_bands_match_the_render_rule() {
-        assert_eq!(fmt_disk(0.0), "0", "genuinely idle stays 0");
-        assert_eq!(fmt_disk(0.03), "0", "sub-noise rounds to 0");
-        assert_eq!(fmt_disk(0.07), "0.1", "one decimal from 0.05 up");
-        assert_eq!(fmt_disk(2.5), "2.5");
-        assert_eq!(fmt_disk(9.94), "9.9", "one decimal under 10");
-        assert_eq!(fmt_disk(10.0), "10", "whole from 10 up");
-        assert_eq!(fmt_disk(1234.6), "1235");
+        assert_eq!(fmt_disk(0.0), "0 MB/s", "genuinely idle stays honest");
+        assert_eq!(fmt_disk(0.03), "0 MB/s", "sub-noise rounds to 0");
+        assert_eq!(fmt_disk(0.07), "0.1 MB/s", "one decimal from 0.05 up");
+        assert_eq!(fmt_disk(2.5), "2.5 MB/s");
+        assert_eq!(fmt_disk(9.94), "9.9 MB/s", "one decimal under 10");
+        assert_eq!(fmt_disk(10.0), "10 MB/s", "whole from 10 up");
+        assert_eq!(fmt_disk(1234.6), "1235 MB/s");
     }
 
     #[test]
@@ -4226,7 +4267,7 @@ mod fmt_mem_tests {
         // 2.c5: the Disk cell measures the same string the row paints.
         let (text, _, _) = col_content(&row, 4, false);
         assert_eq!(text, fmt_disk(2.5));
-        assert_eq!(text, "2.5");
+        assert_eq!(text, "2.5 MB/s");
     }
 }
 
@@ -4427,10 +4468,10 @@ mod autofit_tests {
     use super::*;
 
     // 900×600 window geometry (see column_tests notes): boundary h0 — the strip that resizes
-    // Name (col 0) — is centered at x=580.5, header row y=60. (COL_GAP 7: Name cell ends at
-    // 232 + 345 = 577, strip [577, 584].)
+    // Name (col 0) — is centered at x=556.5, header row y=60. (COL_GAP 7: Name cell ends at
+    // 232 + 321 = 553, strip [553, 560].)
     const HDR_Y: f32 = 60.0;
-    const H0_X: f32 = 580.5;
+    const H0_X: f32 = 556.5;
 
     /// The fit math: widest content (indent + measured text + buffer), floored at MIN_COL_W.
     #[test]
@@ -4518,8 +4559,9 @@ mod refit_tests {
     use gpui::size;
 
     const CHROME: f32 = LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 5.0;
-    /// Numeric-column default widths (see the constructor; 2.c5 added the 56px Disk column).
-    const OTHERS: f32 = 64.0 + 64.0 + 80.0 + 56.0;
+    /// Numeric-column default widths (see the constructor; the Disk column carries the
+    /// "MB/s" unit suffix, so it gets the wider 80px).
+    const OTHERS: f32 = 64.0 + 64.0 + 80.0 + 80.0;
 
     /// Mild shrink: Name absorbs the whole deficit; the numeric columns keep their widths.
     #[test]
@@ -4532,7 +4574,7 @@ mod refit_tests {
         assert_eq!(w[0], 500.0 - CHROME - OTHERS);
         assert_eq!(
             &w[1..],
-            &[64.0, 64.0, 80.0, 56.0],
+            &[64.0, 64.0, 80.0, 80.0],
             "numeric columns keep their widths while Name has room"
         );
         assert!(content_w(&w) <= 500.0 + 1e-3, "columns must fit the viewport");
@@ -4554,7 +4596,7 @@ mod refit_tests {
                 "column {i} squeezed below its minimum: {w}"
             );
         }
-        // headroom (88) >= deficit (43), so the squeeze lands the total exactly on the viewport.
+        // headroom (112) >= deficit (67), so the squeeze lands the total exactly on the viewport.
         assert!(
             (content_w(&w) - 420.0).abs() < 1e-3,
             "total must fit the viewport exactly: {}",
@@ -4604,7 +4646,7 @@ mod refit_tests {
             "Name should fill the initial viewport: {before}"
         );
         // Narrow the window: columns must compress to fit, not overflow. 700px keeps the
-        // Name fill (vp - chrome - others = 145) above MIN_COL_W so Name absorbs the whole
+        // Name fill (vp - chrome - others = 121) above MIN_COL_W so Name absorbs the whole
         // refit; the squeeze path is covered by the unit tests above.
         win.simulate_resize(size(px(700.0), px(600.0)));
         win.update(|_, _, cx| cx.notify());

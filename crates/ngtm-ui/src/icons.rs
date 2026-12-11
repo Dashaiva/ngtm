@@ -29,11 +29,15 @@ pub enum IconName {
     Run,
     /// End task: X.
     EndTask,
+    /// Generic app window — the default glyph for rows whose exe icon isn't
+    /// extractable (protected/system processes), so every row shows an icon
+    /// (owner ask 2026-12-11).
+    GenericApp,
 }
 
 impl IconName {
     /// Every glyph in the set — the builder test walks this list.
-    pub const ALL: [IconName; 8] = [
+    pub const ALL: [IconName; 9] = [
         IconName::Processes,
         IconName::Performance,
         IconName::Startup,
@@ -42,6 +46,7 @@ impl IconName {
         IconName::Users,
         IconName::Run,
         IconName::EndTask,
+        IconName::GenericApp,
     ];
 }
 
@@ -117,6 +122,16 @@ pub fn build_path(name: IconName, size: f32, ox: f32, oy: f32) -> Option<Path> {
             b.line_to(p(11.5, 11.5));
             b.move_to(p(11.5, 4.5));
             b.line_to(p(4.5, 11.5));
+        }
+        IconName::GenericApp => {
+            // Generic app window: frame + title-bar divider.
+            b.move_to(p(2.5, 3.5));
+            b.line_to(p(13.5, 3.5));
+            b.line_to(p(13.5, 12.5));
+            b.line_to(p(2.5, 12.5));
+            b.line_to(p(2.5, 3.5));
+            b.move_to(p(2.5, 6.5));
+            b.line_to(p(13.5, 6.5));
         }
     }
     b.build().ok()
