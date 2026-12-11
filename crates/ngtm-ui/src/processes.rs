@@ -20,7 +20,7 @@ use gpui::{
     InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle,
     TextRun, Window, px, rgb,
 };
-use ngtm_core::{cpu_pct, group_processes, ProcCounters};
+use ngtm_core::{cpu_pct, disk_mbps, group_processes, ProcCounters};
 use ngtm_platform::{
     app_icon_for_path, app_icon_for_pid, details_of_pid, encode_bmp32, exe_path_of_pid,
     set_efficiency_mode, terminate_process, efficiency_mode, SampleFrame, Sampler, TerminateOutcome,
@@ -60,9 +60,12 @@ struct Row {
     /// Human-friendly display name (exe FileDescription) when known — shown instead of
     /// `name` (TM-style). Search and sort match/display on [`Row::display`].
     friendly: Option<String>,
-    /// AppRoot rows carry the **aggregated** CPU/Mem of the whole group.
+    /// AppRoot rows carry the **aggregated** CPU/Mem/Disk of the whole group.
     cpu: f64,
     mem_mib: f64,
+    /// Combined disk throughput (read + write) in MiB/s since the previous frame (2.c5).
+    /// AppRoot rows carry the group aggregate.
+    disk: f64,
     /// AppRoot: group size (root included). Group headers: block count.
     count: usize,
 }
@@ -137,7 +140,7 @@ pub struct ProcessesView {
     /// the viewport on first render (`0` sentinel) and refits on every later viewport change
     /// (owner UX request 2026-12-11 — columns compress to fit a narrowed window instead of
     /// overflowing behind the horizontal scrollbar; re-expansion makes room via Name again).
-    col_w: [f32; 4],
+    col_w: [f32; 5],
     /// Viewport width the column widths were last refit against (drives the resize hook).
     last_viewport: f32,
     /// Active column-resize drag, if any. Shared by every tabular page (2.9): the handle
@@ -227,6 +230,7 @@ pub enum SortColumn {
     Pid,
     Cpu,
     Mem,
+    Disk,
 }
 
 /// Current sort: column + direction.
@@ -252,7 +256,7 @@ fn toggle_sort(current: Option<SortSpec>, col: SortColumn) -> Option<SortSpec> {
 /// Column width minimums (px), design-language.md §5. The max is dynamic: see
 /// [`ProcessesView::max_col_w`] — a fixed cap would contradict the viewport-driven Name
 /// initial width (owner test, 2026-12-11).
-const MIN_COL_W: [f32; 4] = [120.0, 40.0, 40.0, 48.0];
+const MIN_COL_W: [f32; 5] = [120.0, 40.0, 40.0, 48.0, 48.0];
 /// Boundary-strip width between columns; rows carry matching spacers so header and cells
 /// stay pixel-aligned. 7px (owner request 2026-12-11: a more generous grab target than the
 /// original 3px — +2px on either side of the boundary makes the col-resize cursor easier to
@@ -407,8 +411,8 @@ const DLG_BASE_H: f32 = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S8
     + DLG_BTN_H;
 
 /// Total horizontal width of the column strip (header and rows share it exactly).
-fn content_w(col_w: &[f32; 4]) -> f32 {
-    col_w.iter().sum::<f32>() + LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 4.0
+fn content_w(col_w: &[f32; 5]) -> f32 {
+    col_w.iter().sum::<f32>() + LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 5.0
 }
 
 /// Mem-column formatting (owner request 2026-12-11, follow-up: "still some things showing 0,
@@ -433,6 +437,20 @@ pub(crate) fn fmt_mem(mib: f64) -> String {
         format!("{:.1}M", mib)
     } else {
         format!("{:.0}M", mib)
+    }
+}
+
+/// Disk-column formatting (2.c5): combined read+write throughput in MiB/s, adaptive precision
+/// mirroring [`fmt_mem`]'s no-misleading-zero rule — genuinely idle shows "0", small rates get
+/// one decimal, big rates stay whole. Shared by the row renderer and [`col_content`] so the
+/// auto-fit width measures exactly what gets painted.
+pub(crate) fn fmt_disk(mbps: f64) -> String {
+    if mbps < 0.05 {
+        "0".to_string()
+    } else if mbps < 10.0 {
+        format!("{:.1}", mbps)
+    } else {
+        format!("{:.0}", mbps)
     }
 }
 
@@ -518,7 +536,8 @@ fn col_content(row: &Row, idx: usize, has_icon: bool) -> (String, f32, f32) {
         }
         1 => (row.pid.to_string(), tokens::type_scale::SECONDARY, 0.0),
         2 => (format!("{:.1}%", row.cpu), tokens::type_scale::SECONDARY, 0.0),
-        _ => (fmt_mem(row.mem_mib), tokens::type_scale::SECONDARY, 0.0),
+        3 => (fmt_mem(row.mem_mib), tokens::type_scale::SECONDARY, 0.0),
+        _ => (fmt_disk(row.disk), tokens::type_scale::SECONDARY, 0.0),
     }
 }
 
@@ -680,7 +699,7 @@ impl ProcessesView {
             run_dialog: None,
             status_msg: None,
             sort: None,
-            col_w: [0.0, 64.0, 64.0, 80.0],
+            col_w: [0.0, 64.0, 64.0, 80.0, 56.0],
             last_viewport: 0.0,
             col_drag: None,
             expanded: HashSet::new(),
@@ -749,6 +768,20 @@ impl ProcessesView {
                 )
             })
             .collect();
+        // 2.c5: disk rate per pid, same pid-matched delta pattern as CPU% (first frame 0).
+        let disk_map: HashMap<u32, f64> = frame
+            .procs
+            .iter()
+            .map(|p| {
+                (
+                    p.pid,
+                    prev_map
+                        .get(&p.pid)
+                        .map(|pp| disk_mbps(pp, p, wall))
+                        .unwrap_or(0.0),
+                )
+            })
+            .collect();
 
         let mut rows = Vec::with_capacity(frame.procs.len() + 2);
         // 2.c3 display map (read-only for the row builders below).
@@ -762,6 +795,7 @@ impl ProcessesView {
             friendly: None,
             cpu: 0.0,
             mem_mib: 0.0,
+            disk: 0.0,
             count: g.apps.len(),
         });
         for group in &g.apps {
@@ -769,6 +803,7 @@ impl ProcessesView {
             // Aggregated group values (TM shows per-app totals, not per-process).
             let agg_cpu: f64 = group.members.iter().map(|m| cpu_map[&m.proc.pid]).sum();
             let agg_mem: f64 = group.members.iter().map(|m| m.proc.mem_mib()).sum();
+            let agg_disk: f64 = group.members.iter().map(|m| disk_map[&m.proc.pid]).sum();
             rows.push(Row {
                 kind: RowKind::AppRoot,
                 pid: root.pid,
@@ -777,6 +812,7 @@ impl ProcessesView {
                 friendly: row_friendly(root, svchost_map),
                 cpu: agg_cpu,
                 mem_mib: agg_mem,
+                disk: agg_disk,
                 count: group.members.len(),
             });
             for m in &group.members {
@@ -791,6 +827,7 @@ impl ProcessesView {
                     friendly: row_friendly(&m.proc, svchost_map),
                     cpu: cpu_map[&m.proc.pid],
                     mem_mib: m.proc.mem_mib(),
+                    disk: disk_map[&m.proc.pid],
                     count: 0,
                 });
             }
@@ -803,6 +840,7 @@ impl ProcessesView {
             friendly: None,
             cpu: 0.0,
             mem_mib: 0.0,
+            disk: 0.0,
             count: g.background.len(),
         });
         for p in &g.background {
@@ -814,6 +852,7 @@ impl ProcessesView {
                 friendly: row_friendly(p, svchost_map),
                 cpu: cpu_map[&p.pid],
                 mem_mib: p.mem_mib(),
+                disk: disk_map[&p.pid],
                 count: 0,
             });
         }
@@ -1449,7 +1488,7 @@ impl ProcessesView {
             .filter(|(j, _)| *j != idx)
             .map(|(_, &w)| w)
             .sum();
-        (viewport_w - LEFT_PAD - CARET_W - RIGHT_PAD - COL_GAP * 4.0 - others_min)
+        (viewport_w - LEFT_PAD - CARET_W - RIGHT_PAD - COL_GAP * 5.0 - others_min)
             .max(MIN_COL_W[idx])
     }
 
@@ -1462,7 +1501,7 @@ impl ProcessesView {
     /// column's headroom above its minimum, so no column can be squeezed below its minimum.
     /// If even all-minimums overflow the viewport, the horizontal scrollbar is the fallback.
     fn refit_columns(&mut self, viewport_w: f32) {
-        let chrome = LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 4.0;
+        let chrome = LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 5.0;
         let others: f32 = self.col_w[1..].iter().sum();
         let name = viewport_w - chrome - others;
         if name >= MIN_COL_W[0] {
@@ -1542,6 +1581,8 @@ impl ProcessesView {
         inner = inner.child(self.col_handle(2, cx));
         inner = inner.child(self.header_cell("Mem", self.col_w[3], SortColumn::Mem, cx));
         inner = inner.child(self.col_handle(3, cx));
+        inner = inner.child(self.header_cell("Disk", self.col_w[4], SortColumn::Disk, cx));
+        inner = inner.child(self.col_handle(4, cx));
         inner = inner.child(div().w(px(RIGHT_PAD)).flex_shrink_0());
         div().w_full().overflow_hidden().flex().child(inner)
     }
@@ -1870,6 +1911,16 @@ impl ProcessesView {
                 .text_size(px(tokens::type_scale::SECONDARY))
                 .text_color(rgb(theme.text))
                 .child(fmt_mem(row.mem_mib)),
+        );
+        inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
+        inner = inner.child(
+            div()
+                .w(px(self.col_w[4]))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(theme.text))
+                .child(fmt_disk(row.disk)),
         );
         inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
         inner = inner.child(div().w(px(RIGHT_PAD)).flex_shrink_0());
@@ -3226,10 +3277,10 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
 
 /// Per-row sort key: lowercased name, pid, cpu%, mem MiB. Built once per sort pass so the
 /// comparator never re-derives (or re-lowercases) anything.
-type SortKey = (String, u32, f64, f64);
+type SortKey = (String, u32, f64, f64, f64);
 
 fn row_key(r: &Row) -> SortKey {
-    (r.display().to_lowercase(), r.pid, r.cpu, r.mem_mib)
+    (r.display().to_lowercase(), r.pid, r.cpu, r.mem_mib, r.disk)
 }
 
 fn cmp_keys(a: &SortKey, b: &SortKey, col: SortColumn) -> std::cmp::Ordering {
@@ -3239,6 +3290,7 @@ fn cmp_keys(a: &SortKey, b: &SortKey, col: SortColumn) -> std::cmp::Ordering {
         SortColumn::Pid => a.1.cmp(&b.1),
         SortColumn::Cpu => a.2.partial_cmp(&b.2).unwrap_or(Ordering::Equal),
         SortColumn::Mem => a.3.partial_cmp(&b.3).unwrap_or(Ordering::Equal),
+        SortColumn::Disk => a.4.partial_cmp(&b.4).unwrap_or(Ordering::Equal),
     }
 }
 
@@ -3622,9 +3674,11 @@ mod run_dialog_tests {
 ///
 /// Geometry for the 900×600 test window: sidebar 200 → content [200, 900]; list viewport
 /// [200, 888] (688 px; 12 px vertical scrollbar). Name initializes to viewport − fixed
-/// columns − chrome = 688 − 264 = 424. Header row y [48, 72] (top bar 48 + CTRL_XS 24).
-/// At scroll_x = 0: Name [232, 656] | h0 [656, 659] | PID [659, 723] | h1 [723, 726] |
-/// CPU [726, 790] | h2 [790, 793] | Mem [793, 873] | h3 [873, 876].
+/// columns − chrome = 688 − 343 = 345 (chrome 79 = pads+caret+5 gaps; fixed columns
+/// 64+64+80+56 = 264, 2.c5 added the 56px Disk column). Header row y [48, 72] (top bar 48 +
+/// CTRL_XS 24). At scroll_x = 0: Name [232, 577] | h0 [577, 584] | PID [584, 648] |
+/// h1 [648, 655] | CPU [655, 719] | h2 [719, 726] | Mem [726, 790] | h3 [790, 797] |
+/// Disk [797, 853] | h4 [853, 860].
 #[cfg(test)]
 mod column_tests {
     use super::test_harness::open_view;
@@ -3632,12 +3686,13 @@ mod column_tests {
 
     const HDR_Y: f32 = 60.0;
     const X_NAME: f32 = 400.0;
-    const X_PID: f32 = 690.0;
-    const X_CPU: f32 = 750.0;
-    // COL_GAP 7 geometry (Name = 408, cells/pads per column_tests comment below):
-    // h0 strip [640, 647] center 643.5; PID [647, 711]; h1 strip [711, 718] center 714.5.
-    const H0_X: f32 = 643.5;
-    const H1_X: f32 = 714.5;
+    const X_PID: f32 = 610.0;
+    const X_CPU: f32 = 680.0;
+    const X_DISK: f32 = 820.0;
+    // COL_GAP 7 geometry (Name = 345, cells/pads per column_tests doc comment above):
+    // h0 strip [577, 584] center 580.5; PID [584, 648]; h1 strip [648, 655] center 651.5.
+    const H0_X: f32 = 580.5;
+    const H1_X: f32 = 651.5;
 
     fn spec(col: SortColumn, desc: bool) -> SortSpec {
         SortSpec { column: col, desc }
@@ -3710,6 +3765,18 @@ mod column_tests {
         assert_eq!(pids, pid_asc, "PID sort is not ascending");
     }
 
+    /// 2.c5: the Disk column rides the same three-state cycle as every other column.
+    #[test]
+    fn disk_header_clicks_cycle_up_down_default() {
+        let (_app, mut win) = open_view();
+        win.simulate_mouse_down(point(px(X_DISK), px(HDR_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.sort), Some(spec(SortColumn::Disk, false)));
+        win.simulate_mouse_down(point(px(X_DISK), px(HDR_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.sort), Some(spec(SortColumn::Disk, true)));
+        win.simulate_mouse_down(point(px(X_DISK), px(HDR_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.sort), None, "third click must clear the sort");
+    }
+
     #[test]
     fn boundary_drag_resizes_and_shifts_columns() {
         let (_app, mut win) = open_view();
@@ -3734,17 +3801,17 @@ mod column_tests {
         assert!(cw > 688.0, "expected horizontal overflow, content_w={cw}");
 
         // Minimum clamp: drag h1 far left. The boundary moved after the resize (PID now
-        // ends at 647 + pid1, where 647 is the PID cell's left edge under COL_GAP 7); the
+        // ends at 584 + pid1, where 584 is the PID cell's left edge under COL_GAP 7); the
         // drag-catcher receives moves anywhere in the window, but events outside the window
         // never reach the app - stay inside.
-        let h1_x2 = 647.0 + pid1 + 3.5;
+        let h1_x2 = 584.0 + pid1 + 3.5;
         win.simulate_mouse_down(point(px(h1_x2), px(HDR_Y)), MouseButton::Left);
         win.simulate_mouse_move(point(px(300.0), px(HDR_Y)));
         win.simulate_mouse_up(point(px(300.0), px(HDR_Y)), MouseButton::Left);
         assert_eq!(win.read(|v, _| v.col_w[1]), MIN_COL_W[1], "min clamp failed");
 
         // Name|PID boundary (h0): drag +50px right → Name grows (PID shifts, width kept).
-        // Name width didn't change, so h0 is still at 657.5.
+        // Name width didn't change, so h0 is still at 580.5.
         win.simulate_mouse_down(point(px(H0_X), px(HDR_Y)), MouseButton::Left);
         win.simulate_mouse_move(point(px(H0_X + 50.0), px(HDR_Y)));
         win.simulate_mouse_up(point(px(H0_X + 50.0), px(HDR_Y)), MouseButton::Left);
@@ -3834,6 +3901,18 @@ mod fmt_mem_tests {
         assert_eq!(fmt_mem(19088.4), "19088M", "large working sets stay clean");
     }
 
+    /// 2.c5: Disk formatting bands — same no-misleading-zero spirit as [`fmt_mem`].
+    #[test]
+    fn fmt_disk_bands_match_the_render_rule() {
+        assert_eq!(fmt_disk(0.0), "0", "genuinely idle stays 0");
+        assert_eq!(fmt_disk(0.03), "0", "sub-noise rounds to 0");
+        assert_eq!(fmt_disk(0.07), "0.1", "one decimal from 0.05 up");
+        assert_eq!(fmt_disk(2.5), "2.5");
+        assert_eq!(fmt_disk(9.94), "9.9", "one decimal under 10");
+        assert_eq!(fmt_disk(10.0), "10", "whole from 10 up");
+        assert_eq!(fmt_disk(1234.6), "1235");
+    }
+
     #[test]
     fn col_content_mem_matches_render_format() {
         // col_content drives the auto-fit width; it must paint the same text as the row.
@@ -3845,11 +3924,91 @@ mod fmt_mem_tests {
             friendly: None,
             cpu: 0.0,
             mem_mib: 0.34,
+            disk: 2.5,
             count: 0,
         };
         let (text, _, _) = col_content(&row, 3, false);
         assert_eq!(text, fmt_mem(0.34), "auto-fit must measure the rendered string");
         assert_eq!(text, "0.34M");
+        // 2.c5: the Disk cell measures the same string the row paints.
+        let (text, _, _) = col_content(&row, 4, false);
+        assert_eq!(text, fmt_disk(2.5));
+        assert_eq!(text, "2.5");
+    }
+}
+
+/// 2.c5: per-process disk rate (read+write delta across the frame interval) and the app-group
+/// aggregate. Deterministic two-frame fixture — no dependence on machine activity.
+#[cfg(test)]
+mod disk_tests {
+    use super::test_harness::{open_view, sproc, synthetic_frame};
+    use super::*;
+
+    #[test]
+    fn disk_rates_are_per_process_and_app_roots_aggregate() {
+        let (_app, mut win) = open_view();
+        let mut root = sproc(100, 1, "chrome.exe", true);
+        root.read_bytes = 10 * 1024 * 1024; // 10 MiB
+        let mut member = sproc(101, 100, "helper.exe", false);
+        member.write_bytes = 5 * 1024 * 1024; // 5 MiB
+        let mut bg_heavy = sproc(200, 2, "x.exe", false);
+        bg_heavy.read_bytes = 1024 * 1024; // 1 MiB
+        let mut bg_light = sproc(201, 2, "y.exe", false);
+        bg_light.write_bytes = 512 * 1024; // 0.5 MiB
+        // Frame 1: the zero baseline (counters are cumulative — the loaded values below
+        // become the delta in frame 2; first-frame rates stay 0 regardless).
+        let base = || vec![
+            sproc(100, 1, "chrome.exe", true),
+            sproc(101, 100, "helper.exe", false),
+            sproc(200, 2, "x.exe", false),
+            sproc(201, 2, "y.exe", false),
+        ];
+        win.update(|v, _, _| {
+            v.apply_frame(synthetic_frame(base()))
+        });
+        // Frame 2: one second later with the loaded counters — rate = delta MiB / s.
+        let frame2 = SampleFrame {
+            at: std::time::Instant::now(),
+            wall_ns: 1_000_000_000,
+            procs: vec![root, member, bg_heavy, bg_light],
+            sys: Default::default(),
+            delta: None,
+        };
+        win.update(|v, _, cx| {
+            v.apply_frame(frame2);
+            cx.notify();
+        });
+        let disks: HashMap<u32, f64> = win.read(|v, _| {
+            v.rows
+                .iter()
+                .filter(|r| !matches!(r.kind, RowKind::AppsHeader | RowKind::BackgroundHeader))
+                .map(|r| (r.pid, r.disk))
+                .collect()
+        });
+        // AppRoot (pid 100) carries the group aggregate: root 10 + member 5 = 15 MiB/s.
+        assert!(
+            (disks[&100] - 15.0).abs() < 1e-6,
+            "app root must aggregate its group: {:?}",
+            disks.get(&100)
+        );
+        assert!((disks[&101] - 5.0).abs() < 1e-6, "member rate");
+        assert!((disks[&200] - 1.0).abs() < 1e-6, "background heavy rate");
+        assert!((disks[&201] - 0.5).abs() < 1e-6, "background light rate");
+
+        // Comparator: Disk ascending puts the lighter reader first.
+        win.update(|v, _, _| {
+            v.sort = cols::cycle(None, SortColumn::Disk)
+                .map(|(column, desc)| SortSpec { column, desc });
+            v.resort_rows();
+        });
+        let order: Vec<u32> = win.read(|v, _| {
+            v.rows
+                .iter()
+                .filter(|r| r.kind == RowKind::Proc)
+                .map(|r| r.pid)
+                .collect()
+        });
+        assert_eq!(order, vec![201, 200], "Disk ascending must lead with the lighter row");
     }
 }
 
@@ -3862,10 +4021,10 @@ mod autofit_tests {
     use super::*;
 
     // 900×600 window geometry (see column_tests notes): boundary h0 — the strip that resizes
-    // Name (col 0) — is centered at x=643.5, header row y=60. (COL_GAP 7: Name cell ends at
-    // 232 + 408 = 640, strip [640, 647].)
+    // Name (col 0) — is centered at x=580.5, header row y=60. (COL_GAP 7: Name cell ends at
+    // 232 + 345 = 577, strip [577, 584].)
     const HDR_Y: f32 = 60.0;
-    const H0_X: f32 = 643.5;
+    const H0_X: f32 = 580.5;
 
     /// The fit math: widest content (indent + measured text + buffer), floored at MIN_COL_W.
     #[test]
@@ -3952,9 +4111,9 @@ mod refit_tests {
     use super::*;
     use gpui::size;
 
-    const CHROME: f32 = LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 4.0;
-    /// Numeric-column default widths (see the constructor).
-    const OTHERS: f32 = 64.0 + 64.0 + 80.0;
+    const CHROME: f32 = LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 5.0;
+    /// Numeric-column default widths (see the constructor; 2.c5 added the 56px Disk column).
+    const OTHERS: f32 = 64.0 + 64.0 + 80.0 + 56.0;
 
     /// Mild shrink: Name absorbs the whole deficit; the numeric columns keep their widths.
     #[test]
@@ -3967,7 +4126,7 @@ mod refit_tests {
         assert_eq!(w[0], 500.0 - CHROME - OTHERS);
         assert_eq!(
             &w[1..],
-            &[64.0, 64.0, 80.0],
+            &[64.0, 64.0, 80.0, 56.0],
             "numeric columns keep their widths while Name has room"
         );
         assert!(content_w(&w) <= 500.0 + 1e-3, "columns must fit the viewport");
@@ -3979,7 +4138,7 @@ mod refit_tests {
     fn extreme_squeeze_keeps_minimums_and_fits() {
         let (_app, mut win) = open_view();
         let w = win.update(|v, _, _| {
-            v.refit_columns(320.0);
+            v.refit_columns(420.0);
             v.col_w
         });
         assert_eq!(w[0], MIN_COL_W[0], "Name bottoms out at its minimum");
@@ -3989,9 +4148,9 @@ mod refit_tests {
                 "column {i} squeezed below its minimum: {w}"
             );
         }
-        // headroom (80) >= deficit (64), so the squeeze lands the total exactly on the viewport.
+        // headroom (88) >= deficit (43), so the squeeze lands the total exactly on the viewport.
         assert!(
-            (content_w(&w) - 320.0).abs() < 1e-3,
+            (content_w(&w) - 420.0).abs() < 1e-3,
             "total must fit the viewport exactly: {}",
             content_w(&w)
         );
@@ -4003,7 +4162,7 @@ mod refit_tests {
     fn squeeze_stops_at_minimums_when_viewport_too_small() {
         let (_app, mut win) = open_view();
         let w = win.update(|v, _, _| {
-            v.refit_columns(200.0); // below all-minimums total (304)
+            v.refit_columns(200.0); // below all-minimums total (375)
             v.col_w
         });
         for (i, w) in w.iter().enumerate() {
@@ -4023,7 +4182,7 @@ mod refit_tests {
             v.refit_columns(688.0);
             v.col_w
         });
-        assert_eq!(w[0], 688.0 - CHROME - (w[1] + w[2] + w[3]));
+        assert_eq!(w[0], 688.0 - CHROME - (w[1] + w[2] + w[3] + w[4]));
         assert!(content_w(&w) <= 688.0 + 1e-3);
     }
 
@@ -4039,7 +4198,7 @@ mod refit_tests {
             "Name should fill the initial viewport: {before}"
         );
         // Narrow the window: columns must compress to fit, not overflow. 700px keeps the
-        // Name fill (vp - chrome - others = 208) above MIN_COL_W so Name absorbs the whole
+        // Name fill (vp - chrome - others = 145) above MIN_COL_W so Name absorbs the whole
         // refit; the squeeze path is covered by the unit tests above.
         win.simulate_resize(size(px(700.0), px(600.0)));
         win.update(|_, _, cx| cx.notify());
@@ -4304,6 +4463,7 @@ mod sort_tests {
             friendly: None,
             cpu,
             mem_mib: 0.0,
+            disk: 0.0,
             count: 0,
         }
     }
@@ -4621,6 +4781,7 @@ mod app_icon_tests {
             friendly: None,
             cpu: 0.0,
             mem_mib: 0.0,
+            disk: 0.0,
             count: 0,
         };
         // No icon: raw exe name stays (informative when there's no icon to show).
