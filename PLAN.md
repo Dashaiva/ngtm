@@ -194,16 +194,22 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   900w). Suite 214/0/7. — lead
 - ⬜ **3.2** Keyboard-first + remappable shortcuts; layout editor (hide toolbar buttons). — lead/worker
 - ⬜ **3.3** Installer + Scoop bucket + portable exe + signed updates (mirror Arke model). — worker
-- 🟡 **3.4** Benchmarks vs TM / Process Explorer; ARM64 build; crash-isolation review. — lead.
+- ✅ **3.4** Benchmarks vs TM / Process Explorer; ARM64 build; crash-isolation review. — lead.
   **Benchmark round 1 DONE (2026-12-11 20:23 UTC):** 5-round cold-start protocol (alternating
   launch order, kill-verified, new-pid guards; footprint/WS/private bytes + idle/startup CPU +
   threads/handles; medians of 5, identical counters for both apps). **NGTM footprint 23.0 MB vs
   TM 71.7 MB (3.1x smaller — the <=40 MB internal target is MET on footprint), window-ready
   0.21 s vs 0.38 s, idle CPU 0.09% vs 0.17% of machine, tick p50 2.76 / p99 3.24 ms
   (`--bench 200`).** Process Explorer not installed → scripted Windows counters (identical
-  treatment both apps). Remaining: ARM64, crash-isolation. Grouping-parity decision LANDED as
-  3.5 (owner chose option (a) 20:34 UTC + visual spec). Log: `.git\bench_results.txt` (invalid
-  run 1 kept as `.run1`). Full table reported to owner 20:25 UTC.
+  treatment both apps). **Crash isolation LANDED (`740030b`):** per-unit panic containment
+  (sampler tick / icon worker / svc worker `catch_unwind`), audit clean (zero unguarded
+  unwrap/expect on live-data paths, all four crates), doc `docs/crash-isolation.md`; suite
+  226/0/7. **ARM64:** code is ARM64-clean — workspace type-checks for
+  `aarch64-pc-windows-msvc`; artifact link blocked on the un-installed VS ARM64 build-tools
+  component (no arm64 link.exe / CRT libs) — owner approval pending for the multi-GB
+  component. Grouping-parity decision LANDED as 3.5 (owner chose option (a) 20:34 UTC +
+  visual spec). Log: `.git\bench_results.txt` (invalid run 1 kept as `.run1`). Full table
+  reported to owner 20:25 UTC.
 - 🟡 **3.5** Grouping parity + utilization heat gradient (owner spec 2026-12-11 20:34 UTC, TM
   screenshot reference) — **code complete, suite 220/0/7, pending owner visual pass:** child rows
   visibly indented (INDENT_STEP 24, depth-based); hovering any app-group row washes the whole

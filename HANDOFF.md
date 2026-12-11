@@ -2,6 +2,25 @@
 
 ## Current state (2026-12-11)
 
+- **3.4 COMPLETE (owner "finish 3.4" 21:42 UTC).** Both remaining sub-items landed; benchmark
+  round 1 was already reported 20:25 UTC. Suite **226/0/7** throughout.
+  - **Crash isolation (`740030b`):** posture audit kept unwind (panic=abort would defeat
+    containment; gpui 0.3 verified to have NO callback containment — only test/diagnostic
+    catch_unwind — so a UI-thread panic exits the process). Hardening: per-tick `catch_unwind`
+    in the sampler (bad tick skipped, `prev` untouched → delta baseline stays consistent, last
+    good frame stays on screen); icon worker per-request (replies None); svc worker per-action
+    (replies `Direct(Err(...))`). Audit: **zero** unguarded unwrap/expect on live-data paths in
+    all four crates (single UI unwrap guarded by is_empty above; only expect = deliberate
+    startup sampler spawn). Doc: `docs/crash-isolation.md` (containment matrix + residuals).
+  - **ARM64:** code is ARM64-clean — `cargo check --workspace --target aarch64-pc-windows-msvc`
+    PASSES on final code (whole workspace incl. gpui 0.3 + gpui_platform_windows). Artifact
+    link blocked by the missing VS ARM64 component: BuildTools 18 has no `bin\Hostx64\arm64\
+    link.exe` and NO ARM64 CRT anywhere (um\arm64 = Win32 imports only, 439 libs; ucrt\arm64 =
+    libucrt only; MSVC lib\arm64 = clang_rt/sancov only — no msvcrt.lib, no libvcruntime).
+    rust-lld fallback tried with correct flags (CARGO_ENCODED_RUSTFLAGS, unit-separated) —
+    fails only on `could not open 'msvcrt.lib'`. Fix = VS Installer "ARM64 build tools"
+    component (multi-GB) — **owner approval pending; not installed unilaterally.**
+
 - **S1 LANDED (owner "do s1" 21:34 UTC) — telemetry perf work COMPLETE.** Cross-tick IO handle
   cache (`IO_HANDLES`): open+close pair was 0.178 ms/tick of the 0.384 ms IO core; one handle
   per live pid, pruned against the live set each snapshot (CloseHandle on eviction), dropped on
@@ -374,18 +393,13 @@
 
 ## Next task (exact, in order)
 
-1. **3.4 benchmark round 1 REPORTED (20:25 UTC) — gates cleared, results in hand.** Owner
-   engaged on methodology ("do it" 20:02 UTC), the 5-round cold-start benchmark executed and
-   the medians table + verdict reported. Gates: methodology ✅ agreed protocol; TM baseline ✅
-   re-measured same-method (footprint ~71.7 MB / idle 0.15-0.22% machine — supersedes the
-   94.8 MB / 0.3% figure, a different-session TM-UI reading); Process Explorer ✅ N/A (not
-   installed — scripted Windows counters, identical treatment both apps). Headline: NGTM
-   footprint 23.0 MB vs TM 71.7 MB (3.1x — the <=40 MB internal target is MET on the footprint
-   metric), window 0.21 s vs 0.38 s, idle CPU 0.09% vs 0.17% machine, tick p50 2.76 / p99
-   3.24 ms (sub-5 ms bar met). **Awaiting owner steer on the next 3.4 chunk:** grouping parity
-   (TM folds child processes into app groups — explains NGTM's 153-vs-69 background look),
-   further footprint/idle-CPU work, ARM64 build, crash-isolation review. Owner visual state:
-   nav toggle approved ("looks great", 20:02 UTC); delivered instance pid 2104.
+1. **3.4 COMPLETE (owner "finish 3.4" 21:42 UTC).** All three sub-items landed: benchmark round
+   1 (reported 20:25 UTC — footprint 23.0 vs TM 71.7 MB, window 0.21 vs 0.38 s, idle CPU 0.09%
+   vs 0.17%, tick p50 2.76 ms), crash isolation (hardening `740030b` + doc, see Current state),
+   ARM64 (code type-checks for aarch64-pc-windows-msvc; artifact link blocked on the
+   un-installed VS ARM64 build-tools component — owner approval pending). **Nothing
+   user-requested outstanding; awaiting owner steer.** Optional (unanswered offers, do not act
+   without steer): reopen TM comparison; benchmark round 2 refresh.
 2. **Owner visual pass on `03f28f4` — DONE (16:18 UTC round):** theme switches + density
    confirmed good; the three fixes (Disk "MB/s", generic icon, no DOS window) shipped and the
    owner moved on to the nav-rail ask. Current visual ask: the nav rail (collapse/expand,
