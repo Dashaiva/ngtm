@@ -2,13 +2,16 @@
 
 ## Current state (2026-12-11)
 
-- **P1 LANDED (perf chunk 1/3, ~21:05 UTC):** friendly-name cache keyed (pid, create_time).
-  `ProcCounters.create_time: u64` added (NT record 0x20; Toolhelp via GetProcessTimes on the
-  already-open handle). Platform `FRIENDLY_BY_PID: HashMap<u32,(u64,Option<String>)>` +
-  `friendly_cached()` + per-tick prune; create_time 0 = unknown = never cache. Gate extended
-  with create_time agreement. Suite **221/0/7** (+1). Measured: snapshot 2.90 → 1.44 ms, --bench
-  tick p50 2.76 → 1.44 / p99 ~2.0 ms. Commit P1 (see git log). Next: P2 (private usage →
-  Details page), then P3 (sort_by_cached_key). Review doc: docs/telemetry-perf-review.md.
+- **PERF CHUNKS P1+P2+P3 ALL LANDED (owner "go" 20:54 UTC).** Tick p50 **2.76 → 1.22 ms
+  (−56%)**, p99 3.24 → ~1.65 ms (213 procs; review projected ~1.6 — beat it). Suite 221/0/7.
+  - **P1** `3fa4b43`: friendly-name cache keyed (pid, create_time); `ProcCounters.create_time`;
+    gate create_time agreement. Snapshot 2.90 → 1.44 ms.
+  - **P2** `33b9739`: private usage → Details on-demand handle (`ProcessDetails.private_bytes`);
+    `ProcCounters.private_bytes` retired. Snapshot → 1.22–1.30 ms.
+  - **P3** (this commit): five core sorts → `sort_by_cached_key((name, pid))`; M5 0.106 → 0.031 ms.
+  - Remaining perf options: P4 (NT buffer from ret_len, small), P5 (net table — owner's call).
+  - Review doc: docs/telemetry-perf-review.md. telprof at `..\telprof` (scratch, uncommitted).
+  - Delivered build: pid 6100 via schtasks "NGTM" (WS 72.5 MB, 70 threads, responding).
 
 - **Telemetry pipeline perf review DONE 20:49-21:10 UTC (owner ask: "full review ... come back
   with recommendations") — review doc: `docs/telemetry-perf-review.md`.** Measured stage costs

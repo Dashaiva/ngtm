@@ -220,12 +220,16 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
 
 Review: `docs/telemetry-perf-review.md` (`c3cd9e4`). Chunked P1→P2→P3, re-benching between.
 
-- 🟡 **P1** Friendly-name cache keyed (pid, create_time). — lead
-  **LANDED ~21:05 UTC:** `ProcCounters.create_time` (NT 0x20 / Toolhelp GetProcessTimes),
+- ✅ **P1** Friendly-name cache keyed (pid, create_time). — lead
+  **LANDED (`3fa4b43`):** `ProcCounters.create_time` (NT 0x20 / Toolhelp GetProcessTimes),
   platform `FRIENDLY_BY_PID` cache + per-tick prune, gate create_time agreement. Suite
-  **221/0/7**. Measured: snapshot 2.90→1.44 ms, `--bench` tick p50 2.76→**1.44** / p99 ~2.0 ms.
-- ⬜ **P2** Private-usage query → Details page (on-demand handle). Projected ~−0.45 ms/tick. — lead
-- ⬜ **P3** Core sorts → `sort_by_cached_key`. Projected ~−0.09 ms/tick. — lead
+  **221/0/7**. Measured: snapshot 2.90 → 1.44 ms, `--bench` tick p50 2.76 → **1.44** / p99 ~2.0 ms.
+- ✅ **P2** Private-usage query → Details page (on-demand handle). — lead
+  **LANDED (`33b9739`):** `ProcessDetails.private_bytes` rides the existing Details handle;
+  `ProcCounters.private_bytes` retired. Tick p50 → **1.22** ms.
+- ✅ **P3** Core sorts → `sort_by_cached_key`. — lead
+  **LANDED:** five sorts in `group_processes`/`tree_over_subset`; M5 0.106 → 0.031 ms.
+  **Final: tick p50 1.22 / p99 ~1.65 ms (−56% from 2.76/3.24); projection ~1.6 beat.**
 
 ## Phase 4 — Later (deferred)
 

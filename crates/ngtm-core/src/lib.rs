@@ -263,13 +263,9 @@ fn tree_over_subset(procs: &[ProcCounters], subset: &[usize]) -> Vec<(usize, usi
         children.entry(procs[i].ppid).or_default().push(i);
     }
     for v in children.values_mut() {
-        v.sort_by(|&a, &b| {
-            procs[a]
-                .display_name()
-                .to_lowercase()
-                .cmp(&procs[b].display_name().to_lowercase())
-                .then(procs[a].pid.cmp(&procs[b].pid))
-        });
+        // Cached key: one lowercase alloc per element instead of per comparator call
+        // (docs P3, ~7.6x on 210 names). Tuple key preserves the pid tiebreak.
+        v.sort_by_cached_key(|&i| (procs[i].display_name().to_lowercase(), procs[i].pid));
     }
 
     let mut roots: Vec<usize> = subset
@@ -277,13 +273,7 @@ fn tree_over_subset(procs: &[ProcCounters], subset: &[usize]) -> Vec<(usize, usi
         .copied()
         .filter(|&i| !subset_pids.contains(&procs[i].ppid) || procs[i].ppid == procs[i].pid)
         .collect();
-    roots.sort_by(|&a, &b| {
-        procs[a]
-            .display_name()
-            .to_lowercase()
-            .cmp(&procs[b].display_name().to_lowercase())
-            .then(procs[a].pid.cmp(&procs[b].pid))
-    });
+    roots.sort_by_cached_key(|&i| (procs[i].display_name().to_lowercase(), procs[i].pid));
 
     // Explicit stack (reverse-pushed to keep pre-order) — no recursion-depth worry on deep chains.
     let mut stack: Vec<(usize, usize)> =
@@ -306,13 +296,7 @@ fn tree_over_subset(procs: &[ProcCounters], subset: &[usize]) -> Vec<(usize, usi
     // Pure cycles (no root exists): seed each remaining member as a depth-0 root so nothing is
     // dropped. Nesting inside the cycle is best-effort.
     let mut leftover: Vec<usize> = subset.iter().copied().filter(|&i| !visited[i]).collect();
-    leftover.sort_by(|&a, &b| {
-        procs[a]
-            .name
-            .to_lowercase()
-            .cmp(&procs[b].name.to_lowercase())
-            .then(procs[a].pid.cmp(&procs[b].pid))
-    });
+    leftover.sort_by_cached_key(|&i| (procs[i].name.to_lowercase(), procs[i].pid));
     for seed in leftover {
         if visited[seed] {
             continue;
@@ -388,13 +372,7 @@ pub fn group_processes(procs: &[ProcCounters]) -> ProcessGroups<'_> {
     }
 
     let mut roots: Vec<usize> = groups.keys().copied().collect();
-    roots.sort_by(|&a, &b| {
-        procs[a]
-            .display_name()
-            .to_lowercase()
-            .cmp(&procs[b].display_name().to_lowercase())
-            .then(procs[a].pid.cmp(&procs[b].pid))
-    });
+    roots.sort_by_cached_key(|&i| (procs[i].display_name().to_lowercase(), procs[i].pid));
     let mut apps = Vec::with_capacity(roots.len());
     for r in roots {
         let members = groups.remove(&r).unwrap_or_default();
@@ -417,12 +395,7 @@ pub fn group_processes(procs: &[ProcCounters]) -> ProcessGroups<'_> {
                 .collect(),
         });
     }
-    background.sort_by(|a, b| {
-        a.display_name()
-            .to_lowercase()
-            .cmp(&b.display_name().to_lowercase())
-            .then(a.pid.cmp(&b.pid))
-    });
+    background.sort_by_cached_key(|p| (p.display_name().to_lowercase(), p.pid));
     ProcessGroups { apps, background }
 }
 
