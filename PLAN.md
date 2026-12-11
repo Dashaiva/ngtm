@@ -274,11 +274,41 @@ Review: `docs/telemetry-perf-review.md` (`c3cd9e4`). Chunked P1→P2→P3, re-be
   Net graph updates at 0.5 Hz (honest averages); CPU/mem/disk per-tick unchanged.
   **PERF ARC COMPLETE: tick ~3.4 → ~1.6 ms; --bench p50 2.76 → 1.19 ms.**
 
-## Phase 4 — Later (deferred)
+## Phase 4 — Feature parity, tab by tab (owner reframe 2026-12-11 23:10 UTC)
 
-TM feature-parity gaps folded in here (owner 22:32 UTC: "add to p4"). Recommended internal
-order (cost/value): per-adapter Net tiles → per-disk tiles → CPU GHz → machine-wide GPU →
-GPU detail pane → per-process Net.
+**Owner: "Phase 4 includes feature parity for each tab. Start with the processes tab — we
+need to add network in Mbps — then move to performance and we will work our way through each
+tab."** This supersedes the earlier recommended internal order (per-adapter Net tiles first).
+Working queue = tab by tab; the gap inventory below stays as the parity list, sequenced by
+the tab that owns each item.
+
+### 4.1 Processes tab — Net column (Mbps) — IN PROGRESS
+
+- ✅ **ETW spike** (`crates/ngtm-platform/src/etw_net_probe.rs`, `#[ignore]`d discovery
+  test): per-process net rates have exactly one real Windows source — the
+  `Microsoft-Windows-Kernel-Network` ETW provider ({7DD42A49-5329-4832-8DFD-43D979153A88}).
+  **Standard-user `StartTraceW` → error 5 ACCESS_DENIED** (verified twice on this machine;
+  owner account is Administrators but UAC-filtered, and the Performance Log Users group is
+  empty). Privilege strategy = **owner decision** (A: on-demand UAC elevated child, the
+  established 2.c4 pattern / B: add the account to Performance Log Users — one-time admin
+  change / C: elevated scheduled task) — presented with the 4.1 report. Community payload
+  map (send ids 10/26/42/58, recv 11/27/43/59; `pid, size, daddr, saddr`) recorded but
+  **NOT verified** — must be decoded empirically against a live elevated session before
+  trusting (R3).
+- ✅ **Core model**: `NetRates { sent_mbps, recv_mbps }` in ngtm-core with `total()`,
+  `is_idle()`, `from_bytes_delta`, `bytes_to_mbps` — unit-tested (unknown vs measured-idle
+  is a real distinction in the model).
+- ✅ **UI**: Net column on the Processes tab — three-state sort (combined sent+recv total;
+  missing readings sort as 0), resizable/autofit/refit like every column (96px default,
+  72px min), `fmt_net` bands: no reading → "—", idle → "0 Mbps", measured →
+  "↑x ↓y Mbps" (unit next to the number, owner rule). AppRoot rows aggregate member
+  readings; `net_map` prunes against live pids every frame (pid-reuse guard). Rows show
+  "—" until the net worker lands — live plumbing, never a fake zero (R7).
+- ⬜ **Net worker (4.1b)**: ETW Kernel-Network consumer behind the owner's privilege
+  decision; empirical payload decode first (R3), `catch_unwind`-isolated, degrades to "—"
+  on any failure (R6/R7).
+
+### Parity inventory (sequenced per tab)
 
 - ⬜ Per-adapter Net tiles (friendly name + S/R Kbps). **Cheapest** — `GetIfTable2` already
   returns per-interface octets every 2nd tick; keep per-interface rows + names, tiles are
@@ -289,8 +319,8 @@ GPU detail pane → per-process Net.
 - ⬜ Machine-wide GPU tile (util %, dedicated/shared VRAM via DXGI, driver/DirectX info).
 - ⬜ GPU detail pane (3D/Copy/Encode/Decode graphs) — ETW/PDH GPU counters, heavy; temperature
   vendor/WMI-dependent (least reliable).
-- ⬜ Per-process network via ETW (Kernel-Network provider) — genuinely hard (ETW session +
-  per-flow aggregation; some providers need admin).
+- ⬜ Per-process network via ETW — **now 4.1 above** (spike done; privilege decision
+  pending; genuinely hard: ETW session + per-flow aggregation, admin required).
 - ⬜ Per-process GPU counters. ⬜ App history. ⬜ Auto-update hardening.
 - Memory tile already at parity (used/total + %).
 
@@ -357,8 +387,13 @@ release delivered as pid 2280. See the 3.5 board line + HANDOFF.
 landed, portable exe verified standalone, delivered pid 9336. Owner ruled the 3.3
 distribution blockers (cert + Scoop deferred; update infra acknowledged; Inno Setup on the
 owner to-do list). Owner authored `docs/post_parity_roadmap.md` (Phases 5–8 spec) — now
-referenced on the board as **Phase 5+**; that is the post-parity work queue. Next: **Phase 4
-parity items on the owner's go** (recommended internal order on the board).
+referenced on the board as **Phase 5+**; that is the post-parity work queue.
+**Update 2026-12-11 (23:10 UTC round):** owner reframed **Phase 4 = feature parity for each
+tab**, Processes tab first (Net column in Mbps), then Performance, then each tab in turn.
+**4.1 in progress**: ETW spike done (standard-user ETW denied — privilege strategy is an
+owner decision), core `NetRates` model + the full Net column (sort/resize/autofit/refit,
+"—"/"0 Mbps"/"↑ ↓ Mbps" bands) landed with tests (suite 242/0; bench p50 1.07 ms). Net
+worker (4.1b) waits on the privilege ruling.
 
 ## Worker log (running)
 

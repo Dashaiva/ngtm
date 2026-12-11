@@ -2,6 +2,33 @@
 
 ## Current state (2026-12-11)
 
+- **PHASE 4 REFRAMED + 4.1 IN PROGRESS (owner 23:10 UTC).** Owner: "Phase 4 includes feature
+  parity for each tab. Start with the processes tab — network in Mbps — then performance,
+  then we work through each tab." Supersedes the old internal order (per-adapter tiles first).
+  - **4.1 ETW spike:** `crates/ngtm-platform/src/etw_net_probe.rs` (`#[ignore]`d discovery
+    test) — per-process net rates have exactly ONE real Windows source: the
+    `Microsoft-Windows-Kernel-Network` ETW provider. Standard-user `StartTraceW` →
+    **error 5 ACCESS_DENIED** (verified twice; UAC-filtered admin token; Performance Log
+    Users group empty). Props-buffer recipe proven: `Wnode.BufferSize` = total block size,
+    `WNODE_FLAG_TRACED_GUID`, `ClientContext=1` (QPC), `LogFileNameOffset=0` for pure
+    real-time (fixed ERROR_BAD_LENGTH 24 → the privilege error). Community payload map
+    (send 10/26/42/58, recv 11/27/43/59) recorded but **unverified** — empirical decode
+    against a live elevated session required before trusting it (R3).
+  - **4.1 UI + core landed:** `NetRates` model (core, unit-tested) + the Processes-tab Net
+    column: three-state sort on the combined sent+recv total, resize/autofit/refit like
+    every column (96px default / 72px min; chrome 79→86; all geometry tests re-derived:
+    Name=218 @688vp, H0_X=453.5, H1_X=524.5, shrink vp 620, extreme squeeze vp 500, window
+    resize 850), `fmt_net` bands — no reading "—" / idle "0 Mbps" / measured "↑x ↓y Mbps".
+    AppRoot rows aggregate member readings; `net_map` prunes against live pids each frame.
+    Suite **242/0/8**; bench `--bench 200` p50 **1.07 ms** / p99 1.43 (hot path fine);
+    clippy adds zero new warnings. Delivered instance redeployed: **pid 10468** (WS 73 MB,
+    70 threads, 773 handles, responding).
+  - **OWNER DECISION NEEDED (asked in the 4.1 report):** net-worker privilege strategy —
+    A) on-demand UAC elevated child (established 2.c4 pattern; prompt per enable) /
+    B) add the account to Performance Log Users (no prompts; one-time admin change +
+    verification) / C) elevated scheduled task. Plus: is the interim "—" fallback +
+    (later) enable affordance acceptable UX until the data source attaches?
+
 - **PHASE 3 COMPLETE (owner 22:32 UTC "add to p4 and finish p3").** Parity gaps folded into
   Phase 4 (`58c34af`); 3.2 and 3.3 landed this session.
   - **3.2 (`7e4adc4` + `eec704d`):** keybinding model (Action/KeyChord, `key_<id>=` ini
@@ -435,9 +462,12 @@
 
 ## Next task (exact, in order)
 
-1. **Phase 4 — TM feature parity (next work; owner has NOT yet given the go).** Board order:
-   per-adapter Net tiles → per-disk tiles → CPU GHz → machine-wide GPU → GPU detail pane →
-   per-process Net (plus per-process GPU / app history / auto-update hardening as listed).
+1. **Phase 4 — feature parity, tab by tab (owner go given 23:10 UTC).** Processes tab
+   first (4.1 Net column): UI + core model landed; **the net worker (4.1b) is blocked on
+   the owner's privilege decision (A/B/C above)** — when it lands: empirical payload decode
+   first (R3), then the ETW consumer feeding `net_map` (catch_unwind-isolated, degrades to
+   "—"). Then **Performance tab parity**, then the remaining tabs in turn (inventory on
+   the PLAN board).
 2. **After Phase 4 sign-off: Phase 5+ per `docs/post_parity_roadmap.md`** (activation gate
    forbids starting while Phase 4 work is open). Follow the spec's chunk discipline
    (design note → core → platform → ui → app, tests + clippy + bench deltas, one-worker cap).
@@ -453,6 +483,11 @@
 
 - **windows-sys has no 0.62.** Pinned **0.61**. Module map (verified by grepping the registry src):
   - Toolhelp32 → `Win32::System::Diagnostics::ToolHelp` (feature `Win32_System_Diagnostics_ToolHelp`)
+  - ETW → `Win32::System::Diagnostics::Etw` (feature `Win32_System_Diagnostics_Etw`);
+    `StartTraceW` against Kernel-Network needs admin or Performance Log Users membership
+    (error 5 for a UAC-filtered standard token). Types: `CONTROLTRACE_HANDLE`/`PROCESSTRACE_HANDLE`
+    are `{ Value: u64 }` structs; `EVENT_TRACE_LOGFILEW` unions carry
+    `Anonymous1.ProcessTraceMode` / `Anonymous2.EventRecordCallback`.
   - `GetProcessTimes`/`GetProcessIoCounters`/`OpenProcess`/`IO_COUNTERS` → `Win32::System::Threading`
   - `GetProcessMemoryInfo`/`PROCESS_MEMORY_COUNTERS{,_EX}` → `Win32::System::ProcessStatus` (psapi)
   - `HANDLE`/`FILETIME`/`CloseHandle`/`INVALID_HANDLE_VALUE` → `Win32::Foundation`

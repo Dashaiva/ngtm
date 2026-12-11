@@ -154,6 +154,55 @@ pub fn net_mbps(prev_rx: u64, cur_rx: u64, prev_tx: u64, cur_tx: u64, wall_ns: u
     (rx, tx)
 }
 
+// ---------------------------------------------------------------------------
+// Per-process network rates (Phase 4.1: the Processes-tab Net column).
+// ---------------------------------------------------------------------------
+
+/// One process's latest known network rates. Filled by the net worker (ETW
+/// Kernel-Network); the UI distinguishes **unknown** (no value at all - renders
+/// an em-dash, because the worker is not collecting) from **measured idle**
+/// (zeros - renders "0 Mbps"). Rates are Mbps (bits per second, decimal - the
+/// same convention as [`net_mbps`]).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct NetRates {
+    /// Send rate in Mbps.
+    pub sent_mbps: f64,
+    /// Receive rate in Mbps.
+    pub recv_mbps: f64,
+}
+
+impl NetRates {
+    /// Combined (sent + recv) rate in Mbps - the Net column's sort key.
+    #[inline]
+    pub fn total(self) -> f64 {
+        self.sent_mbps + self.recv_mbps
+    }
+
+    /// True when both directions sit under the render-noise threshold: the UI
+    /// shows a plain zero instead of direction arrows for genuinely idle rows.
+    #[inline]
+    pub fn is_idle(self) -> bool {
+        self.sent_mbps < 0.05 && self.recv_mbps < 0.05
+    }
+
+    /// Build rates from byte deltas observed over `window_secs` seconds.
+    /// A non-positive window degrades to a 1-second window (never divides by
+    /// zero - R6).
+    pub fn from_bytes_delta(sent_bytes: u64, recv_bytes: u64, window_secs: f64) -> Self {
+        let secs = if window_secs > 0.0 { window_secs } else { 1.0 };
+        Self {
+            sent_mbps: bytes_to_mbps(sent_bytes as f64 / secs),
+            recv_mbps: bytes_to_mbps(recv_bytes as f64 / secs),
+        }
+    }
+}
+
+/// Bytes per second -> Mbps (bits per second, decimal).
+#[inline]
+pub fn bytes_to_mbps(bytes_per_sec: f64) -> f64 {
+    bytes_per_sec * 8.0 / 1_000_000.0
+}
+
 /// Combined disk throughput (read + write) in MiB/s between two samples.
 ///
 /// System-wide disk = sum over processes present in both snapshots (a process that appears or
@@ -657,5 +706,40 @@ mod tests {
         // Counter reset (cumulative wrap) saturates to zero delta, never negative.
         let (rx2, tx2) = net_mbps(5_000_000, 1_000, 5_000_000, 1_000, 1_000_000_000);
         assert_eq!((rx2, tx2), (0.0, 0.0));
+    }
+
+    // -- Phase 4.1: per-process net rates --------------------------------------
+
+    #[test]
+    fn net_rates_from_bytes_delta() {
+        // 1.25 MB/s = 10 Mbps both ways over a 1 s window.
+        let n = NetRates::from_bytes_delta(1_250_000, 1_250_000, 1.0);
+        assert!((n.sent_mbps - 10.0).abs() < 0.01, "sent got {}", n.sent_mbps);
+        assert!((n.recv_mbps - 10.0).abs() < 0.01, "recv got {}", n.recv_mbps);
+        // Same bytes over a 2 s window = half the rate.
+        let n2 = NetRates::from_bytes_delta(1_250_000, 1_250_000, 2.0);
+        assert!((n2.sent_mbps - 5.0).abs() < 0.01);
+        // A non-positive window degrades to 1 s, never divides by zero (R6).
+        let n3 = NetRates::from_bytes_delta(1_250_000, 0, 0.0);
+        assert!((n3.sent_mbps - 10.0).abs() < 0.01);
+        assert_eq!(n3.recv_mbps, 0.0);
+    }
+
+    #[test]
+    fn net_rates_total_and_idle() {
+        let n = NetRates { sent_mbps: 2.5, recv_mbps: 0.3 };
+        assert!((n.total() - 2.8).abs() < 1e-9);
+        assert!(!n.is_idle(), "2.5 Mbps sent is not idle");
+        let idle = NetRates { sent_mbps: 0.01, recv_mbps: 0.04 };
+        assert!(idle.is_idle(), "both directions under noise is idle");
+        assert!(!NetRates { sent_mbps: 0.0, recv_mbps: 0.2 }.is_idle());
+        assert!(NetRates::default().is_idle());
+    }
+
+    #[test]
+    fn bytes_to_mbps_is_decimal_bits() {
+        // 125_000 B/s * 8 = 1 Mbit/s = 1 Mbps (decimal, matching net_mbps).
+        assert!((bytes_to_mbps(125_000.0) - 1.0).abs() < 1e-9);
+        assert_eq!(bytes_to_mbps(0.0), 0.0);
     }
 }
