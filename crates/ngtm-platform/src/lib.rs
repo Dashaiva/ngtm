@@ -22,3 +22,8 @@ pub mod startup;
 
 #[cfg(windows)]
 pub mod users;
+
+#[cfg(windows)]
+pub mod actions;
+#[cfg(windows)]
+pub use actions::{efficiency_mode, set_efficiency_mode, terminate_process, TerminateOutcome};
