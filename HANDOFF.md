@@ -2,6 +2,18 @@
 
 ## Current state (2026-12-11)
 
+- **Telemetry pipeline perf review DONE 20:49-21:10 UTC (owner ask: "full review ... come back
+  with recommendations") — review doc: `docs/telemetry-perf-review.md`.** Measured stage costs
+  (telprof scratch crate, 210 procs, p50): full tick ~3.4 ms = enumeration 2.8-2.9 ms (per-proc
+  handle extras 1.85 ms = 65%: path query ~1.26 ms + priv ~0.45 ms + irreducible IO core
+  0.366 ms; NT query+decode ~1.0 ms) + system 0.54 ms (GetIfTable2 = 96% of it). Recommendations:
+  P1 friendly-name cache keyed (pid, create_time) — NT record already decodes create_time and
+  drops it (~1.26 ms/tick); P2 private-usage query moved to Details page on-demand handle (~0.45
+  ms); P3 core sorts → sort_by_cached_key (~0.09 ms); P4 NT buffer sizing from ret_len (small);
+  P5 net table — owner's call. Measured-and-rejected: Arc prev-clone (0.008 ms), handle caching,
+  ETW, EnumWindows caching. Projected post-P1..P3: ~1.6 ms tick. Awaiting owner pick of first
+  chunk (suggested order P1 → P2 → P3). telprof lives at `..\telprof` (uncommitted scratch).
+
 - **3.5 grouping parity + utilization heat gradient (owner spec 2026-12-11 20:34 UTC, TM
   screenshot reference) CODE COMPLETE — pending owner visual pass.** What landed: (1) child rows
   visibly indented — INDENT_STEP 16→24, formula (depth-1)→depth, so depth-1 members sit one step
