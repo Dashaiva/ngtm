@@ -399,6 +399,10 @@ pub fn net_worker_exited(worker: &NetWorker) -> bool {
 static NET_MAP: OnceLock<Mutex<HashMap<u32, (u64, u64)>>> = OnceLock::new();
 /// Total classified events seen (for the no-events status line).
 static EVENT_COUNT: OnceLock<AtomicU64Alias> = OnceLock::new();
+/// Raw (non-empty) event records seen by the consumer - counts EVERY record, classified or
+/// not, so the status line can distinguish "provider delivered nothing" from "events arrived
+/// but no id matched" (the R3 payload-layout signal).
+static RAW_COUNT: OnceLock<AtomicU64Alias> = OnceLock::new();
 
 type AtomicU64Alias = std::sync::atomic::AtomicU64;
 
@@ -408,6 +412,10 @@ fn net_map() -> &'static Mutex<HashMap<u32, (u64, u64)>> {
 
 fn event_count() -> &'static AtomicU64Alias {
     EVENT_COUNT.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+}
+
+fn raw_count() -> &'static AtomicU64Alias {
+    RAW_COUNT.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
 }
 
 /// Microsoft-Windows-Kernel-Network.
@@ -430,6 +438,9 @@ unsafe extern "system" fn record_callback(rec: *mut EVENT_RECORD) {
     if len == 0 || r.UserData.is_null() {
         return;
     }
+    // Count every non-empty record BEFORE classification: raw > 0 with classified == 0 is
+    // the payload-layout signal; raw == 0 means the provider delivered nothing at all.
+    raw_count().fetch_add(1, Ordering::Relaxed);
     // Cap the borrow: we only ever read the first 8 bytes, but stay within the record.
     let n = len.min(64);
     // SAFETY: UserData points at `n` readable bytes for the callback's duration.
@@ -531,15 +542,30 @@ pub fn run_net_worker_child(outfile: &Path, parent_pid: u32, limit: Option<Durat
         }
         return 1;
     }
-    let trace_thread = std::thread::spawn(move || {
-        let mut h = [consumer];
-        // SAFETY: single-element array of the valid consumer handle from OpenTraceW.
-        unsafe { ProcessTrace(h.as_mut_ptr(), 1, std::ptr::null(), std::ptr::null()) };
+    // The consumer stops on its own when the session is torn down at cleanup; anything
+    // earlier means ProcessTrace died behind our back (a silent stream death - R6/R7).
+    let expected_exit = std::sync::Arc::new(AtomicBool::new(false));
+    let trace_thread = std::thread::spawn({
+        let outfile = outfile.to_path_buf();
+        let expected_exit = std::sync::Arc::clone(&expected_exit);
+        move || {
+            let mut h = [consumer];
+            // SAFETY: single-element array of the valid consumer handle from OpenTraceW.
+            let rc =
+                unsafe { ProcessTrace(h.as_mut_ptr(), 1, std::ptr::null(), std::ptr::null()) };
+            if !expected_exit.load(Ordering::Relaxed) {
+                let _ = append_line(
+                    &outfile,
+                    &format!("NETERR consumer stopped early (ProcessTrace rc {rc})"),
+                );
+            }
+        }
     });
 
     // -- 4. Stream cumulative counters to the output file ~1 Hz ----------------------------
     let mut last_write = Instant::now() - Duration::from_secs(1);
     let mut warned = false;
+    let mut warned_idle = false;
     loop {
         std::thread::sleep(Duration::from_millis(500));
         if let Some(limit) = limit {
@@ -563,22 +589,36 @@ pub fn run_net_worker_child(outfile: &Path, parent_pid: u32, limit: Option<Durat
             drop(map);
             if !out.is_empty() {
                 let _ = append_lines(outfile, &out);
-            } else if !warned && started.elapsed() >= Duration::from_secs(15) {
-                // Grace period first: a healthy worker can legitimately see zero events in
-                // its opening seconds, and a false alarm here overwrites the UI status line.
-                warned = true;
-                let msg = if event_count().load(Ordering::Relaxed) == 0 {
-                    "NETERR no kernel-network events seen after 15 s (provider idle or ETW blocked)"
-                } else {
-                    "NETERR events are arriving but none decoded - payload layout unverified"
-                };
-                let _ = append_line(outfile, msg);
+            } else if started.elapsed() >= Duration::from_secs(15) {
+                // Actionable R3 signal: events ARE arriving but none matched the id map -
+                // the payload layout needs re-derivation. Fire once, early.
+                let raw = raw_count().load(Ordering::Relaxed);
+                if !warned && raw > 0 {
+                    warned = true;
+                    let _ = append_line(
+                        outfile,
+                        &format!(
+                            "NETERR {raw} events arrived but none matched the id map - payload layout re-derivation needed"
+                        ),
+                    );
+                } else if !warned_idle && started.elapsed() >= Duration::from_secs(120) {
+                    // Informational only: a genuinely idle machine can emit nothing; do not
+                    // cry wolf at 15 s (that false alarm overwrote the UI status line once).
+                    warned_idle = true;
+                    let _ = append_line(
+                        outfile,
+                        "NETERR no network events in 120 s - machine idle or ETW blocked",
+                    );
+                }
             }
             last_write = Instant::now();
         }
     }
 
     // -- 5. Cleanup (the session dies with the process; be tidy regardless) ----------------
+    // From here the ProcessTrace return is expected: mark it so the consumer thread does
+    // not report a false "stopped early".
+    expected_exit.store(true, Ordering::Relaxed);
     unsafe {
         CloseTrace(consumer);
     }

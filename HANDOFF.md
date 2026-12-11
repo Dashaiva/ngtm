@@ -584,3 +584,12 @@
   -NoNewWindow -Wait`** — a bare `& .\ngtm.exe --list` captures nothing (no console to attach
   to). `--bench [n]` prints tick p50/p99; `--list` prints the process table.
 - Keep this file, VISION.md, PLAN.md, docs/ current at the end of every task. Commit before reporting.
+  - **Bug round 2 (owner: \"Still nothing\"):** verified multi-protocol traffic on the
+    machine (1 MB TCP download + UDP DNS/ICMP) produced ZERO classified events in the
+    child's live ETW session - and the shipped build could not tell raw-zero from
+    classified-zero (event_count incremented only on classification). Diagnosis build:
+    RAW_COUNT counts every non-empty record before classification; NETERR now splits
+    \"N events arrived but none matched the id map\" (R3 signal, fires at 15 s) from
+    \"no network events in 120 s\" (informational); the consumer thread reports a ProcessTrace
+    early exit (silent stream death). Redelivered pid 11288; owner re-toggle will localize
+    provider-vs-idmap-vs-UI in one status line.
