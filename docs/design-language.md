@@ -81,7 +81,16 @@ the dialog open with a danger-colored error line (fix-in-place, TM behavior).
   cached by exe path, off the sampling tick path). Falls back to a neutral generic-app glyph
   when extraction fails. This is the single most important scanability feature on the list.
 - **Status glyphs:** efficiency leaf, suspended/paused marker — small (12-14px), single-color,
-  right-aligned in a status slot.
+  right-aligned in a status slot. **Deferred (2.4c pass):** both need a reliable per-row state
+  source — the EcoQoS readback is broken on build 26100 (2.4a) and no suspended-state query is
+  implemented yet; a glyph that can't know the state is worse than no glyph. The `icons` module
+  ships the drawing pipeline now; glyphs land with their state sources.
+
+**Glyph pipeline (landed 2.4c):** `ngtm-ui/src/icons.rs` — hand-drawn geometry on a 16px grid
+(`PathBuilder` + `canvas` + `window.paint_path`; gpui 0.3 has no `svg()` helper), 1px stroke
+optical weight, filled only for play/bolt forms, monochrome with the color passed per use.
+Nav sections and toolbar buttons carry glyphs; every glyph is build-tested (all sizes, offset
+shifts the geometry, none empty).
 
 ## 5. Column interaction spec (Processes)
 

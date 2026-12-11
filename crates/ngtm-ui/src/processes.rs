@@ -25,6 +25,7 @@ use ngtm_platform::{
 };
 use std::collections::{HashMap, HashSet};
 
+use crate::icons::{self, IconName};
 use crate::run_dialog::RunDialog;
 use crate::tokens::{self, Theme};
 use crate::widgets;
@@ -190,8 +191,9 @@ const AUTOFIT_BUFFER: f32 = 4.0;
 
 /// Toolbar action-button widths (px). Fixed widths on purpose: the headless tests click at
 /// computed coordinates, and a consistent width reads as a designed set (design-language.md §3).
-const TB_BTN_RUN_W: f32 = 108.0;
-const TB_BTN_END_W: f32 = 84.0;
+/// Sized for icon (16) + gap + label at SECONDARY: "Run new task" ≈ 78px text, "End task" ≈ 52.
+const TB_BTN_RUN_W: f32 = 124.0;
+const TB_BTN_END_W: f32 = 100.0;
 /// "Run new task" dialog width (px); height is computed from the fixed row heights below.
 const RUN_DLG_W: f32 = 440.0;
 /// Run-dialog row heights (px): title / input / checkbox / buttons + panel padding. The
@@ -1655,22 +1657,30 @@ impl Render for ProcessesView {
         }
 
         // --- sidebar with nav clicks (hover wash on every nav item — owner 2026-12-11:
-        // clickable areas get the same under-pointer feedback as rows) ---
+        // clickable areas get the same under-pointer feedback as rows; glyph per section —
+        // design-language.md §1.1/§4, hand-drawn 16px icons) ---
         let mut nav = div().flex().flex_col().gap_1().flex_1();
-        for (label, _ready) in widgets::NAV_ITEMS {
+        for (label, icon_name, _ready) in widgets::NAV_ITEMS {
             let is_active = label == self.active_page;
+            let icon_color = if is_active {
+                theme.accent
+            } else {
+                theme.text_secondary
+            };
             let mut item = div()
                 .id(format!("nav-{label}"))
                 .flex()
                 .items_center()
+                .gap_2()
                 .h(px(tokens::heights::CTRL_MD))
                 .px(px(tokens::spacing::S12))
                 .rounded(px(tokens::radii::R8))
                 .cursor_pointer()
                 .text_size(px(tokens::type_scale::BODY))
                 .text_color(rgb(if is_active { theme.accent } else { theme.text_secondary }))
-                // The label is a child element — without it the item renders as an empty pill
-                // (owner screenshot 2026-12-11: sidebar text missing).
+                // The glyph + label are child elements — without them the item renders as an
+                // empty pill (owner screenshot 2026-12-11: sidebar text missing).
+                .child(icons::icon(icon_name, tokens::icons::BASE, icon_color))
                 .child(label.to_string());
             if is_active {
                 item = item.bg(rgb(theme.accent_wash));
@@ -1743,10 +1753,12 @@ impl Render for ProcessesView {
             .flex()
             .items_center()
             .justify_center()
+            .gap_2()
             .cursor_pointer()
             .text_size(px(tokens::type_scale::SECONDARY))
             .text_color(rgb(theme.text))
             .hover(|d| d.bg(rgb(theme.wash)))
+            .child(icons::icon(IconName::Run, tokens::icons::BASE, theme.text))
             .child("Run new task");
         run_btn = run_btn.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
             this.menu = None;
@@ -1769,8 +1781,18 @@ impl Render for ProcessesView {
             .flex()
             .items_center()
             .justify_center()
+            .gap_2()
             .text_size(px(tokens::type_scale::SECONDARY))
             .text_color(rgb(
+                if end_enabled {
+                    theme.text
+                } else {
+                    theme.text_disabled
+                },
+            ))
+            .child(icons::icon(
+                IconName::EndTask,
+                tokens::icons::BASE,
                 if end_enabled {
                     theme.text
                 } else {
@@ -2140,7 +2162,7 @@ mod menu_tests {
 /// simulated input — the owner verification standard ("it compiles" is never the checkpoint).
 ///
 /// Geometry for the 900×600 test window: top bar spans [200, 900]; the actions wrapper is
-/// 212 wide (run 108 + gap 8 + end 84 + pr 12) → run [688, 796], end [804, 888], y center
+/// 244 wide (run 124 + gap 8 + end 100 + pr 12) → run [656, 780], end [788, 888], y center
 /// 24. Dialog panel: 440 wide, est height 162 (no error) → x (900-440)/2 = 230, y (600-162)/2
 /// = 219; rows: title 236-256, input 264-296, checkbox 304-324 (box x 247-263), buttons
 /// 336-366 (run w 88 right-aligned: [565, 653]; cancel ends at 557).
@@ -2149,8 +2171,8 @@ mod run_dialog_tests {
     use super::test_harness::{open_view, WIN_H};
     use super::*;
 
-    const RUN_BTN_X: f32 = 742.0;
-    const END_BTN_X: f32 = 846.0;
+    const RUN_BTN_X: f32 = 718.0;
+    const END_BTN_X: f32 = 838.0;
     const TB_Y: f32 = 24.0;
     const CHK_X: f32 = 255.0;
     const CHK_Y: f32 = 314.0;

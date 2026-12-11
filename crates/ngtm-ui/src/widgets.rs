@@ -5,6 +5,7 @@
 
 use gpui::{div, IntoElement, prelude::*, px, rgb};
 
+use crate::icons::IconName;
 use crate::tokens::{self, Theme};
 
 /// Sidebar width in px.
@@ -14,15 +15,16 @@ pub const STATUS_H: f32 = 26.0;
 /// Top-bar height in px.
 pub const TOPBAR_H: f32 = 48.0;
 
-/// Navigation sections (Task Manager parity order). Only entries flagged `ready` render as
-/// active pages for now; the rest show a placeholder until their chunk lands.
-pub const NAV_ITEMS: [(&str, bool); 6] = [
-    ("Processes", true),
-    ("Performance", false),
-    ("Startup", false),
-    ("Services", false),
-    ("Details", false),
-    ("Users", false),
+/// Navigation sections (Task Manager parity order), each with its sidebar glyph. Only
+/// entries flagged `ready` render as active pages for now; the rest show a placeholder until
+/// their chunk lands.
+pub const NAV_ITEMS: [(&str, IconName, bool); 6] = [
+    ("Processes", IconName::Processes, true),
+    ("Performance", IconName::Performance, false),
+    ("Startup", IconName::Startup, false),
+    ("Services", IconName::Services, false),
+    ("Details", IconName::Details, false),
+    ("Users", IconName::Users, false),
 ];
 
 /// Top bar with the signature centered pill search and an optional trailing action slot
