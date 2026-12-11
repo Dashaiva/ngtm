@@ -7,11 +7,14 @@
   you're ready to start 3.4"** — the Phase 2c polish queue is COMPLETE (Details live-refresh
   ✅ `2662f23` → Services context menu ✅ `53748e6` → svchost service name ✅ `864bf01` →
   on-demand UAC ✅ `b11efec` → Disk column ✅ `d99eae7`), and **3.1 themes/density LANDED**
-  (`9fa1928` theme settings + `b94afd3` density). **This is the 3.4 starting line — report
+  (`9fa1928` theme settings + `b94afd3` density). Owner feedback round (16:18 UTC): theme
+  switches + density confirmed good; three fixes landed as `03f28f4` — Disk column "MB/s"
+  unit suffix, default generic icon for icon-less rows, and the stray console window fixed
+  (it was the schtasks `cmd /c` wrapper, NOT the exe — launch pattern is now `/tr` directly
+  at the exe, no wrapper; stderr capture dropped, smoke is liveness/WS/threads). Suite
+  211/0/7 after a test-determinism fix (see below). **This is the 3.4 starting line — report
   to the owner and await input before 3.4** (3.4 needs owner input: benchmark methodology,
-  TM baseline confirmation, Process Explorer availability). Release rebuild + schtasks
-  relaunch + smoke ran at both checkpoints (queue end + after 3.1); the live instance is on
-  the 3.1b build.
+  TM baseline confirmation, Process Explorer availability).
 
 - **Overnight session (owner asleep ~06:50 UTC, autonomy granted, ~6h window):** building
   toward the final vision solo; defer-not-block on anything owner-input; per-chunk commits.
@@ -27,8 +30,12 @@
   launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
   reaped when the session ends (verified: detached instance survives, session children vanish
   clean — no crash artifacts either way). pid 15080 exited cleanly around 16:2x UTC (almost
-  certainly the owner exiting from the tray). **Current instance: pid 14512** (3.1b density
-  build `b94afd3`, detached schtasks launch, WS ~72 MB, 71 threads, 0 stderr bytes).
+  certainly the owner exiting from the tray). Lineage continues: 12248 (disk build) → 14512
+  (3.1b build) → **15308** (owner-fixes build `03f28f4`, WS ~70 MB, 70 threads, direct-exe
+  schtasks launch — NO cmd wrapper, the DOS-window fix). **Launch pattern (owner ask
+  2026-12-11): `/tr` = exe path directly.** The old `cmd /c ngtm.exe 2> log` wrapper kept a
+  console window alive for the app's whole lifetime; stderr capture is gone with it (the
+  exe itself is `windows` subsystem and opens no console). Smoke = liveness + WS + threads.
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -61,9 +68,15 @@
   **`53748e6`** (2.c2 Services context menu) · `767611b` (docs 2.c2) · `864bf01` (2.c3 svchost
   hosted-service name) · `9473b3c` (docs 2.c3) · `b11efec` (2.c4 on-demand UAC) · `25d2418`
   (docs 2.c4) · `d99eae7` (2.c5 Disk column) · `26fc374` (docs 2.c5) · **`9fa1928`** (3.1a
-  theme settings) · **`b94afd3`** (3.1b density — current).
+  theme settings) · **`b94afd3`** (3.1b density) · **`03f28f4`** (owner-feedback fixes —
+  current).
 - **Builds/tests:** `cargo test --workspace` → **211 passed, 7 ignored** (19 core, 50 platform,
-  144 ui lib, 2 app, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
+  144 ui lib, 2 app, 3 scroll_probe), zero warnings. **Test-determinism lesson (`03f28f4`):**
+  `virtualization_keeps_full_scroll_extent` read the LIVE process table AND the owner's
+  persisted `%APPDATA%\NGTM\settings.ini` — the saved `density=comfortable` (38px rows)
+  diverged from the test's Base-pixel extent math and broke it deterministically (gap =
+  rows × 6px). It now pins `Density::Base`, stops the sampler, and swaps in a synthetic
+  603-row table. Any future geometry test must likewise not depend on live state. The 7 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), `nt_matches_toolhelp_baseline` (AV-crashes on
   this harness — known), the real-launch smoke (`launch_smoke_direct_creates_process`;
   verified once at 2.4b), the live explorer icon check (verified once at `ce75e80`), the
@@ -260,13 +273,15 @@
 
 1. **REPORT to the owner — this is the 3.4 starting line.** All pre-3.4 work is done: the
    Phase 2c polish queue (2.c1–2.c5) and 3.1 (themes + density) are landed, committed, and
-   the live instance is on the `b94afd3` build. 3.4 (benchmarks vs TM / Process Explorer,
-   ARM64 build, crash-isolation review) needs owner input before starting: benchmark
-   methodology, TM baseline confirmation (94.8 MB / 0.3% CPU), Process Explorer availability.
-   Surface the results + these questions and WAIT — do not start 3.4 unilaterally.
-2. **Optional owner visual pass (not blocking):** the settings gear (toolbar, every page) →
-   Dark/Light/System + 7 accents + density; System mode follows the Windows app mode;
-   settings persist to %APPDATA%\NGTM\settings.ini.
+   the 16:18 UTC owner-feedback fixes shipped (`03f28f4`: Disk "MB/s" unit, generic icon for
+   icon-less rows, no DOS window on launch — direct-exe schtasks pattern). The live instance
+   is pid 15308 on `03f28f4`. 3.4 (benchmarks vs TM / Process Explorer, ARM64 build,
+   crash-isolation review) needs owner input before starting: benchmark methodology, TM
+   baseline confirmation (94.8 MB / 0.3% CPU), Process Explorer availability. Surface the
+   results + these questions and WAIT — do not start 3.4 unilaterally.
+2. **Owner visual pass on `03f28f4` (not blocking):** Disk column now reads e.g. "2.5 MB/s";
+   every Processes row shows an icon (generic app glyph when the exe icon isn't extractable);
+   launching via the NGTM scheduled task opens NO console window anymore.
 
 3. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
