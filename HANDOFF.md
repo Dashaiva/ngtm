@@ -188,9 +188,12 @@
    no working set rounds to a false 0 anymore), and (f) **the "0M" data fix (`29834ad`):**
    protected/SYSTEM rows (lsass, dwm, MsMpEng, Memory Compression, csrss, Winlogon-class
    services) must now show real memory AND CPU instead of zeros — that was the NT bulk path
-   landing. Also ask whether he closed an NGTM window around 00:24 host time 2026-12-11: an
-   early relaunch of the NT build died ~10 s in with no crash record, and the current
-   instance is stable (likely owner-closed, but confirm). **App icons**
+   landing. Also ask whether he closed NGTM windows around 00:24 host time 2026-12-11: both
+   relaunches of the NT build (pid 12236, pid 2336) exited CLEANLY ~10 s / ~10 min in — no
+   crash dump, no WER event, empty stderr — so window-close (by him) is the leading theory;
+   if he did NOT close them, a clean-exit bug hunt starts there. (The only crash artifacts
+   today are the KNOWN `nt_matches_toolhelp_baseline` AV from the morning diagnosis — a test
+   harness process, not the GUI app — plus yesterday's resize-era release dumps.) **App icons**
    (companion ask) are the separate 2.4c platform chunk — queued to worker `f88dde48`, not yet
    wired. Nav labels + section collapse still await confirmation.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
