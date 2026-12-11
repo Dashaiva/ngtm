@@ -100,9 +100,13 @@ pub struct ProcessesView {
     status_msg: Option<String>,
     /// Sort state: `None` = default (natural) order.
     sort: Option<SortSpec>,
-    /// Column widths [Name, PID, CPU, Mem]. Name initializes from the viewport on first
-    /// render (`0` sentinel); the others keep user widths across resizes.
+    /// Column widths [Name, PID, CPU, Mem]. Name is the flexible column: it initializes from
+    /// the viewport on first render (`0` sentinel) and refits on every later viewport change
+    /// (owner UX request 2026-12-11 — columns compress to fit a narrowed window instead of
+    /// overflowing behind the horizontal scrollbar; re-expansion makes room via Name again).
     col_w: [f32; 4],
+    /// Viewport width the column widths were last refit against (drives the resize hook).
+    last_viewport: f32,
     /// Active column-resize drag, if any.
     col_drag: Option<ColDrag>,
     /// Expanded app groups (root pids). Collapsed by default, like Task Manager.
@@ -290,6 +294,7 @@ impl ProcessesView {
             status_msg: None,
             sort: None,
             col_w: [0.0, 64.0, 64.0, 80.0],
+            last_viewport: 0.0,
             col_drag: None,
             expanded: HashSet::new(),
             collapsed_apps: false,
@@ -615,6 +620,44 @@ impl ProcessesView {
             .sum();
         (viewport_w - LEFT_PAD - CARET_W - RIGHT_PAD - COL_GAP * 4.0 - others_min)
             .max(MIN_COL_W[idx])
+    }
+
+    /// Refit the columns to a new viewport width (owner UX request 2026-12-11): when the
+    /// window narrows, columns compress to fit instead of overflowing behind the horizontal
+    /// scrollbar; when it widens, Name absorbs the extra room.
+    ///
+    /// Name is the flexible column and shrinks/grows first, down to [`MIN_COL_W`]. Only if
+    /// Name bottoms out does the deficit squeeze the numeric columns — proportional to each
+    /// column's headroom above its minimum, so no column can be squeezed below its minimum.
+    /// If even all-minimums overflow the viewport, the horizontal scrollbar is the fallback.
+    fn refit_columns(&mut self, viewport_w: f32) {
+        let chrome = LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 4.0;
+        let others: f32 = self.col_w[1..].iter().sum();
+        let name = viewport_w - chrome - others;
+        if name >= MIN_COL_W[0] {
+            self.col_w[0] = name;
+            return;
+        }
+        // Name is at its minimum; squeeze the numeric columns by headroom share.
+        self.col_w[0] = MIN_COL_W[0];
+        let remaining = chrome + MIN_COL_W[0] + others - viewport_w;
+        if remaining <= 0.0 {
+            return;
+        }
+        let headroom: f32 = self
+            .col_w[1..]
+            .iter()
+            .zip(MIN_COL_W[1..].iter())
+            .map(|(w, m)| (w - m).max(0.0))
+            .sum();
+        if headroom > 0.0 {
+            // Each column gives up its share of headroom; cut <= headroom guarantees no
+            // column lands below its minimum, and the total drops by exactly `cut`.
+            let cut = remaining.min(headroom);
+            for (w, m) in self.col_w[1..].iter_mut().zip(MIN_COL_W[1..].iter()) {
+                *w -= cut * (*w - m).max(0.0) / headroom;
+            }
+        }
     }
 
     /// Smallest width at which column `idx` shows every row's content in full: the widest
@@ -1128,12 +1171,13 @@ impl Render for ProcessesView {
         let viewport_w =
             (window.bounds().size.width.as_f32() - widgets::SIDEBAR_W - SB_W).max(0.0);
 
-        // Name column initializes from the viewport once (fills the list like the old flex
-        // layout); afterwards it keeps the user's width across resizes.
-        if self.col_w[0] <= 0.0 && viewport_w > 0.0 {
-            let fixed = self.col_w[1] + self.col_w[2] + self.col_w[3]
-                + LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 4.0;
-            self.col_w[0] = (viewport_w - fixed).max(MIN_COL_W[0]);
+        // Columns track the viewport (owner UX request 2026-12-11): Name initializes from
+        // the viewport on the first frame (fills the list like the old flex layout), and
+        // every later viewport change refits the columns to the new window size instead of
+        // overflowing behind the horizontal scrollbar.
+        if viewport_w > 0.0 && (self.col_w[0] <= 0.0 || viewport_w != self.last_viewport) {
+            self.refit_columns(viewport_w);
+            self.last_viewport = viewport_w;
         }
 
         // Horizontal overflow: clamp the offset whenever columns shrink back into view.
@@ -1913,6 +1957,119 @@ mod autofit_tests {
             (after - before).abs() > 1.0,
             "double-click must resize the column (before={before}, after={after})"
         );
+    }
+}
+
+/// Column refit-on-resize (owner UX request 2026-12-11): when the window narrows, columns
+/// compress to fit the new size instead of overflowing behind the horizontal scrollbar;
+/// re-expansion makes room again via Name.
+#[cfg(test)]
+mod refit_tests {
+    use super::test_harness::{open_view, WIN_W};
+    use super::*;
+    use gpui::size;
+
+    const CHROME: f32 = LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 4.0;
+    /// Numeric-column default widths (see the constructor).
+    const OTHERS: f32 = 64.0 + 64.0 + 80.0;
+
+    /// Mild shrink: Name absorbs the whole deficit; the numeric columns keep their widths.
+    #[test]
+    fn shrink_refits_name_to_fit_viewport() {
+        let (_app, mut win) = open_view();
+        let w = win.update(|v, _, _| {
+            v.refit_columns(500.0);
+            v.col_w
+        });
+        assert_eq!(w[0], 500.0 - CHROME - OTHERS);
+        assert_eq!(
+            &w[1..],
+            &[64.0, 64.0, 80.0],
+            "numeric columns keep their widths while Name has room"
+        );
+        assert!(content_w(&w) <= 500.0 + 1e-3, "columns must fit the viewport");
+    }
+
+    /// Extreme shrink: Name bottoms out at its minimum, then the numeric columns squeeze by
+    /// headroom share — never below their minimums, and the total fits the viewport exactly.
+    #[test]
+    fn extreme_squeeze_keeps_minimums_and_fits() {
+        let (_app, mut win) = open_view();
+        let w = win.update(|v, _, _| {
+            v.refit_columns(320.0);
+            v.col_w
+        });
+        assert_eq!(w[0], MIN_COL_W[0], "Name bottoms out at its minimum");
+        for (i, w) in w.iter().enumerate() {
+            assert!(
+                *w >= MIN_COL_W[i] - 1e-3,
+                "column {i} squeezed below its minimum: {w}"
+            );
+        }
+        // headroom (80) >= deficit (64), so the squeeze lands the total exactly on the viewport.
+        assert!(
+            (content_w(&w) - 320.0).abs() < 1e-3,
+            "total must fit the viewport exactly: {}",
+            content_w(&w)
+        );
+    }
+
+    /// Squeeze below all-minimums capacity: columns stop at their minimums and the horizontal
+    /// scrollbar is the fallback (refit must not crash or go below mins).
+    #[test]
+    fn squeeze_stops_at_minimums_when_viewport_too_small() {
+        let (_app, mut win) = open_view();
+        let w = win.update(|v, _, _| {
+            v.refit_columns(200.0); // below all-minimums total (304)
+            v.col_w
+        });
+        for (i, w) in w.iter().enumerate() {
+            assert!(*w >= MIN_COL_W[i] - 1e-3, "column {i} below minimum: {w}");
+        }
+        assert!(content_w(&w) >= content_w(&MIN_COL_W), "at-all-minimums total");
+    }
+
+    /// Re-expand: Name absorbs the extra room again.
+    #[test]
+    fn reexpand_name_absorbs_room() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| {
+            v.refit_columns(320.0);
+        });
+        let w = win.update(|v, _, _| {
+            v.refit_columns(688.0);
+            v.col_w
+        });
+        assert_eq!(w[0], 688.0 - CHROME - (w[1] + w[2] + w[3]));
+        assert!(content_w(&w) <= 688.0 + 1e-3);
+    }
+
+    /// End-to-end: a real window resize refits the columns on the next render.
+    #[test]
+    fn window_resize_refits_columns() {
+        let (_app, mut win) = open_view();
+        // 900px window → viewport = 900 - sidebar - scrollbar; Name fills it.
+        let vp0 = WIN_W - widgets::SIDEBAR_W - SB_W;
+        let before = win.read(|v, _| v.col_w[0]);
+        assert!(
+            (before - (vp0 - CHROME - OTHERS)).abs() < 1.0,
+            "Name should fill the initial viewport: {before}"
+        );
+        // Narrow the window: columns must compress to fit, not overflow.
+        win.simulate_resize(size(px(600.0), px(600.0)));
+        win.update(|_, _, cx| cx.notify());
+        let (w, last_vp) = win.read(|v, _| (v.col_w, v.last_viewport));
+        let vp1 = 600.0 - widgets::SIDEBAR_W - SB_W;
+        assert!(
+            (last_vp - vp1).abs() < 1.0,
+            "refit must track the new viewport: {last_vp}"
+        );
+        assert!(
+            content_w(&w) <= vp1 + 1.0,
+            "columns must fit the narrowed viewport: {:?} vs {vp1}",
+            content_w(&w)
+        );
+        assert_eq!(w[0], vp1 - CHROME - OTHERS, "Name absorbs the refit");
     }
 }
 
