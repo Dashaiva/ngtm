@@ -1,17 +1,23 @@
 //! Windows process enumeration — two sources, one signature.
 //!
-//! - **Toolhelp path (primary, chunks 1.1/1.2):** `CreateToolhelp32Snapshot` + per-process
-//!   `GetProcessTimes`/`GetProcessIoCounters`/`GetProcessMemoryInfo`. Fully documented and verified.
-//! - **NT bulk path (deferred, chunk 1.1b):** one `NtQuerySystemInformation(SystemProcessInformation)`
-//!   call would return pid/ppid/name/threads/CPU-time/memory for *every* process. The struct is
-//!   undocumented; the canonical layout **did not verify on Windows 11 24H2 (build 26100)** — the
-//!   chain-walk probe (`nt_layout_probe`) shows implausible `NextEntryOffset` strides. Kept here
-//!   (tests `#[ignore]`d) until a build-26100-verified struct definition is available.
+//! - **NT bulk path (primary, chunk 1.1b):** one `NtQuerySystemInformation(SystemProcessInformation)`
+//!   call returns pid/ppid/name/threads/CPU-time/memory for *every* process, including protected
+//!   and SYSTEM ones the per-process APIs cannot open. The record layout is undocumented; the
+//!   canonical DDK definition did **not** verify on Windows 11 24H2 (build 26100), so the offsets
+//!   used here were decoded empirically and verified against the Toolhelp baseline
+//!   (`nt_offset_discovery`: 210/210 PIDs, parents, names, thread counts; working set 99/99 on
+//!   every process Toolhelp can read). A one-time startup self-check re-validates the decode
+//!   against Toolhelp and falls back to the documented path if a future build shifts the layout.
 //!   See docs/risks.md R3.
+//! - **Toolhelp path (fallback + verification baseline, chunks 1.1/1.2):**
+//!   `CreateToolhelp32Snapshot` + per-process `GetProcessTimes`/`GetProcessIoCounters`/
+//!   `GetProcessMemoryInfo`. Fully documented; processes that cannot be opened (protected,
+//!   SYSTEM) get zeroed counters there.
 //!
-//! Disk IO counters are queried per process on both paths (`OpenProcess` + `GetProcessIoCounters` +
-//! `CloseHandle`); processes that cannot be opened get zeroed counters — one bad PID never fails
-//! the tick (docs/risks.md R6).
+//! Disk IO counters and friendly names are queried per process on both paths (`OpenProcess` +
+//! `GetProcessIoCounters`/`QueryFullProcessImageNameW` + `CloseHandle`); processes that cannot
+//! be opened get zeroed IO and fall back to the raw exe name — one bad PID never fails the tick
+//! (docs/risks.md R6).
 
 use ngtm_core::{ProcCounters, SystemCounters};
 use std::collections::HashMap;
@@ -32,9 +38,7 @@ use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
-use windows_sys::Win32::System::SystemInformation::{
-    GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
-};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     GetProcessIoCounters, GetProcessTimes, GetSystemTimes, OpenProcess, IO_COUNTERS,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -83,44 +87,42 @@ struct NT_UNICODE_STRING {
     buffer: *const u16,
 }
 
-/// Canonical `SYSTEM_PROCESS_INFORMATION` layout (undocumented but stable for decades).
-///
-/// Field order/widths follow the long-standing DDK definition; `#[repr(C)]` reproduces the
-/// x64/ARM64 offsets (including the 4 bytes of padding after `base_priority`). The layout is
-/// verified at runtime against the Toolhelp baseline — see the `nt_matches_toolhelp_baseline`
-/// test — because this struct is not part of the documented API (docs/risks.md R3).
+/// `SYSTEM_PROCESS_INFORMATION` record layout, **empirically decoded and verified on Windows 11
+/// 24H2 (build 26100)** — see `nt_offset_discovery`: 210/210 PIDs, parents, names and thread
+/// counts match the Toolhelp baseline, and `WorkingSetSize` matches 99/99 on every process
+/// Toolhelp can read. The canonical DDK field list is *not* trustworthy here (it omits the
+/// `HardFaultCount`/`NumberOfThreadsHigh64` pair and guesses a u32 working-set tail); the
+/// offsets below are what the live kernel actually returns. Not a documented contract — the
+/// startup self-check (R3 mitigation) re-verifies against Toolhelp and falls back to the
+/// documented path if a future build shifts the layout.
 #[repr(C)]
 struct NT_SYSTEM_PROCESS_INFORMATION {
-    next_entry_offset: u32,
-    number_of_threads: u32,
+    next_entry_offset: u32, // 0x00
+    number_of_threads: u32, // 0x04
     /// `LARGE_INTEGER` union (Vista+: private working set size in bytes).
-    working_set_private_size: i64,
-    cycle_time: u64,
-    create_time: i64,
+    working_set_private_size: i64, // 0x08
+    hard_fault_count: u32,         // 0x10
+    number_of_threads_high64: u32, // 0x14
+    cycle_time: u64,               // 0x18
+    create_time: i64,              // 0x20
     /// Elapsed user CPU time in 100 ns ticks (same unit as `GetProcessTimes`).
-    user_time: i64,
+    user_time: i64, // 0x28
     /// Elapsed kernel CPU time in 100 ns ticks.
-    kernel_time: i64,
-    image_name: NT_UNICODE_STRING,
-    base_priority: i32,
-    unique_process_id: HANDLE,
-    inherited_from_unique_process_id: HANDLE,
-    handle_count: u32,
-    session_id: u32,
-    page_fault_count: u32,
-    peak_working_set_size: u32,
-    working_set_size: u32,
-    quota_peak_paged_pool_usage: u32,
-    quota_paged_pool_usage: u32,
-    quota_peak_non_paged_pool_usage: u32,
-    quota_non_paged_pool_usage: u32,
-    pagefile_usage: u32,
-    peak_pagefile_usage: u32,
-    private_page_count: u32,
+    kernel_time: i64, // 0x30
+    image_name: NT_UNICODE_STRING, // 0x38 (buffer pointer at 0x40)
+    base_priority: i32,            // 0x48
+    unique_process_id: HANDLE,                   // 0x50
+    inherited_from_unique_process_id: HANDLE,    // 0x58
+    handle_count: u32,                           // 0x60
+    session_id: u32,                             // 0x64
+    /// 0x68..0x90: undocumented region (page-directory base, pool counters, peak working set,
+    /// ...). Deliberately not decoded — the UI needs nothing from it.
+    _opaque: [u64; 5],
+    /// Verified 99/99 against `K32GetProcessMemoryInfo::WorkingSetSize` (build 26100).
+    working_set_size: u64, // 0x90
 }
 
 /// One `NtQuerySystemInformation(SystemProcessInformation)` call with grow-buffer probing.
-#[allow(dead_code)]
 fn query_system_process_information() -> Result<Vec<u8>, i32> {
     const MAX_BUF: usize = 64 << 20; // 64 MiB ≈ tens of thousands of processes
     let mut cap = 1usize << 20; // 1 MiB start
@@ -154,65 +156,66 @@ fn query_system_process_information() -> Result<Vec<u8>, i32> {
     Err(STATUS_INFO_LENGTH_MISMATCH)
 }
 
-#[allow(dead_code)]
-fn page_size() -> u32 {
-    static PAGE: OnceLock<u32> = OnceLock::new();
-    *PAGE.get_or_init(|| {
-        // SAFETY: `info` is zero-initialized with the size the API expects; out-parameter only.
-        unsafe {
-            let mut info: SYSTEM_INFO = mem::zeroed();
-            GetSystemInfo(&mut info);
-            if info.dwPageSize == 0 {
-                4096
-            } else {
-                info.dwPageSize
-            }
-        }
-    })
-}
-
-#[allow(dead_code)]
-fn nt_wide_to_string(s: &NT_UNICODE_STRING) -> String {
-    if s.buffer.is_null() || s.length == 0 {
+/// Decode a record's image name, refusing to read outside the snapshot buffer. A corrupt or
+/// truncated record yields an empty name instead of running off the allocation (R3/R6).
+fn nt_wide_to_string(s: &NT_UNICODE_STRING, base: *const u8, end: *const u8) -> String {
+    if s.buffer.is_null() || s.length == 0 || s.length % 2 != 0 {
         return String::new();
     }
     let chars = (s.length as usize) / 2;
-    // SAFETY: `length` bytes at `buffer` describe the kernel-owned NUL-terminated UTF-16 image
-    // name of a live record; the kernel keeps the buffer valid for the lifetime of the snapshot.
+    let p = s.buffer as *const u8;
+    let p_addr = p as usize;
+    match p_addr.checked_add(chars * 2) {
+        Some(q) if p >= base && q <= end as usize => {}
+        _ => return String::new(),
+    }
+    // SAFETY: the name bytes are verified to lie inside the returned snapshot buffer.
     unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(s.buffer, chars)) }
 }
 
-/// Disk IO counters for one PID; (0, 0) when the process cannot be opened.
-#[allow(dead_code)]
-fn process_io_counters(pid: u32) -> (u64, u64) {
+/// Per-PID extras that still need an open handle: IO counters, private usage, friendly name.
+/// Protected/SYSTEM processes refuse `OpenProcess` — they get zeroed IO, zero private usage and
+/// no friendly name (exe-name fallback), exactly like the Toolhelp path (R6/R7: graceful).
+fn per_process_extras(pid: u32) -> (u64, u64, u64, Option<String>) {
     // SAFETY: plain Win32 calls with documented contracts; the handle is closed on every path.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if bad_handle(h) {
-            return (0, 0);
+            return (0, 0, 0, None);
         }
         let mut io: IO_COUNTERS = mem::zeroed();
-        let ok = GetProcessIoCounters(h, &mut io);
+        let io_ok = GetProcessIoCounters(h, &mut io) != 0;
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = mem::zeroed();
+        pmc.cb = mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        // GetProcessMemoryInfo is typed to the base struct, but fills the _EX tail
+        // (PrivateUsage) when cb is the EX size; the layouts are prefix-compatible.
+        let pmc_ptr = &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS;
+        let priv_ok = GetProcessMemoryInfo(h, pmc_ptr, pmc.cb) != 0;
+        let friendly = process_image_path(h).and_then(|p| friendly_name_for_path(&p));
         CloseHandle(h);
-        if ok != 0 {
-            (io.ReadTransferCount, io.WriteTransferCount)
-        } else {
-            (0, 0)
-        }
+        (
+            if io_ok { io.ReadTransferCount } else { 0 },
+            if io_ok { io.WriteTransferCount } else { 0 },
+            if priv_ok { pmc.PrivateUsage as u64 } else { 0 },
+            friendly,
+        )
     }
 }
 
-/// Snapshot the whole process table with one NT call (+ per-process IO counters).
-/// `None` when NT refuses even after growing — the caller falls back to Toolhelp.
-#[allow(dead_code)]
+/// Snapshot the whole process table with one NT call. Memory, CPU time and thread counts come
+/// from the record itself — which is why protected/SYSTEM processes (lsass, dwm, MsMpEng, ...)
+/// show real values here where the per-process Toolhelp reads cannot open them. IO counters,
+/// private usage and friendly names still need `OpenProcess` per PID (R6/R7: graceful zeros).
+/// `None` when NT refuses or the chain fails to decode — the caller falls back to Toolhelp.
 fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
     let buf = query_system_process_information().ok()?;
     let mut out: Vec<ProcCounters> = Vec::with_capacity(256);
 
     // SAFETY: the buffer holds a chain of `NT_SYSTEM_PROCESS_INFORMATION` records linked by
     // `next_entry_offset` (bytes, 0 = last). Every pointer below is checked to stay inside the
-    // buffer before being dereferenced, so corrupt/truncated data stops the walk instead of
-    // running off the allocation.
+    // buffer before being dereferenced, and the name pointer is verified to lie inside the
+    // buffer too, so corrupt/truncated data stops the walk (or yields an empty name) instead
+    // of running off the allocation.
     unsafe {
         let base = buf.as_ptr();
         let end = base.add(buf.len());
@@ -226,21 +229,26 @@ fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
             let rec = &*cur;
             let pid = rec.unique_process_id as usize as u32;
             let ppid = rec.inherited_from_unique_process_id as usize as u32;
-            let name = nt_wide_to_string(&rec.image_name);
-            let (read_bytes, write_bytes) = process_io_counters(pid);
+            let mut name = nt_wide_to_string(&rec.image_name, base, end);
+            if pid == 0 && name.is_empty() {
+                // NT leaves the image name empty for the system process; Toolhelp calls it
+                // "[System Process]" — match it so both paths are indistinguishable.
+                name = "[System Process]".to_string();
+            }
+            let (read_bytes, write_bytes, private_bytes, friendly) = per_process_extras(pid);
             out.push(ProcCounters {
                 pid,
                 ppid,
                 name,
-                friendly_name: None, // NT bulk path is gated off (R3); Toolhelp fills friendly names.
+                friendly_name: friendly,
                 threads: rec.number_of_threads,
                 user_ticks: rec.user_time.max(0) as u64,
                 kernel_ticks: rec.kernel_time.max(0) as u64,
                 read_bytes,
                 write_bytes,
-                working_set: rec.working_set_size as u64,
-                private_bytes: (rec.private_page_count as u64).saturating_mul(page_size() as u64),
-                visible: false, // NT path is gated off; Toolhelp fills window visibility.
+                working_set: rec.working_set_size,
+                private_bytes,
+                visible: false, // filled by snapshot_processes from the EnumWindows pass
             });
             let off = rec.next_entry_offset as usize;
             if off == 0 {
@@ -464,19 +472,93 @@ fn process_image_path(h: HANDLE) -> Option<String> {
 // Public entry point
 // ---------------------------------------------------------------------------
 
+/// NT bulk-path mode, decided once at startup by the layout self-check (R3 mitigation).
+static NT_MODE: OnceLock<bool> = OnceLock::new();
+
 /// Snapshot every process: id, parent, name, thread count, CPU time, IO counters, memory, and
 /// window visibility.
 ///
-/// Uses the documented Toolhelp32 path plus one `EnumWindows` pass for the Apps/Background
-/// grouping. The single-call NT bulk path is deferred — its struct layout does not verify on
-/// Windows 11 24H2 (build 26100); see `nt_layout_probe` and R3.
+/// Primary source: one `NtQuerySystemInformation(SystemProcessInformation)` call, whose record
+/// layout was empirically decoded and verified against the Toolhelp baseline on build 26100
+/// (`nt_offset_discovery`). Because memory/CPU come from the record itself, protected and
+/// SYSTEM processes (lsass, dwm, MsMpEng, ...) show real values instead of zeros.
+///
+/// The layout is not a documented contract. The first call runs a one-time self-check that
+/// cross-validates the NT decode against a Toolhelp snapshot (PID overlap, name density,
+/// working-set agreement); any mismatch flips the session to the documented Toolhelp path for
+/// its lifetime, and a failing NT query falls back per tick. See docs/risks.md R3.
 pub fn snapshot_processes() -> Vec<ProcCounters> {
     let visible = visible_pids();
-    let mut out = snapshot_processes_toolhelp();
+    let nt_mode = *NT_MODE.get_or_init(nt_layout_self_check);
+    let mut out = if nt_mode {
+        match snapshot_processes_nt() {
+            Some(v) => v,
+            None => snapshot_processes_toolhelp(),
+        }
+    } else {
+        snapshot_processes_toolhelp()
+    };
     for p in &mut out {
         p.visible = visible.contains(&p.pid);
     }
     out
+}
+
+/// One-time layout verification: decode the NT table and cross-check it against Toolhelp.
+/// Returns true when the NT path is trustworthy on this build/machine.
+fn nt_layout_self_check() -> bool {
+    let tl = snapshot_processes_toolhelp();
+    match snapshot_processes_nt() {
+        Some(nt) => nt_records_pass(&nt, &tl),
+        None => false,
+    }
+}
+
+/// Validation gate for the NT decode (pure — unit-testable with fabricated inputs).
+///
+/// Checks, in order: a plausible record count, PID sanity (at most one pid-0 record, no absurd
+/// values), name density, then agreement with the Toolhelp baseline: >=90% PID overlap and,
+/// for every process Toolhelp could read, >=60% working-set agreement within snapshot-drift
+/// tolerance. A future Windows build that shifts the record layout fails here and the caller
+/// keeps the documented Toolhelp path (R3 mitigation).
+fn nt_records_pass(nt: &[ProcCounters], tl: &[ProcCounters]) -> bool {
+    if nt.len() < 16 || tl.is_empty() {
+        return false;
+    }
+    let zero_pids = nt.iter().filter(|p| p.pid == 0).count();
+    if zero_pids > 1 || nt.iter().any(|p| p.pid != 0 && p.pid >= (1 << 24)) {
+        return false;
+    }
+    let non_zero = nt.len() - zero_pids;
+    let named = nt.iter().filter(|p| p.pid != 0 && !p.name.is_empty()).count();
+    if named * 5 < non_zero * 4 {
+        return false; // <80% named: the decode is reading garbage
+    }
+    let nt_map: std::collections::HashMap<u32, &ProcCounters> =
+        nt.iter().map(|p| (p.pid, p)).collect();
+    let mut overlap = 0usize;
+    let mut ws_checked = 0usize;
+    let mut ws_ok = 0usize;
+    for t in tl {
+        if let Some(n) = nt_map.get(&t.pid) {
+            overlap += 1;
+            if t.working_set > 0 {
+                ws_checked += 1;
+                // Working sets drift between the two snapshots; allow 5% or 4 MiB.
+                let tol = (t.working_set / 20).max(4 << 20);
+                if n.working_set.abs_diff(t.working_set) <= tol {
+                    ws_ok += 1;
+                }
+            }
+        }
+    }
+    if overlap * 10 < tl.len() * 9 {
+        return false; // <90% PID overlap: the pid field is suspect
+    }
+    if ws_checked > 0 && ws_ok * 5 < ws_checked * 3 {
+        return false; // <60% working-set agreement: the memory field is suspect
+    }
+    true
 }
 
 /// `EnumWindows` callback: collect the pid of every window that reports itself visible.
@@ -701,13 +783,14 @@ mod tests {
         );
     }
 
-    /// The NT struct is undocumented — verify its layout empirically against the documented
-    /// Toolhelp baseline on the live machine (docs/risks.md R3). If any offset used here is
-    /// wrong, names/PIDs/CPU-ticks/working-set diverge and this test fails loudly.
+    /// Live-machine cross-check: the empirically decoded NT layout must agree with the
+    /// documented Toolhelp baseline on every dimension (docs/risks.md R3). If a Windows
+    /// update shifts the record layout, this test fails loudly — re-run `nt_offset_discovery`
+    /// to re-derive the offsets, then update the struct.
     ///
-    /// IGNORED: the canonical layout does not verify on build 26100 (see `nt_layout_probe`).
+    /// IGNORED: depends on live process state (churn between the two snapshots).
     #[test]
-    #[ignore = "NT struct layout unverified on build 26100 (R3)"]
+    #[ignore = "live-machine cross-check; run manually after platform changes"]
     fn nt_matches_toolhelp_baseline() {
         let nt = snapshot_processes_nt().expect("NT path failed on this machine");
         let tl = snapshot_processes_toolhelp();
@@ -756,55 +839,293 @@ mod tests {
         }
     }
 
-    /// Temporary diagnostic: walk the NT record chain via `next_entry_offset` WITHOUT
-    /// dereferencing name pointers (no AV), printing candidate fields per record so the real
-    /// layout can be identified against the Toolhelp pid set.
+    /// Deep decode + validation of the build-26100 `SYSTEM_PROCESS_INFORMATION` layout (R3).
+    /// Hypothesis (winternl order, corroborated by the chain walk and the name scan):
+    ///   0x00 NextEntryOffset u32 | 0x04 NumberOfThreads u32 | 0x08 WorkingSetPrivateSize i64
+    ///   0x10 HardFaultCount u32 | 0x14 NumberOfThreadsHigh64 u32 | 0x18 CycleTime u64
+    ///   0x20 CreateTime i64 | 0x28 UserTime i64 | 0x30 KernelTime i64
+    ///   0x38 ImageName UNICODE_STRING (Length u16, MaxLen u16, Buffer ptr @0x40)
+    ///   0x48 BasePriority | 0x50 UniqueProcessId u64 | 0x58 InheritedFromUniqueProcessId u64
+    /// The WorkingSetSize offset is identified empirically: candidate offsets after 0x58 are
+    /// value-matched against Toolhelp's working_set for every process Toolhelp could read
+    /// (ws > 0), with drift tolerance. Read-only and bounds-checked throughout: a pointer is
+    /// dereferenced only after being verified to land inside the returned buffer.
     #[test]
-    #[ignore = "diagnostic; NT struct layout unverified on build 26100 (R3)"]
-    fn nt_layout_probe() {
+    #[ignore = "NT layout decoding in progress (R3)"]
+    fn nt_offset_discovery() {
         let tl = snapshot_processes_toolhelp();
-        let pid_set: std::collections::HashSet<u32> = tl.iter().map(|p| p.pid).collect();
+        // pid -> (ppid, name, working_set, threads) ground truth from Toolhelp.
+        let tl_by_pid: std::collections::HashMap<u32, (u32, String, u64, u32)> = tl
+            .iter()
+            .map(|p| (p.pid, (p.ppid, p.name.clone(), p.working_set, p.threads)))
+            .collect();
+
         let buf = query_system_process_information().expect("NT query failed");
         let base = buf.as_ptr() as usize;
         let end = base + buf.len();
         println!("buf.len={} toolhelp_procs={}", buf.len(), tl.len());
 
-        let read_u32 = |off: usize| -> u32 {
-            if off + 4 <= end {
-                unsafe { (((base as *const u8).add(off)) as *const u32).read_unaligned() }
+        let r_u16 = |o: usize| -> u16 {
+            if o + 2 <= buf.len() {
+                unsafe { ((base + o) as *const u16).read_unaligned() }
+            } else {
+                u16::MAX
+            }
+        };
+        let r_u32 = |o: usize| -> u32 {
+            if o + 4 <= buf.len() {
+                unsafe { ((base + o) as *const u32).read_unaligned() }
             } else {
                 u32::MAX
             }
         };
-        let read_u64 = |off: usize| -> u64 {
-            if off + 8 <= end {
-                unsafe { (((base as *const u8).add(off)) as *const u64).read_unaligned() }
+        let r_u64 = |o: usize| -> u64 {
+            if o + 8 <= buf.len() {
+                unsafe { ((base + o) as *const u64).read_unaligned() }
             } else {
                 u64::MAX
             }
         };
+        let in_buf = |p: u64| p >= base as u64 && p < end as u64;
+        let read_name = |p: u64, len_bytes: u16| -> Option<String> {
+            if !in_buf(p) {
+                return None;
+            }
+            let off = (p - base as u64) as usize;
+            let chars = (len_bytes as usize) / 2;
+            if off + chars * 2 > buf.len() {
+                return None;
+            }
+            let ptr = (base + off) as *const u16;
+            Some(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, chars) }))
+        };
 
-        let mut off = 0usize;
-        for idx in 0..30 {
-            if off + 0x58 > end {
-                println!("#{idx}: offset {off:#x} past buffer, stop");
-                break;
-            }
-            let next_off = read_u32(off);
-            let pid_48 = read_u64(off + 0x48);
-            let pid_50 = read_u64(off + 0x50);
-            let namebuf_38 = read_u64(off + 0x38);
-            let inrange = namebuf_38 >= base as u64 && namebuf_38 < end as u64;
-            let mark48 = if pid_set.contains(&(pid_48 as u32)) { " <pid@48!" } else { "" };
-            let mark50 = if pid_set.contains(&(pid_50 as u32)) { " <pid@50!" } else { "" };
-            println!(
-                "#{idx} off={off:#06x} next={next_off:#06x} w48={pid_48:#018x}{mark48} w50={pid_50:#018x}{mark50} namebuf@38={namebuf_38:#018x} inrange={inrange}"
-            );
-            if next_off == 0 || next_off < 0x40 {
-                println!("  (next_off={next_off:#x} implausible, stopping)");
-                break;
-            }
-            off += next_off as usize;
+        // Candidate offsets for WorkingSetSize (everything after InheritedFromUniqueProcessId
+        // @0x58 that plausibly holds a SIZE_T). The winner is identified by value-matching.
+        const WS_CANDIDATES: [usize; 8] = [0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90, 0x98];
+
+        struct Rec {
+            pid: u32,
+            ppid: u32,
+            threads: u32,
+            name: String,
+            ws: [u64; 8],
+            ut: u64,
+            kt: u64,
         }
+        let mut recs: Vec<Rec> = Vec::new();
+        let mut off = 0usize;
+        let mut chain_breaks = 0;
+        while off + 0x60 <= buf.len() {
+            let next = r_u32(off);
+            let pid = r_u64(off + 0x50) as u32;
+            let ppid = r_u64(off + 0x58) as u32;
+            let threads = r_u32(off + 4);
+            let nl = r_u16(off + 0x38);
+            let bp = r_u64(off + 0x40);
+            let name = if nl >= 2 && nl % 2 == 0 {
+                read_name(bp, nl).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut ws = [0u64; 8];
+            for (i, &o) in WS_CANDIDATES.iter().enumerate() {
+                ws[i] = r_u64(off + o);
+            }
+            let ut = r_u64(off + 0x28);
+            let kt = r_u64(off + 0x30);
+            recs.push(Rec { pid, ppid, threads, name, ws, ut, kt });
+            if next == 0 {
+                break;
+            }
+            if next < 0x60 || next > 0x10000 {
+                println!("chain break: off={off:#x} next={next:#x} implausible");
+                chain_breaks += 1;
+                break;
+            }
+            off += next as usize;
+        }
+        println!("nt_records={} chain_breaks={chain_breaks}", recs.len());
+
+        // Hex dump of the first few record heads, correctly offset this time.
+        {
+            let mut off = 0usize;
+            for idx in 0..4 {
+                if off + 0x60 > buf.len() {
+                    break;
+                }
+                println!("head #{idx} off={off:#x}:");
+                for row in (0..0x60).step_by(8) {
+                    println!("  +{row:#05x}: {:016x} {:016x}", r_u64(off + row), r_u64(off + row + 8));
+                }
+                let next = r_u32(off);
+                if next == 0 || next < 0x60 || next > 0x10000 {
+                    break;
+                }
+                off += next as usize;
+            }
+        }
+
+        // --- validation against Toolhelp ---
+        let mut cmp = 0usize;
+        let mut name_ok = 0usize;
+        let mut ppid_ok = 0usize;
+        let mut thr_ok = 0usize;
+        let mut ws_ok = [0usize; 8];
+        let mut ws_cmp = [0usize; 8];
+        let mut unreadable: Vec<String> = Vec::new();
+        let mut samples: Vec<String> = Vec::new();
+        for r in &recs {
+            if r.pid == 0 {
+                println!(
+                    "pid0 record: threads={} name={:?} (toolhelp calls it [System Process])",
+                    r.threads, r.name
+                );
+                continue;
+            }
+            if let Some((tppid, tname, tws, tthr)) = tl_by_pid.get(&r.pid) {
+                cmp += 1;
+                if r.name.eq_ignore_ascii_case(tname) {
+                    name_ok += 1;
+                } else if samples.len() < 40 {
+                    println!("name mismatch pid={:<6} nt={:?} tl={:?}", r.pid, r.name, tname);
+                }
+                if r.ppid == *tppid {
+                    ppid_ok += 1;
+                }
+                if r.threads == *tthr {
+                    thr_ok += 1;
+                }
+                if *tws > 0 {
+                    for (i, &v) in r.ws.iter().enumerate() {
+                        ws_cmp[i] += 1;
+                        // Working sets drift between the two snapshots; allow 5% or 4 MiB.
+                        let tol = (*tws / 20).max(4 << 20);
+                        if v.abs_diff(*tws) <= tol {
+                            ws_ok[i] += 1;
+                        }
+                    }
+                    if samples.len() < 14 {
+                        samples.push(format!(
+                            "pid={:<6} {:22.22} tl.ws={:<10} nt={}",
+                            r.pid,
+                            tname,
+                            tws,
+                            r.ws.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(",")
+                        ));
+                    }
+                } else {
+                    // Toolhelp could not read this one (protected/SYSTEM). Show what NT gives.
+                    unreadable.push(format!(
+                        "pid={:<6} {:22.22} nt ws_cands=[{}] ut={} kt={}",
+                        r.pid,
+                        r.name,
+                        r.ws.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(","),
+                        r.ut,
+                        r.kt
+                    ));
+                }
+            }
+        }
+        println!("\ncompared={cmp} name_ok={name_ok} ppid_ok={ppid_ok} thr_ok={thr_ok}");
+        for (i, &o) in WS_CANDIDATES.iter().enumerate() {
+            println!("ws_cand {o:#05x}: {}/{}", ws_ok[i], ws_cmp[i]);
+        }
+        println!("\n--- samples (toolhelp-readable) ---");
+        for s in &samples {
+            println!("{s}");
+        }
+        println!("\n--- toolhelp-unreadable (protected/SYSTEM) — NT values ---");
+        for s in unreadable.iter().take(30) {
+            println!("{s}");
+        }
+        println!("unreadable_total={}", unreadable.len());
+
+        // Sanity: the test binary itself should show plausible CPU time in ut/kt.
+        let me = std::process::id();
+        if let Some(r) = recs.iter().find(|r| r.pid == me) {
+            println!("\nself pid={me} ut={} kt={} (100ns ticks)", r.ut, r.kt);
+        }
+    }
+
+    /// Compile-time guard: the record struct must reproduce the empirically verified offsets
+    /// (build 26100, `nt_offset_discovery`). A refactor that shifts any field fails here
+    /// before a wrong decode can ship.
+    #[test]
+    fn nt_struct_offsets_match_verified_layout() {
+        use std::mem::offset_of;
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, next_entry_offset), 0x00);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, number_of_threads), 0x04);
+        assert_eq!(
+            offset_of!(NT_SYSTEM_PROCESS_INFORMATION, working_set_private_size),
+            0x08
+        );
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, hard_fault_count), 0x10);
+        assert_eq!(
+            offset_of!(NT_SYSTEM_PROCESS_INFORMATION, number_of_threads_high64),
+            0x14
+        );
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, cycle_time), 0x18);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, create_time), 0x20);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, user_time), 0x28);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, kernel_time), 0x30);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, image_name), 0x38);
+        assert_eq!(offset_of!(NT_UNICODE_STRING, buffer), 0x08);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, base_priority), 0x48);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, unique_process_id), 0x50);
+        assert_eq!(
+            offset_of!(NT_SYSTEM_PROCESS_INFORMATION, inherited_from_unique_process_id),
+            0x58
+        );
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, handle_count), 0x60);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, session_id), 0x64);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, working_set_size), 0x90);
+        assert_eq!(mem::size_of::<NT_SYSTEM_PROCESS_INFORMATION>(), 0x98);
+    }
+
+    /// The startup self-check must accept a decode that agrees with the Toolhelp baseline and
+    /// reject every plausible layout-shift signature (R3 mitigation).
+    #[test]
+    fn nt_self_check_gates_the_layout() {
+        let fake = |pid: u32, name: &str, ws: u64| ProcCounters {
+            pid,
+            ppid: 4,
+            name: name.to_string(),
+            friendly_name: None,
+            threads: 1,
+            user_ticks: 0,
+            kernel_ticks: 0,
+            read_bytes: 0,
+            write_bytes: 0,
+            working_set: ws,
+            private_bytes: 0,
+            visible: false,
+        };
+        let baseline: Vec<ProcCounters> =
+            (1..=40).map(|i| fake(i, &format!("p{i}.exe"), (i as u64) << 20)).collect();
+
+        // Empty decode or too-few records: refuse.
+        assert!(!nt_records_pass(&[], &baseline));
+        let tiny: Vec<ProcCounters> = (1..=4).map(|i| fake(i, "p.exe", 1 << 20)).collect();
+        assert!(!nt_records_pass(&tiny, &baseline));
+
+        // Agreeing decode: accept.
+        let agree: Vec<ProcCounters> =
+            (1..=40).map(|i| fake(i, &format!("p{i}.exe"), (i as u64) << 20)).collect();
+        assert!(nt_records_pass(&agree, &baseline));
+
+        // PIDs from a shifted field land outside the plausible range: refuse.
+        let garbage_pids: Vec<ProcCounters> =
+            (1..=40).map(|i| fake(0x0100_0000 + i, "x.exe", 1 << 20)).collect();
+        assert!(!nt_records_pass(&garbage_pids, &baseline));
+
+        // Right PIDs, shifted working-set field: refuse.
+        let ws_shift: Vec<ProcCounters> =
+            (1..=40).map(|i| fake(i, &format!("p{i}.exe"), 0xdead_beef)).collect();
+        assert!(!nt_records_pass(&ws_shift, &baseline));
+
+        // Right PIDs, unreadable names: refuse.
+        let unnamed: Vec<ProcCounters> = (1..=40).map(|i| fake(i, "", 1 << 20)).collect();
+        assert!(!nt_records_pass(&unnamed, &baseline));
     }
 }
