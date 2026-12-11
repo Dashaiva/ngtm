@@ -26,6 +26,8 @@ use ngtm_platform::{
     set_efficiency_mode, terminate_process, efficiency_mode, SampleFrame, Sampler, TerminateOutcome,
 };
 use ngtm_platform::startup::list_startup_apps;
+use ngtm_platform::users::list_sessions;
+use ngtm_platform::session_of_pid;
 use ngtm_platform::services::{list_services, start_service, stop_service};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -38,6 +40,7 @@ use crate::performance;
 use crate::run_dialog::RunDialog;
 use crate::services as services_page;
 use crate::startup::{self as startup_page, StartupRow};
+use crate::users::{self as users_page, UserRow};
 use crate::tokens::{self, Theme};
 use crate::widgets;
 
@@ -160,6 +163,11 @@ pub struct ProcessesView {
     /// Details page (2.6c): activation-time snapshot of the selected process (row +
     /// on-demand extras). None = no selection (caption path).
     details: Option<DetailsData>,
+    /// Per-pid CPU% from the latest frame (built in `apply_frame` for the row CPU column;
+    /// retained so the Users page can aggregate per session without a second delta pass).
+    last_cpu_map: HashMap<u32, f64>,
+    /// Users page (2.7a): activation-time snapshot (sessions + one-shot pid→session map).
+    users: Option<Vec<UserRow>>,
     /// Test-only render counter: how many times `render()` actually ran (cached prepaints do
     /// not call it). Used by `hover_repaint_tests` to prove pointer-driven repaints happen
     /// independently of the sampler tick — owner report 2026-12-11: hover highlight only
@@ -534,6 +542,8 @@ impl ProcessesView {
             services: None,
             selected_service: None,
             details: None,
+            last_cpu_map: HashMap::new(),
+            users: None,
             #[cfg(test)]
             render_count: 0,
         }
@@ -637,6 +647,9 @@ impl ProcessesView {
         self.counts = (frame.procs.len(), g.apps.len(), g.background.len());
         self.tick_ms = wall / 1_000_000;
         self.prev = Some(frame.procs);
+        // Retain the per-pid CPU map for the Users page aggregation (2.7a) — the map is
+        // dead after row building, so this is a move, not a clone.
+        self.last_cpu_map = cpu_map;
     }
 
     /// Re-order rows by the current sort (None = natural order, straight from the frame).
@@ -742,6 +755,25 @@ impl ProcessesView {
         let extras = details_of_pid(pid);
         let path = exe_path_of_pid(pid);
         self.details = Some(DetailsData::from_parts(pid, row, &extras, path, ppid_name));
+    }
+
+    /// Load the Users snapshot (2.7a): sessions (wtsapi32) + a one-shot pid→session map
+    /// built from the latest frame. The `session_of_pid` cost (~0.5 ms/call) that was
+    /// rejected for the per-tick path in 1.5c is fine once per page activation.
+    fn load_users(&mut self) {
+        let sessions = list_sessions();
+        let empty: Vec<ProcCounters> = Vec::new();
+        let procs = self.prev.as_ref().unwrap_or(&empty);
+        let mut sid_map: HashMap<u32, u32> = HashMap::with_capacity(procs.len());
+        for p in procs.iter() {
+            sid_map.insert(p.pid, session_of_pid(p.pid));
+        }
+        self.users = Some(users_page::build_rows(
+            &sessions,
+            procs,
+            &self.last_cpu_map,
+            &sid_map,
+        ));
     }
 
     /// Display name of the selected service (falls back to the SCM key when the list hasn't
@@ -2062,9 +2094,19 @@ impl Render for ProcessesView {
                     .overflow_y_scroll()
                     .child(details_page::page(theme, self.details.as_ref())),
             );
+        } else if self.active_page == "Users" {
+            // Chunk 2.7a: activation-time session snapshot; rows aggregate per session.
+            let rows: &[UserRow] = self.users.as_deref().unwrap_or(&[]);
+            content = content.child(
+                div()
+                    .id("users-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(users_page::page(theme, rows)),
+            );
         } else {
             let when = match self.active_page.as_str() {
-                "Users" => "chunk 2.7",
                 _ => "a later chunk",
             };
             content = content.child(widgets::placeholder_page(theme, &self.active_page, when));
@@ -2115,6 +2157,10 @@ impl Render for ProcessesView {
                 // 2.6c: the Details sheet is an activation-time snapshot of the selection.
                 if target == "Details" {
                     this.load_details();
+                }
+                // 2.7a: the Users list is an activation-time snapshot (sessions + mapping).
+                if target == "Users" {
+                    this.load_users();
                 }
                 cx.notify();
             }));
@@ -2170,6 +2216,10 @@ impl Render for ProcessesView {
             "Startup" => match &self.startup {
                 Some(rows) => format!("{} startup apps", rows.len()),
                 None => "startup: loading…".to_string(),
+            },
+            "Users" => match &self.users {
+                Some(rows) => format!("{} sessions", rows.len()),
+                None => "sessions: loading…".to_string(),
             },
             _ => format!("{total} processes · {apps} apps · {bg} background"),
         };
@@ -4138,6 +4188,27 @@ mod details_page_tests {
                 .unwrap_or(false)
         });
         assert!(ok, "synthetic sheet must carry the merged row");
+        win.draw();
+    }
+}
+
+/// Users page (2.7a): activation loads the session snapshot (real machine: at least the
+/// console session) and the page renders. Pure aggregation is unit-tested in users.rs.
+#[cfg(test)]
+mod users_page_tests {
+    use super::test_harness::open_view;
+
+    #[test]
+    fn activation_loads_and_page_renders() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.load_users();
+            v.active_page = "Users".to_string();
+            cx.notify();
+        });
+        let n = win.read(|v, _| v.users.as_ref().map(|r| r.len()).unwrap_or(0));
+        assert!(n > 0, "no sessions enumerated on a real desktop box");
+        // The current session must be among them (the platform test proves the mapping).
         win.draw();
     }
 }
