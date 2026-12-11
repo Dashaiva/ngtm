@@ -9,7 +9,8 @@
 //! 2-tick averages while CPU/mem/disk stay per-tick.
 //!
 //! One bad tick never kills the thread: enumeration degrades to empty/partial data (R6 rule),
-//! and a dropped receiver stops the thread cleanly.
+//! a per-tick panic is contained as a skipped tick (3.4 crash isolation), and a dropped
+//! receiver stops the thread cleanly.
 
 use ngtm_core::{
     net_mbps, system_stats, total_disk_mbps, HistoryBuffer, HistorySample, ProcCounters,
@@ -153,49 +154,61 @@ fn run(
             break;
         }
 
-        let at = Instant::now();
-        let procs = crate::snapshot_processes();
-        let mut sys = crate::sample_system_core();
+        // R6 crash isolation (3.4): a per-tick panic is contained as a skipped tick. `prev`
+        // is only refreshed on success, so the delta baseline stays consistent across a bad
+        // tick and the UI keeps showing the last good frame.
+        let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let at = Instant::now();
+            let procs = crate::snapshot_processes();
+            let mut sys = crate::sample_system_core();
 
-        if !net_parity {
-            let (rx, tx) = crate::sample_net();
-            let rate = match &net_state {
-                Some((nat, prx, ptx, _)) => {
-                    let nwall = at.duration_since(*nat).as_nanos() as u64;
-                    net_mbps(*prx, rx, *ptx, tx, nwall)
-                }
+            if !net_parity {
+                let (rx, tx) = crate::sample_net();
+                let rate = match &net_state {
+                    Some((nat, prx, ptx, _)) => {
+                        let nwall = at.duration_since(*nat).as_nanos() as u64;
+                        net_mbps(*prx, rx, *ptx, tx, nwall)
+                    }
+                    None => (0.0, 0.0),
+                };
+                net_state = Some((at, rx, tx, rate));
+            }
+            net_parity = !net_parity;
+            let net_rate = match &net_state {
+                Some((_, _, _, rate)) => *rate,
                 None => (0.0, 0.0),
             };
-            net_state = Some((at, rx, tx, rate));
-        }
-        net_parity = !net_parity;
-        let net_rate = match &net_state {
-            Some((_, _, _, rate)) => *rate,
-            None => (0.0, 0.0),
-        };
-        if let Some((_, rx, tx, _)) = &net_state {
-            sys.net_rx_bytes = *rx;
-            sys.net_tx_bytes = *tx;
-        }
-
-        let prev_frame = prev.take();
-        let wall_ns =
-            prev_frame.as_ref().map(|(pt, _, _)| at.duration_since(*pt).as_nanos() as u64).unwrap_or(0);
-        let delta = prev_frame.map(|(_pt, pv, sv)| {
-            let mut s = system_stats(&sv, &sys, wall_ns);
-            // Net rates come from the parity logic above (exact interval / hold) — the held
-            // counters would produce a zero delta on odd ticks.
-            s.net_rx_mbps = net_rate.0;
-            s.net_tx_mbps = net_rate.1;
-            HistorySample {
-                cpu_pct: s.cpu_pct,
-                mem_used_bytes: s.mem_used_bytes,
-                mem_total_bytes: s.mem_total_bytes,
-                net_rx_mbps: s.net_rx_mbps,
-                net_tx_mbps: s.net_tx_mbps,
-                disk_mbps: total_disk_mbps(&pv, &procs, wall_ns),
+            if let Some((_, rx, tx, _)) = &net_state {
+                sys.net_rx_bytes = *rx;
+                sys.net_tx_bytes = *tx;
             }
-        });
+
+            let prev_frame = prev.take();
+            let wall_ns = prev_frame
+                .as_ref()
+                .map(|(pt, _, _)| at.duration_since(*pt).as_nanos() as u64)
+                .unwrap_or(0);
+            let delta = prev_frame.map(|(_pt, pv, sv)| {
+                let mut s = system_stats(&sv, &sys, wall_ns);
+                // Net rates come from the parity logic above (exact interval / hold) — the held
+                // counters would produce a zero delta on odd ticks.
+                s.net_rx_mbps = net_rate.0;
+                s.net_tx_mbps = net_rate.1;
+                HistorySample {
+                    cpu_pct: s.cpu_pct,
+                    mem_used_bytes: s.mem_used_bytes,
+                    mem_total_bytes: s.mem_total_bytes,
+                    net_rx_mbps: s.net_rx_mbps,
+                    net_tx_mbps: s.net_tx_mbps,
+                    disk_mbps: total_disk_mbps(&pv, &procs, wall_ns),
+                }
+            });
+            (at, procs, sys, wall_ns, delta)
+        }));
+        let (at, procs, sys, wall_ns, delta) = match tick {
+            Ok(t) => t,
+            Err(_) => continue, // skipped tick: prev untouched, last good frame stays on screen
+        };
 
         if delta.is_some() {
             if let Ok(mut h) = history.lock() {

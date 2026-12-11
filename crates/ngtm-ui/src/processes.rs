@@ -673,10 +673,13 @@ impl ProcessesView {
             .name("ngtm-icons".into())
             .spawn(move || {
                 while let Ok(key) = icon_req_rx.recv() {
-                    let encoded = match &key {
+                    // R6 crash isolation (3.4): a panicking icon request degrades to None for
+                    // that key — the reply still goes out, so the view never waits forever.
+                    let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &key {
                         IconKey::Pid(pid) => app_icon_for_pid(*pid).as_ref().map(encode_bmp32),
                         IconKey::Path(p) => app_icon_for_path(p).as_ref().map(encode_bmp32),
-                    };
+                    }))
+                    .unwrap_or(None);
                     if icon_res_tx.send((key, encoded)).is_err() {
                         break; // view gone
                     }
@@ -690,25 +693,32 @@ impl ProcessesView {
             .name("ngtm-svc".into())
             .spawn(move || {
                 while let Ok(action) = svc_req_rx.recv() {
-                    let result = match &action {
-                        SvcAction::Start(name) => start_service(name),
-                        SvcAction::Stop(name) => stop_service(name),
-                        SvcAction::Restart(name) => restart_service(name),
-                    };
-                    // 2.c4 on-demand UAC: a direct attempt that hits access denied is
-                    // retried through an elevated child (`--svc` CLI mode; the UAC prompt
-                    // is the user's consent gate). Any other error stands as-is.
-                    let outcome = match result {
-                        Err(ref e) if needs_elevation(e) => {
-                            let (verb, name) = match &action {
-                                SvcAction::Start(n) => ("start", n.as_str()),
-                                SvcAction::Stop(n) => ("stop", n.as_str()),
-                                SvcAction::Restart(n) => ("restart", n.as_str()),
-                            };
-                            SvcOutcome::Elevated(elevated_service_retry(verb, name))
+                    // R6 crash isolation (3.4): an SCM-call panic is contained as a failed
+                    // action — the reply still goes out, the worker never dies.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let result = match &action {
+                            SvcAction::Start(name) => start_service(name),
+                            SvcAction::Stop(name) => stop_service(name),
+                            SvcAction::Restart(name) => restart_service(name),
+                        };
+                        // 2.c4 on-demand UAC: a direct attempt that hits access denied is
+                        // retried through an elevated child (`--svc` CLI mode; the UAC prompt
+                        // is the user's consent gate). Any other error stands as-is.
+                        match result {
+                            Err(ref e) if needs_elevation(e) => {
+                                let (verb, name) = match &action {
+                                    SvcAction::Start(n) => ("start", n.as_str()),
+                                    SvcAction::Stop(n) => ("stop", n.as_str()),
+                                    SvcAction::Restart(n) => ("restart", n.as_str()),
+                                };
+                                SvcOutcome::Elevated(elevated_service_retry(verb, name))
+                            }
+                            direct => SvcOutcome::Direct(direct),
                         }
-                        direct => SvcOutcome::Direct(direct),
-                    };
+                    }))
+                    .unwrap_or_else(|_| {
+                        SvcOutcome::Direct(Err("service worker contained a panic (R6)".to_string()))
+                    });
                     if svc_res_tx.send((action, outcome)).is_err() {
                         break; // view gone
                     }
