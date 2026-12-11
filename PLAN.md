@@ -150,7 +150,12 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   `MenuTarget` enum (Process / Service) with per-target panel contents + height estimate.
   Drive-by fix: Delete key page-guarded to Processes (pid selection used to leak across
   pages). +2 tests, suite 184/0/7. — lead
-- ⬜ **2.c3** svchost → hosted-service name (pid→service join; first service for pid wins). — lead
+- ✅ **2.c3** svchost → **hosted-service name** **LANDED** (`864bf01`): svchost rows display
+  their first hosted service (TM shows what an svchost hosts, not "Host Process for Windows
+  Services"). pid→service map built from `list_services` (SCM order), once lazily on the
+  first svchost frame + refreshed by `load_services` (zero extra SCM pass). Row `name` stays
+  `svchost.exe` (search/sort identity intact); unknown pids fall back (R6). Test fix: Name-sort
+  check now mirrors the comparator (display + pid tie-break). +3 tests, suite 187/0/7. — lead
 - ⬜ **2.c4** On-demand UAC for service control (access-denied → elevated retry). — lead
 - ⬜ **2.c5** Per-process Disk column (IO counters already in `ProcCounters`; UI never built). — lead
 
