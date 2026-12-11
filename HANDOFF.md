@@ -9,11 +9,16 @@
   - **P2** `33b9739`: private usage → Details on-demand handle (`ProcessDetails.private_bytes`);
     `ProcCounters.private_bytes` retired. Snapshot → 1.22–1.30 ms.
   - **P3** `29f70b1`: five core sorts → `sort_by_cached_key((name, pid))`; M5 0.106 → 0.031 ms.
-  - **P4** (this commit): NT buffer warm-starts from previous `ret_len` + 256 KiB headroom
+  - **P4** `ace3ec9`: NT buffer warm-starts from previous `ret_len` + 256 KiB headroom
     (`LAST_NT_BUF`); suite 222/0/7; p99 ~1.65 → ~1.49 ms.
-  - Remaining perf option: P5 (net table — owner's call).
-  - Review doc: docs/telemetry-perf-review.md. telprof at `..\telprof` (scratch, uncommitted).
-  - Delivered build: pid 9340 via schtasks "NGTM" (WS 70.7 MB, 70 threads, responding).
+  - **P5** (this commit): net parity — `GetIfTable2` every 2nd tick, holds between; exact
+    2-tick-interval rates via core `net_mbps`; platform split `sample_system_core`/`sample_net`.
+    Suite 224/0/7; sampler tick 1.82 → 1.60 ms. Net graph now updates at 0.5 Hz (honest
+    averages); CPU/mem/disk unchanged.
+  - **Perf arc complete (P1-P5):** sampler tick ~3.4 → ~1.6 ms; `--bench` snapshot p50
+    2.76 → 1.19 ms. Review doc: docs/telemetry-perf-review.md. telprof at `..\telprof`
+    (scratch, uncommitted; M9 = P5 tick composition).
+  - Delivered build: pid 12232 via schtasks "NGTM" (WS 71.1 MB, 70 threads, responding).
 
 - **Telemetry pipeline perf review DONE 20:49-21:10 UTC (owner ask: "full review ... come back
   with recommendations") — review doc: `docs/telemetry-perf-review.md`.** Measured stage costs

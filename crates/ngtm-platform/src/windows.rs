@@ -698,6 +698,17 @@ pub fn visible_pids() -> std::collections::HashSet<u32> {
 /// Feeds the Performance tab. Disk throughput is derived from the per-process IO counters in the
 /// process table (the sampler sums them), so it is not repeated here.
 pub fn sample_system() -> SystemCounters {
+    let mut c = sample_system_core();
+    let (rx, tx) = sample_net();
+    c.net_rx_bytes = rx;
+    c.net_tx_bytes = tx;
+    c
+}
+
+/// The cheap core of [`sample_system`]: CPU times + physical memory (~0.02 ms). The expensive
+/// network table is sampled separately by [`sample_net`] so the sampler can run it on a slower
+/// cadence (docs P5: `GetIfTable2` is ~96% of system sampling).
+pub fn sample_system_core() -> SystemCounters {
     let mut c = SystemCounters::default();
     // SAFETY: all calls are plain Win32 APIs with documented contracts; out-parameters are
     // zero-initialized with the sizes the APIs expect.
@@ -719,8 +730,16 @@ pub fn sample_system() -> SystemCounters {
             c.mem_total_bytes = ms.ullTotalPhys;
             c.mem_avail_bytes = ms.ullAvailPhys;
         }
+    }
+    c
+}
 
-        // Network octets summed across all interfaces (GetIfTable2 returns 0 on success).
+/// Network octets summed across all interfaces — the `GetIfTable2` slice of [`sample_system`]
+/// (~0.5 ms; the sampler calls this every other tick, docs P5). Zeroes on failure (R6).
+pub fn sample_net() -> (u64, u64) {
+    // SAFETY: GetIfTable2 fills the table pointer on success; FreeMibTable releases it. The
+    // row walk stays inside NumEntries, which the API itself writes.
+    unsafe {
         let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         if GetIfTable2(&mut table) == 0 && !table.is_null() {
             let t = &*table;
@@ -732,17 +751,35 @@ pub fn sample_system() -> SystemCounters {
                 rx = rx.saturating_add(row.InOctets);
                 tx = tx.saturating_add(row.OutOctets);
             }
-            c.net_rx_bytes = rx;
-            c.net_tx_bytes = tx;
             FreeMibTable(table as *const c_void);
+            (rx, tx)
+        } else {
+            (0, 0)
         }
     }
-    c
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P5 split: the cheap core carries CPU + memory and leaves the net fields zeroed;
+    /// `sample_net` returns the octets on its own; `sample_system` == core + net.
+    #[test]
+    fn sample_system_core_and_net_split() {
+        let core = sample_system_core();
+        assert_eq!(core.net_rx_bytes, 0, "core must not touch the net table");
+        assert_eq!(core.net_tx_bytes, 0);
+        assert!(core.mem_total_bytes > 0, "memory read failed");
+        // Cumulative octets are monotonic: the combined sample's net fields must land
+        // between two back-to-back sample_net reads around it (R6: never negative).
+        let (rx0, tx0) = sample_net();
+        let full = sample_system();
+        let (rx1, tx1) = sample_net();
+        assert!(full.net_rx_bytes >= rx0 && full.net_rx_bytes <= rx1, "rx {} outside [{rx0}, {rx1}]", full.net_rx_bytes);
+        assert!(full.net_tx_bytes >= tx0 && full.net_tx_bytes <= tx1, "tx {} outside [{tx0}, {tx1}]", full.net_tx_bytes);
+        assert!(full.mem_total_bytes > 0);
+    }
 
     #[test]
     fn enumerates_self_and_a_child() {

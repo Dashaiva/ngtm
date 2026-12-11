@@ -233,7 +233,12 @@ Review: `docs/telemetry-perf-review.md` (`c3cd9e4`). Chunked P1→P2→P3, re-be
 - ✅ **P4** NT buffer warm-start from previous `ret_len`. — lead
   **LANDED:** `LAST_NT_BUF` records each success's need; next buffer = need + 256 KiB headroom
   (mismatch probe still grows on demand). Suite 222/0/7; p99 ~1.65 → ~1.49 ms.
-- ⬜ **P5** Network table (`GetIfTable2`, 0.52 ms/tick) — owner's call: leave vs every-2nd-tick.
+- ✅ **P5** Network table every-2nd-tick ("keep it fast", owner 21:20 UTC). — lead
+  **LANDED:** net parity in the sampler — `GetIfTable2` (~0.52 ms) every 2nd tick, holds
+  between; exact 2-tick-interval rates (core `net_mbps`); platform split
+  `sample_system_core`/`sample_net`. Suite 224/0/7; sampler tick 1.82 → 1.60 ms.
+  Net graph updates at 0.5 Hz (honest averages); CPU/mem/disk per-tick unchanged.
+  **PERF ARC COMPLETE: tick ~3.4 → ~1.6 ms; --bench p50 2.76 → 1.19 ms.**
 
 ## Phase 4 — Later (deferred)
 

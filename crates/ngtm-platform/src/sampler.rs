@@ -4,12 +4,16 @@
 //! Chunk 1.4b. **Adaptive tick:** 1 Hz while the UI is visible, a slower rate (default 5 s)
 //! while hidden — `Sampler::set_visible` flips the rate without restarting the thread. The
 //! system-wide disk rate is the sum of per-process IO deltas (core `total_disk_mbps`).
+//! **Net parity (P5):** the network table is sampled every other tick (holds between); rates
+//! use the true net interval, so the net graph updates at half the frame rate with honest
+//! 2-tick averages while CPU/mem/disk stay per-tick.
 //!
 //! One bad tick never kills the thread: enumeration degrades to empty/partial data (R6 rule),
 //! and a dropped receiver stops the thread cleanly.
 
 use ngtm_core::{
-    system_stats, total_disk_mbps, HistoryBuffer, HistorySample, ProcCounters, SystemCounters,
+    net_mbps, system_stats, total_disk_mbps, HistoryBuffer, HistorySample, ProcCounters,
+    SystemCounters,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -127,6 +131,12 @@ fn run(
     hidden_ms: u64,
 ) {
     let mut prev: Option<(Instant, Vec<ProcCounters>, SystemCounters)> = None;
+    // P5: the network table (GetIfTable2, ~0.5 ms — 96% of system sampling) is sampled every
+    // other tick; between samples the last octets are held. Rates stay honest: a resample
+    // tick divides the delta by the true net interval (exact 2-tick average), a held tick
+    // repeats the previous rate. CPU/mem/disk keep the full frame cadence.
+    let mut net_parity = false;
+    let mut net_state: Option<(Instant, u64, u64, (f64, f64))> = None; // at, rx, tx, rate
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -145,13 +155,38 @@ fn run(
 
         let at = Instant::now();
         let procs = crate::snapshot_processes();
-        let sys = crate::sample_system();
+        let mut sys = crate::sample_system_core();
+
+        if !net_parity {
+            let (rx, tx) = crate::sample_net();
+            let rate = match &net_state {
+                Some((nat, prx, ptx, _)) => {
+                    let nwall = at.duration_since(*nat).as_nanos() as u64;
+                    net_mbps(*prx, rx, *ptx, tx, nwall)
+                }
+                None => (0.0, 0.0),
+            };
+            net_state = Some((at, rx, tx, rate));
+        }
+        net_parity = !net_parity;
+        let net_rate = match &net_state {
+            Some((_, _, _, rate)) => *rate,
+            None => (0.0, 0.0),
+        };
+        if let Some((_, rx, tx, _)) = &net_state {
+            sys.net_rx_bytes = *rx;
+            sys.net_tx_bytes = *tx;
+        }
 
         let prev_frame = prev.take();
         let wall_ns =
             prev_frame.as_ref().map(|(pt, _, _)| at.duration_since(*pt).as_nanos() as u64).unwrap_or(0);
         let delta = prev_frame.map(|(_pt, pv, sv)| {
-            let s = system_stats(&sv, &sys, wall_ns);
+            let mut s = system_stats(&sv, &sys, wall_ns);
+            // Net rates come from the parity logic above (exact interval / hold) — the held
+            // counters would produce a zero delta on odd ticks.
+            s.net_rx_mbps = net_rate.0;
+            s.net_tx_mbps = net_rate.1;
             HistorySample {
                 cpu_pct: s.cpu_pct,
                 mem_used_bytes: s.mem_used_bytes,

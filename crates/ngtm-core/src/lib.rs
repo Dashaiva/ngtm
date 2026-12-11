@@ -132,14 +132,26 @@ pub fn system_stats(prev: &SystemCounters, cur: &SystemCounters, wall_ns: u64) -
             let d_busy = d_total.saturating_sub(d_idle);
             s.cpu_pct = (d_busy as f64 / d_total as f64 * 100.0).clamp(0.0, 100.0);
         }
-        let secs = wall_ns as f64 * 1e-9;
-        let d_rx = cur.net_rx_bytes.saturating_sub(prev.net_rx_bytes) as f64;
-        let d_tx = cur.net_tx_bytes.saturating_sub(prev.net_tx_bytes) as f64;
-        s.net_rx_mbps = d_rx * 8.0 / secs / 1e6;
-        s.net_tx_mbps = d_tx * 8.0 / secs / 1e6;
+        let (rx, tx) = net_mbps(prev.net_rx_bytes, cur.net_rx_bytes, prev.net_tx_bytes, cur.net_tx_bytes, wall_ns);
+        s.net_rx_mbps = rx;
+        s.net_tx_mbps = tx;
     }
 
     s
+}
+
+/// Network throughput (Mbps) between two samples of the cumulative octet counters over an
+/// explicit interval. Pure + unit-testable; used when the net sampling cadence differs from
+/// the frame cadence (docs P5: the sampler samples the network table every other tick and
+/// divides the delta by the true net-sample interval, not the frame interval).
+pub fn net_mbps(prev_rx: u64, cur_rx: u64, prev_tx: u64, cur_tx: u64, wall_ns: u64) -> (f64, f64) {
+    if wall_ns == 0 {
+        return (0.0, 0.0);
+    }
+    let secs = wall_ns as f64 * 1e-9;
+    let rx = cur_rx.saturating_sub(prev_rx) as f64 * 8.0 / secs / 1e6;
+    let tx = cur_tx.saturating_sub(prev_tx) as f64 * 8.0 / secs / 1e6;
+    (rx, tx)
 }
 
 /// Combined disk throughput (read + write) in MiB/s between two samples.
@@ -630,5 +642,20 @@ mod tests {
         let s = system_stats(&prev, &cur, 1_000_000_000);
         // 1_250_000 B * 8 = 10 Mbit over 1 s = 10 Mbps
         assert!((s.net_rx_mbps - 10.0).abs() < 0.01, "got {}", s.net_rx_mbps);
+    }
+
+    /// P5: the net helper divides by an explicit interval — the sampler calls it with the true
+    /// net-sample span (2 frames), not the frame span.
+    #[test]
+    fn net_mbps_uses_the_given_interval() {
+        // 1.25 MB in 2 s = 5 Mbps (the same bytes over 1 s would be 10).
+        let (rx, tx) = net_mbps(0, 1_250_000, 0, 625_000, 2_000_000_000);
+        assert!((rx - 5.0).abs() < 0.01, "rx got {rx}");
+        assert!((tx - 2.5).abs() < 0.01, "tx got {tx}");
+        // Zero interval degrades to zero, never divides by zero.
+        assert_eq!(net_mbps(0, 999, 0, 999, 0), (0.0, 0.0));
+        // Counter reset (cumulative wrap) saturates to zero delta, never negative.
+        let (rx2, tx2) = net_mbps(5_000_000, 1_000, 5_000_000, 1_000, 1_000_000_000);
+        assert_eq!((rx2, tx2), (0.0, 0.0));
     }
 }
