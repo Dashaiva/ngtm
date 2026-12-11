@@ -9,12 +9,15 @@
   `272356a` (1.1b NT spike, gated off) · `3fa5129` (docs) · `1ddf8b1` (1.3 system counters) ·
   `48e43ee` (1.4a tree + grouping) · `2ef9f22` (docs) · `8dd20fc` (1.5b startup apps, worker) ·
   `25975f1` (1.4b sampler) · `a8ff6b4` (docs) · `13dd68a` (1.5c sessions, worker) · `db924e2`
-  (docs) · `d380007` (2.1 bootstrap + footprint gate) · `6016302` (2.2a tokens).
-- **Builds/tests:** `cargo test` → **33 passed, 2 ignored** (15 core, 17 platform, 1 ui). Release bench
-  (220–225 procs, Toolhelp + EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session
-  lookups are on-demand (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in 1.5c review).
-  The NT bulk path (1.1b) that would cut this is **blocked** on a build-26100-verified struct
-  (R3); Toolhelp is primary.
+  (docs) · `d380007` (2.1 bootstrap + footprint gate) · `6016302` (2.2a tokens) · `ad34c95`
+  (scrollbar) · `b21b307` (sortable/resizable columns) · `23d0565` (docs) · **`95bee7a`**
+  (TM-style grouping + owner interaction batch — current).
+- **Builds/tests:** `cargo test --workspace` → **58 passed, 2 ignored** (18 core, 21 platform,
+  16 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
+  EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session lookups are on-demand
+  (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in 1.5c review). The NT bulk path
+  (1.1b) that would cut this is **blocked** on a build-26100-verified struct (R3); Toolhelp is
+  primary.
 - **What exists:** workspace (`ngtm-core/platform/ui/app`); `snapshot_processes()` (Toolhelp32 +
   per-process CPU/IO/memory counters + EnumWindows visibility); `sample_system()` (CPU/mem/network);
   `list_services()`/start/stop; `list_startup_apps()`; `list_sessions()` + `session_of_pid()`;
@@ -85,6 +88,17 @@
   End process tree / End process / Efficiency mode toggle) + Delete-key end task + geometry-checked
   dismiss layer (no stop_propagation needed). Headless menu tests in-process (real view + real
   sampler frames + simulated input). 46 tests green.
+- **2.4c interaction batch (lead, `95bee7a`, owner spec 2026-12-11):** ALL five owner items landed:
+  (1) sort cycles **up→down→default** per column (switching column restarts at up); (2) boundary
+  drags **shift** the columns right of them — dynamic per-column max = viewport − others' mins;
+  (3) hover wash on every clickable surface (nav items, rows, header cells, resize handles, both
+  scrollbar thumbs, menu items); (4) **row virtualization** (viewport slice + overscan + exact
+  height spacers) so interaction repaints stay cheap and independent of the 1 Hz sampler pump;
+  (5) **TM-style foreground/background split** — `group_processes` now returns
+  `ProcessGroups { apps: Vec<AppGroup>, background }`: one group per visible-window **root**
+  (a visible-window child of a visible parent is its own root), members nested + aggregated
+  CPU/Mem on root rows, cycle-safe ancestor walk, collapsed-by-default carets. Horizontal
+  overflow engages a scrollbar (strip shifts via `scroll_x` + negative `ml`).
 - **gpui 0.3.0 paint-phase rule (hard-won, column chunk):** `Window::on_mouse_event` is
   PAINT-phase-only (`debug_assert_paint` → `DrawPhase::Paint`); the root view's `render()` runs
   in PREPAINT. View-level drag listeners must NOT register there (works by accident in release,
@@ -95,6 +109,26 @@
 - **Test-geometry gotcha:** resizing shifts sibling column boundaries — recompute handle x
   positions after each resize in tests; and simulated drags must stay within window bounds
   (events outside never reach the app).
+- **taffy flex-shrink traps (owner batch, `95bee7a` — three instances, same root cause):**
+  taffy's default `flex-shrink: 1` silently squashes fixed-size children whenever content
+  overflows the container, desyncing rendered geometry from state. (1) A 788px column strip
+  inside a 688px viewport squeezed every cell → header handles hit-tested at wrong x →
+  "second drag never grabs". (2) The wide strip made the content column's flex-basis exceed
+  the root row → **the 200px sidebar itself shrank ~22px**, shifting the whole layout.
+  (3) Inside the scroll list, rows/spacers shrank vertically → scroll extent collapsed to
+  ~viewport. Fixes: `flex_shrink_0` on every fixed-size strip element, `flex_shrink_0` on the
+  sidebar + scrollbar, `min_w(0)`/`min_h(0)` on shrink-chain containers, `flex_shrink_0` on
+  list children. Rule: **anything with an explicit px size that must not move gets
+  `flex_shrink_0`**.
+- **gpui scroll-list content_size traps (bisected the hard way):** `Div::prepaint` computes
+  `content_size` as the union of child layout bounds. (1) `.overflow_hidden()` on a row that
+  is a child of the scroll list collapsed its bounds → content_size degenerate → max_offset 0.
+  Row-level clipping is unnecessary: the list's own `overflow_mask` clips descendants at paint.
+  (2) gpui does NOT scroll x-overflow (`max_offset.x` stays 0) — horizontal overflow paints
+  outside the list box; the app's own `scroll_x` strip-shift + h-scrollbar is the mechanism.
+- **gpui scroll conventions (verified div.rs:2587-2604):** `max_offset = content_size -
+  bounds`, POSITIVE when overflowing; scroll `offset` is the negative counterpart (clamped
+  `[-max, 0]`). Scrollbar thumbs and tests must use the positive magnitude.
 - **Worker:** 2.4a done. Session `f88dde48` reusable via `sessions_send`; no chunks queued.
 - **egui contingency scaffolding (owner ask, 2026-12-10):** what carries over to a pivot —
   `ngtm-core` (all data math, zero UI deps), `ngtm-platform` (all Win32 enumeration, zero UI deps),
@@ -106,17 +140,18 @@
 
 ## Next task (exact, in order)
 
-1. **2.4c UI-basics layer** (lead, per owner UX review 02:50 + docs/design-language.md):
-   sidebar/toolbar SVG icons (`gpui::svg()` data — verified feasible), group expand/collapse
-   carets, persistent toolbar (Run new task / End task / Efficiency mode buttons), app identity
-   icons (platform chunk: shell icon extraction + cache → worker), status glyphs. Sortable +
-   resizable columns LANDED (`<this commit>`): header-click sort (instant via unified
-   `resort_rows`), boundary-strip resize, drag-catcher overlay pattern.
+1. **2.4c UI-basics remaining** (lead, per owner UX review + docs/design-language.md):
+   sidebar/toolbar SVG icons (`gpui::svg()` data — verified feasible), persistent toolbar
+   (Run new task / End task / Efficiency mode buttons), app identity icons (platform chunk:
+   shell icon extraction + cache → worker session `f88dde48`), status glyphs. LANDED so far:
+   columns sort/resize/shift, interaction batch `95bee7a`, carets, virtualization, hover layer.
+   **Owner test pass pending on the running instance (pid 4324)** — hover smoothness and
+   grouping are visual/feel items he flagged.
 2. **2.4b Run new task** (lead): dialog + ShellExecuteEx/runas (on-demand UAC).
 3. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`.
-3. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
+4. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
    (commit `272356a`, tests `#[ignore]`d). Do NOT hand-lay-out blind (R3).
-4. No worker chunks queued; Phase 1 data is complete.
+5. No worker chunks queued; Phase 1 data is complete.
 
 ## Gotchas (learned this session)
 
