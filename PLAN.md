@@ -116,7 +116,7 @@ recorded here before moving on.
   double-click autofit, viewport refit, and the h-scrollbar fallback. Per-tab natural-order
   snapshots back the resorts; sorts survive page reloads; the drag catcher applies column/thumb
   drags to the active page. Processes keeps its inline copy and delegates its cycle to the
-  shared rule. Suite 174/7 green. — lead
+  shared rule. Suite 178/7 green. — lead
 
 ## Phase 3 — Polish & release
 

@@ -44,8 +44,8 @@
   + global hotkey) · `5ad2ccf` (docs 2.7a+2.7b) · `6dc348f` (2.7c title + ghost-free tray) ·
   `f1b2246` (docs 2.7c) · `049870c` (2.8 Services Restart) · `1c0be82` (hide-to-tray fix) ·
   `ee16ffa` (docs hide-to-tray) · **`c18a863`** (2.9 column machinery on all tabs — current).
-- **Builds/tests:** `cargo test --workspace` → **174 passed, 7 ignored** (19 core, 47 platform,
-  112 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
+- **Builds/tests:** `cargo test --workspace` → **178 passed, 7 ignored** (19 core, 47 platform,
+  116 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), `nt_matches_toolhelp_baseline` (AV-crashes on
   this harness — known), the real-launch smoke (`launch_smoke_direct_creates_process`;
   verified once at 2.4b), the live explorer icon check (verified once at `ce75e80`), the
