@@ -4,9 +4,9 @@
 
 - **Overnight session (owner asleep ~06:50 UTC, autonomy granted, ~6h window):** building
   toward the final vision solo; defer-not-block on anything owner-input; per-chunk commits.
-  Landed: **2.4b Run new task** (`1beb3d1`). Suite 104/3 green. In progress next: 2.4c UI
-  basics (SVG icons via `canvas`+`paint_path`, status glyphs), then 2.5 Performance page,
-  then app identity icons. Clean-exit mystery CLOSED by owner ("don't hunt").
+  Landed: **2.4b Run new task** (`1beb3d1`) + **2.4c pass 1 glyph icons** (`3da6035`).
+  Suite 107/3 green. In progress next: 2.5 Performance page (sparklines), then app identity
+  icons (HICON→PNG→`img()`). Clean-exit mystery CLOSED by owner ("don't hunt").
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -27,8 +27,8 @@
   below 10 MiB) · `b69ff89` (adaptive Mem precision — no false 0) · `29834ad`
   (NT bulk path primary — protected processes show real memory/CPU) · `0beb065` (docs) ·
   **`1beb3d1`** (2.4b Run new task — dialog + persistent toolbar; current).
-- **Builds/tests:** `cargo test --workspace` → **104 passed, 3 ignored** (19 core, 30 platform,
-  52 ui lib, 3 scroll_probe), zero warnings. The 3 ignored: the NT offset-discovery probe
+- **Builds/tests:** `cargo test --workspace` → **107 passed, 3 ignored** (19 core, 30 platform,
+  55 ui lib, 3 scroll_probe), zero warnings. The 3 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift) + the real-launch smoke (`launch_smoke_direct_
   creates_process`, run manually when a live check is wanted; verified once at 2.4b). Release bench (212 procs, NT bulk +
   EnumWindows): **tick p50 ~3.4 ms / p99 ~3.9 ms** (Toolhelp era was ~3.5–3.8 / ~3.9–4.2).
@@ -182,8 +182,9 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the current build** (NT bulk path `29834ad`, running as pid 2336):
-   hover fix +
+1. **Owner test pass on the current build** (overnight build: `3da6035`+ — NT bulk path plus
+   2.4b toolbar/dialog plus nav/toolbar glyph icons; a live instance is left running for the
+   owner): hover fix +
    tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
    names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
    friendly AND raw exe name; `9b3707b` truncates long labels), **double-click column
@@ -205,24 +206,30 @@
    clicking/moving screens while working). Do NOT re-investigate unless he raises it again.
    (The only crash artifacts today: the KNOWN `nt_matches_toolhelp_baseline` AV — test
    harness exe, morning diagnosis — plus yesterday's resize-era release dumps.) **App icons**
-   (companion ask) are the separate 2.4c platform chunk — queued to worker `f88dde48`, not yet
-   wired. Nav labels + section collapse still await confirmation.
+   (companion ask) are the separate 2.4c platform chunk — lead can do it solo (worker optional).
+   Nav labels + section collapse still await confirmation. **NEW overnight items:**
+   (g) toolbar buttons top-right — "Run new task" opens the dialog (type → Run launches and the
+   status bar reports the pid; blank → Run disabled-look; bad name → error line, dialog stays;
+   checkbox → UAC prompt; Esc/Cancel/outside-click dismiss); "End task" ends the selected row
+   (disabled-look without a selection); (h) sidebar nav glyphs (accent on the active section) +
+   toolbar icon+label buttons render cleanly at the default window size.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
    Rust 1.100. Owner data-refresh principle (2026-12-11): a refresh may only affect where its
    data is visible — the hover fix restores that separation for repaints.
 3. **2.4c UI-basics remaining** (lead, per owner UX review + docs/design-language.md):
-   sidebar/toolbar SVG icons (`gpui::svg()` data — verified feasible), persistent toolbar
-   (Run new task / End task / Efficiency mode buttons), **app identity icons** (platform chunk:
-   HICON extraction → RGBA → PNG cache → gpui `img()`; worker `f88dde48` — gpui `img()` takes a
-   file path via `ImageSource::Resource(Path)`, verified), status glyphs. **Owner naming rule for
-   the icon chunk (2026-12-11): when a row shows an icon, drop the file extension from the
-   displayed name** ("Google Chrome", not "GoogleChrome.exe") — applies to the exe-name fallback;
-   friendly FileDescription already has none. LANDED so far: columns sort/resize/shift +
-   double-click auto-fit `d22fb7c` + refit-on-resize `6061cd7`, interaction batch `95bee7a`,
-   carets, virtualization, hover layer, nav labels + collapsible sections `7201aee`, hover
-   repaint fix `29f2fec`.
+   **LANDED pass 1 (`3da6035`):** hand-drawn 16px glyph icons (`icons.rs`: canvas +
+   `paint_path` — gpui 0.3 has no `svg()`), nav glyphs (accent when active), toolbar
+   icon+label buttons; persistent toolbar (Run new task / End task) in the top bar's trailing
+   slot. **Deferred with rationale:** status glyphs (eco readback broken on 26100; no
+   suspended-state query). **Still open:** app identity icons (platform chunk: HICON
+   extraction → RGBA → PNG → gpui `img(ImageSource::Image(Arc<Image::from_bytes(...)))` —
+   verified the raw-bytes path; worker `f88dde48` optional, lead can do it), owner naming rule:
+   **with an icon, drop the file extension from the displayed name**. LANDED earlier: columns
+   sort/resize/shift + double-click auto-fit `d22fb7c` + refit-on-resize `6061cd7`, interaction
+   batch `95bee7a`, carets, virtualization, hover layer, nav labels + collapsible sections
+   `7201aee`, hover repaint fix `29f2fec`.
 4. **2.4b Run new task — LANDED `1beb3d1`** (dialog + ShellExecuteEx/runas on-demand UAC +
    persistent toolbar slot). Design decisions recorded in design-language.md §3 (toolbar lives
    in the top bar's trailing slot; Efficiency mode stays context-menu-only until the EcoQoS
