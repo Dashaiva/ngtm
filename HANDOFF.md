@@ -2,6 +2,14 @@
 
 ## Current state (2026-12-11)
 
+- **P1 LANDED (perf chunk 1/3, ~21:05 UTC):** friendly-name cache keyed (pid, create_time).
+  `ProcCounters.create_time: u64` added (NT record 0x20; Toolhelp via GetProcessTimes on the
+  already-open handle). Platform `FRIENDLY_BY_PID: HashMap<u32,(u64,Option<String>)>` +
+  `friendly_cached()` + per-tick prune; create_time 0 = unknown = never cache. Gate extended
+  with create_time agreement. Suite **221/0/7** (+1). Measured: snapshot 2.90 → 1.44 ms, --bench
+  tick p50 2.76 → 1.44 / p99 ~2.0 ms. Commit P1 (see git log). Next: P2 (private usage →
+  Details page), then P3 (sort_by_cached_key). Review doc: docs/telemetry-perf-review.md.
+
 - **Telemetry pipeline perf review DONE 20:49-21:10 UTC (owner ask: "full review ... come back
   with recommendations") — review doc: `docs/telemetry-perf-review.md`.** Measured stage costs
   (telprof scratch crate, 210 procs, p50): full tick ~3.4 ms = enumeration 2.8-2.9 ms (per-proc

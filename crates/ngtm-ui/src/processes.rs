@@ -6100,6 +6100,7 @@ mod details_page_tests {
                 write_bytes: 0,
                 working_set: 8 * 1024 * 1024,
                 private_bytes: 2 * 1024 * 1024,
+                create_time: 0,
                 visible: false,
             };
             let extras = ProcessDetails {

@@ -30,6 +30,10 @@ pub struct ProcCounters {
     pub working_set: u64,
     /// Private bytes in bytes.
     pub private_bytes: u64,
+    /// Process creation time in FILETIME ticks (100 ns since 1601-01-01), 0 when unknown
+    /// (protected processes, layout gaps). Identity guard: a pid that gets reused carries a
+    /// different creation time, so caches keyed (pid, create_time) stay exact (docs P1).
+    pub create_time: u64,
     /// True when the process owns at least one visible top-level window (the "Apps" grouping).
     pub visible: bool,
 }

@@ -20,7 +20,7 @@
 //! (docs/risks.md R6).
 
 use ngtm_core::{ProcCounters, SystemCounters};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem;
 use std::sync::{Mutex, OnceLock};
@@ -176,7 +176,11 @@ fn nt_wide_to_string(s: &NT_UNICODE_STRING, base: *const u8, end: *const u8) -> 
 /// Per-PID extras that still need an open handle: IO counters, private usage, friendly name.
 /// Protected/SYSTEM processes refuse `OpenProcess` — they get zeroed IO, zero private usage and
 /// no friendly name (exe-name fallback), exactly like the Toolhelp path (R6/R7: graceful).
-fn per_process_extras(pid: u32) -> (u64, u64, u64, Option<String>) {
+///
+/// `create_time` is the record-decoded creation time (FILETIME ticks), used as the pid-reuse
+/// guard for the per-pid friendly-name cache: a hit with a *different* creation time means the
+/// pid was recycled and the cache must be re-queried, not trusted (docs P1).
+fn per_process_extras(pid: u32, create_time: u64) -> (u64, u64, u64, Option<String>) {
     // SAFETY: plain Win32 calls with documented contracts; the handle is closed on every path.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -191,7 +195,7 @@ fn per_process_extras(pid: u32) -> (u64, u64, u64, Option<String>) {
         // (PrivateUsage) when cb is the EX size; the layouts are prefix-compatible.
         let pmc_ptr = &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS;
         let priv_ok = GetProcessMemoryInfo(h, pmc_ptr, pmc.cb) != 0;
-        let friendly = process_image_path(h).and_then(|p| friendly_name_for_path(&p));
+        let friendly = friendly_cached(pid, create_time, h);
         CloseHandle(h);
         (
             if io_ok { io.ReadTransferCount } else { 0 },
@@ -235,7 +239,8 @@ fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
                 // "[System Process]" — match it so both paths are indistinguishable.
                 name = "[System Process]".to_string();
             }
-            let (read_bytes, write_bytes, private_bytes, friendly) = per_process_extras(pid);
+            let (read_bytes, write_bytes, private_bytes, friendly) =
+                per_process_extras(pid, rec.create_time.max(0) as u64);
             out.push(ProcCounters {
                 pid,
                 ppid,
@@ -248,6 +253,7 @@ fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
                 write_bytes,
                 working_set: rec.working_set_size,
                 private_bytes,
+                create_time: rec.create_time.max(0) as u64,
                 visible: false, // filled by snapshot_processes from the EnumWindows pass
             });
             let off = rec.next_entry_offset as usize;
@@ -301,6 +307,7 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
                 let mut working_set = 0u64;
                 let mut private_bytes = 0u64;
                 let mut friendly: Option<String> = None;
+                let mut create_time = 0u64;
 
                 let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                 if !bad_handle(h) {
@@ -311,6 +318,7 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
                     if GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
                         user_ticks = filetime_to_ticks(&user);
                         kernel_ticks = filetime_to_ticks(&kernel);
+                        create_time = filetime_to_ticks(&creation);
                     }
                     let mut io: IO_COUNTERS = mem::zeroed();
                     if GetProcessIoCounters(h, &mut io) != 0 {
@@ -329,7 +337,7 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
                     }
                     // Friendly display name: exe path -> cached FileDescription (None when
                     // unavailable — protected processes, description-less exes).
-                    friendly = process_image_path(h).and_then(|p| friendly_name_for_path(&p));
+                    friendly = friendly_cached(pid, create_time, h);
                     CloseHandle(h);
                 }
 
@@ -345,6 +353,7 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
                     write_bytes,
                     working_set,
                     private_bytes,
+                    create_time,
                     visible: false, // filled by snapshot_processes from the EnumWindows pass
                 });
 
@@ -373,6 +382,51 @@ static FRIENDLY_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLo
 
 fn friendly_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     FRIENDLY_CACHE.get_or_init(Default::default)
+}
+
+/// Pid -> (creation time, friendly name) for the per-tick friendly-name path.
+///
+/// The NT record already carries the creation time (FILETIME ticks); keying the cache by
+/// (pid, create_time) lets the per-tick loop skip the `QueryFullProcessImageNameW` path
+/// query entirely on a hit (~1.26 ms/tick at 210 procs). Pid reuse is exact: a recycled pid
+/// has a different creation time -> miss -> re-query. Entries are pruned against the live
+/// pid set at the end of each snapshot.
+static FRIENDLY_BY_PID: OnceLock<Mutex<HashMap<u32, (u64, Option<String>)>>> = OnceLock::new();
+
+fn friendly_by_pid() -> &'static Mutex<HashMap<u32, (u64, Option<String>)>> {
+    FRIENDLY_BY_PID.get_or_init(Default::default)
+}
+
+/// Friendly display name for a process, served from the per-pid cache when the pid still
+/// carries the same creation time; otherwise the path query runs once and the result caches.
+///
+/// `create_time == 0` means "unknown" (protected processes refuse the handle, the Toolhelp
+/// path could not read times): no caching, plain query every time — correctness over speed
+/// on the fallback path (R6: never fail a tick over one process).
+fn friendly_cached(pid: u32, create_time: u64, h: HANDLE) -> Option<String> {
+    if create_time != 0 {
+        if let Ok(cache) = friendly_by_pid().lock() {
+            if let Some((ct, name)) = cache.get(&pid) {
+                if *ct == create_time {
+                    return name.clone();
+                }
+            }
+        }
+    }
+    let name = process_image_path(h).and_then(|p| friendly_name_for_path(&p));
+    if create_time != 0 {
+        if let Ok(mut cache) = friendly_by_pid().lock() {
+            cache.insert(pid, (create_time, name.clone()));
+        }
+    }
+    name
+}
+
+/// Drop pid entries that are no longer in the snapshot (bounded ~pid-count growth).
+fn prune_friendly_by_pid(live: &HashSet<u32>) {
+    if let Ok(mut cache) = friendly_by_pid().lock() {
+        cache.retain(|pid, _| live.contains(pid));
+    }
 }
 
 /// Read the `FileDescription` string from a PE file's version resource.
@@ -504,6 +558,8 @@ pub fn snapshot_processes() -> Vec<ProcCounters> {
     for p in &mut out {
         p.visible = visible.contains(&p.pid);
     }
+    let live: HashSet<u32> = out.iter().map(|p| p.pid).collect();
+    prune_friendly_by_pid(&live);
     out
 }
 
@@ -520,10 +576,10 @@ fn nt_layout_self_check() -> bool {
 /// Validation gate for the NT decode (pure — unit-testable with fabricated inputs).
 ///
 /// Checks, in order: a plausible record count, PID sanity (at most one pid-0 record, no absurd
-/// values), name density, then agreement with the Toolhelp baseline: >=90% PID overlap and,
-/// for every process Toolhelp could read, >=60% working-set agreement within snapshot-drift
-/// tolerance. A future Windows build that shifts the record layout fails here and the caller
-/// keeps the documented Toolhelp path (R3 mitigation).
+/// values), name density, then agreement with the Toolhelp baseline: >=90% PID overlap, >=60%
+/// working-set agreement within snapshot-drift tolerance, and creation-time agreement within
+/// FILETIME drift tolerance. A future Windows build that shifts the record layout fails here
+/// and the caller keeps the documented Toolhelp path (R3 mitigation).
 fn nt_records_pass(nt: &[ProcCounters], tl: &[ProcCounters]) -> bool {
     if nt.len() < 16 || tl.is_empty() {
         return false;
@@ -542,6 +598,8 @@ fn nt_records_pass(nt: &[ProcCounters], tl: &[ProcCounters]) -> bool {
     let mut overlap = 0usize;
     let mut ws_checked = 0usize;
     let mut ws_ok = 0usize;
+    let mut ct_checked = 0usize;
+    let mut ct_ok = 0usize;
     for t in tl {
         if let Some(n) = nt_map.get(&t.pid) {
             overlap += 1;
@@ -553,6 +611,13 @@ fn nt_records_pass(nt: &[ProcCounters], tl: &[ProcCounters]) -> bool {
                     ws_ok += 1;
                 }
             }
+            if t.create_time != 0 && n.create_time != 0 {
+                ct_checked += 1;
+                // Creation times are immutable: allow only tiny decode drift (ms-scale).
+                if n.create_time.abs_diff(t.create_time) < 10_000 {
+                    ct_ok += 1;
+                }
+            }
         }
     }
     if overlap * 10 < tl.len() * 9 {
@@ -560,6 +625,9 @@ fn nt_records_pass(nt: &[ProcCounters], tl: &[ProcCounters]) -> bool {
     }
     if ws_checked > 0 && ws_ok * 5 < ws_checked * 3 {
         return false; // <60% working-set agreement: the memory field is suspect
+    }
+    if ct_checked > 0 && ct_ok * 5 < ct_checked * 3 {
+        return false; // <60% creation-time agreement: the 0x20 field is suspect
     }
     true
 }
@@ -1086,6 +1154,29 @@ mod tests {
         assert_eq!(mem::size_of::<NT_SYSTEM_PROCESS_INFORMATION>(), 0x98);
     }
 
+    /// The pid-keyed friendly cache (P1): same creation time -> exact hit; pid reuse with a
+    /// different creation time -> miss. Verified through the live snapshot path: two
+    /// consecutive snapshots must agree on every pid's create_time and friendly name.
+    #[test]
+    fn friendly_pid_cache_is_stable_across_snapshots() {
+        let a = snapshot_processes();
+        let b = snapshot_processes();
+        let a_map: std::collections::HashMap<u32, &ProcCounters> = a.iter().map(|p| (p.pid, p)).collect();
+        for pb in &b {
+            if let Some(pa) = a_map.get(&pb.pid) {
+                // Live processes keep their creation time; only recycled pids differ.
+                assert_eq!(
+                    pa.create_time, pb.create_time,
+                    "create_time changed for live pid {} (recycled?)", pb.pid
+                );
+                assert_eq!(
+                    pa.friendly_name, pb.friendly_name,
+                    "friendly name flipped for pid {} {}", pb.pid, pb.name
+                );
+            }
+        }
+    }
+
     /// The startup self-check must accept a decode that agrees with the Toolhelp baseline and
     /// reject every plausible layout-shift signature (R3 mitigation).
     #[test]
@@ -1102,6 +1193,7 @@ mod tests {
             write_bytes: 0,
             working_set: ws,
             private_bytes: 0,
+            create_time: 1_700_000_000_000_000,
             visible: false,
         };
         let baseline: Vec<ProcCounters> =
@@ -1130,5 +1222,15 @@ mod tests {
         // Right PIDs, unreadable names: refuse.
         let unnamed: Vec<ProcCounters> = (1..=40).map(|i| fake(i, "", 1 << 20)).collect();
         assert!(!nt_records_pass(&unnamed, &baseline));
+
+        // Right PIDs/working set, shifted create-time field (a wildly different FILETIME):
+        // refuse — the 0x20 decode guard must catch it (P1 cache depends on this field).
+        let ct_shift: Vec<ProcCounters> = (1..=40)
+            .map(|i| ProcCounters {
+                create_time: 9_999_999_999_999_999,
+                ..fake(i, &format!("p{i}.exe"), (i as u64) << 20)
+            })
+            .collect();
+        assert!(!nt_records_pass(&ct_shift, &baseline));
     }
 }

@@ -203,6 +203,7 @@ mod tests {
             write_bytes: 0,
             working_set: 10 * 1024 * 1024,
             private_bytes: 4 * 1024 * 1024,
+            create_time: 0,
             visible: false,
         }
     }
