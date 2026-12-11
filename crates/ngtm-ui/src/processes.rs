@@ -810,10 +810,15 @@ impl ProcessesView {
         } else {
             inner = inner.child(div().w(px(CARET_W)).flex_shrink_0());
         }
-        // Name cell (fixed width; members indent inside it).
+        // Name cell (fixed width; members indent inside it). Friendly names run longer than
+        // exe names ("Windows Command Processor" vs "cmd.exe"), so clamp to one line with an
+        // ellipsis — otherwise a long label overflows into the PID column or wraps and breaks
+        // the fixed row height at narrow widths. (Leaf-cell clip; the row itself stays
+        // overflow-free so scroll content_size is unaffected.)
         let mut name_cell = div()
             .w(px(self.col_w[0]))
             .flex_shrink_0()
+            .truncate()
             .text_size(px(tokens::type_scale::BODY))
             .text_color(rgb(theme.text));
         if indent_extra > 0.0 {
