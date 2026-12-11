@@ -11,10 +11,11 @@
   `25975f1` (1.4b sampler) · `a8ff6b4` (docs) · `13dd68a` (1.5c sessions, worker) · `db924e2`
   (docs) · `d380007` (2.1 bootstrap + footprint gate) · `6016302` (2.2a tokens) · `ad34c95`
   (scrollbar) · `b21b307` (sortable/resizable columns) · `23d0565` (docs) · `95bee7a`
-  (TM-style grouping + owner interaction batch) · `7dbbcf0` (docs) · **`7201aee`**
-  (nav labels + collapsible sections — current).
-- **Builds/tests:** `cargo test --workspace` → **59 passed, 2 ignored** (18 core, 21 platform,
-  17 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
+  (TM-style grouping + owner interaction batch) · `7dbbcf0` (docs) · `7201aee`
+  (nav labels + collapsible sections) · `da9b00f` (docs) · **`29f2fec`**
+  (hover repaint immediate — id fix; current).
+- **Builds/tests:** `cargo test --workspace` → **63 passed, 2 ignored** (18 core, 21 platform,
+  21 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
   EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session lookups are on-demand
   (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in 1.5c review). The NT bulk path
   (1.1b) that would cut this is **blocked** on a build-26100-verified struct (R3); Toolhelp is
@@ -44,6 +45,25 @@
     `InteractiveElement::on_mouse_down(MouseButton::Left, listener)` (fluent, consumes self).
   - `on_key_down`/`track_focus`/`hover`/`id` are on `InteractiveElement`; style methods
     (`bg`, `text_size`, `overflow_y_scroll`...) on `Styled`. `prelude::*` covers all + `Render`.
+  - **`.id()` CHANGES THE TYPE: `Div` → `Stateful<Div>`** (functions returning `gpui::Div`
+    must widen to `gpui::Stateful<gpui::Div>`; fluent chains still work — `Stateful<E>` impls
+    `Styled` + `InteractiveElement`).
+  - **HOVER INVALIDATION REQUIRES AN ELEMENT ID (root-caused `29f2fec`):** gpui 0.3 only
+    allocates element state for id-bearing elements. An id-less `div().hover(...)` registers
+    the hover listener but `hover_state == None` → hover transitions never `cx.notify` → the
+    window stays clean → the highlight only paints at the next frame some OTHER source demands
+    (looked like "1–2 s refresh lag"). Wheel scroll looked fine because its listener notifies
+    unconditionally on offset change. **Rule: every interactive div gets an explicit unique
+    `.id(...)`** (rows use `("row", pid)` — sibling ids must be distinct or element state
+    collides). Verified headlessly: `hover_repaint_tests` in processes.rs (cfg(test) render
+    counter + `simulate_mouse_move` sweep; the harness does NOT register the frame pump, so a
+    repaint can only come from the interaction itself).
+  - **Production frame loop on Windows (verified gpui_platform_windows src):** the vsync thread
+    re-invalidates every window each vsync → WM_PAINT → `request_frame` callback; gpui draws
+    when `invalidator.is_dirty()`. `PlatformWindow::schedule_frame` is a no-op default and
+    `frame_waker()` returns `None` on Windows — `on_next_frame` rides the vsync invalidation,
+    it does not create its own frame source. Implication: any invalidation paints within one
+    vsync (~16 ms); interaction repaints are vsync-bound, not sampler-bound.
   - **`App::spawn` needs unstable `AsyncFnOnce` (async closures) — unusable from stable Rust.**
     (2026-12-11: possibly stale — `async_fn_in_trait` stabilized in Rust 1.85 and we're on 1.100;
     re-verify empirically before planning an async pump replacement.)
@@ -143,27 +163,28 @@
 
 ## Next task (exact, in order)
 
-1. **Hover-lag — owner top complaint (2026-12-11), UNRESOLVED.** gpui source dive says the
-   mechanism is sound: mouse-move → div hover listener (`paint_mouse_listeners`, div.rs:2967) →
-   `cx.notify(current_view)` → `App::notify` invalidates the tracked window → draw next vsync —
-   independent of the sampler. Wash is perceptible (0x2A2A31 on sheet 0x1F1F24). The drag-catcher
-   overlay renders ONLY during an active drag, so it does not intercept hover. **Could not
-   reproduce on a live desktop — no computer-capable node paired.** If the owner still feels lag
-   on pid 9208: (a) live-debug together, or (b) replace the `on_next_frame` busy pump with an
-   event-driven sampler wake (values-aligned: "Async", "~0% idle CPU") — risky (data path), needs
-   live testing. Before (b): re-verify `App::spawn`/`AsyncFnOnce` on stable Rust 1.100.
-2. **2.4c UI-basics remaining** (lead, per owner UX review + docs/design-language.md):
+1. **Owner test pass on pid 17872** (fixed build, relaunched 2026-12-11 ~05:00 UTC): hover
+   highlight now tracks the cursor immediately (id fix `29f2fec` — see GPUI API map), nav
+   labels render, Apps/Background sections collapse on header click. Hover lag was owner's top
+   complaint across two rounds; it is ROOT-CAUSED and FIXED, headlessly verified (4 regression
+   tests in `hover_repaint_tests`). If lag persists on his machine, suspect the vsync/frame
+   path next, not the notify path.
+2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
+   vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
+   match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
+   Rust 1.100. Owner data-refresh principle (2026-12-11): a refresh may only affect where its
+   data is visible — the hover fix restores that separation for repaints.
+3. **2.4c UI-basics remaining** (lead, per owner UX review + docs/design-language.md):
    sidebar/toolbar SVG icons (`gpui::svg()` data — verified feasible), persistent toolbar
    (Run new task / End task / Efficiency mode buttons), app identity icons (platform chunk:
    shell icon extraction + cache → worker session `f88dde48`), status glyphs. LANDED so far:
    columns sort/resize/shift, interaction batch `95bee7a`, carets, virtualization, hover layer,
-   nav labels + collapsible sections `7201aee`. **Owner test pass on the running instance
-   (pid 9208)** — nav text and section collapse are his flags; hover smoothness is item 1.
-3. **2.4b Run new task** (lead): dialog + ShellExecuteEx/runas (on-demand UAC).
-4. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`.
-5. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
+   nav labels + collapsible sections `7201aee`, hover repaint fix `29f2fec`.
+4. **2.4b Run new task** (lead): dialog + ShellExecuteEx/runas (on-demand UAC).
+5. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`.
+6. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
    (commit `272356a`, tests `#[ignore]`d). Do NOT hand-lay-out blind (R3).
-6. No worker chunks queued; Phase 1 data is complete.
+7. No worker chunks queued; Phase 1 data is complete.
 
 ## Gotchas (learned this session)
 
