@@ -9,15 +9,16 @@
   page** (`d75b29a`) + **2.6b Services page** (`754d6c2`) + **2.6c Details page** (`0659ad6`) +
   **2.7a Users page** (`0956f5e`) + **2.7b tray + global hotkey** (`663d860`) + **2.7c title
   + ghost-free tray retirement** (`6dc348f`) + **2.8 Services Restart** (`049870c`) +
-  **hide-to-tray fix** (`1c0be82`) + **2.9 column machinery on all tabs** (`c18a863`). Suite
-  174/7 green. **Phase 2 UI pages complete + summonable.** Clean-exit
+  **hide-to-tray fix** (`1c0be82`) + **2.9 column machinery on all tabs** (`c18a863`) +
+  **visible scrollbars on every page + scroll-extent fix** (`3ca9d8e`). Suite
+  180/7 green. **Phase 2 UI pages complete + summonable.** Clean-exit
   mystery CLOSED by owner ("don't hunt") — operational note: owner-delivered instances must be
   launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
   reaped when the session ends (verified: detached instance survives, session children vanish
-  clean — no crash artifacts either way). **Current instance: pid 7456** (2.9 build `c18a863`,
-  detached schtasks launch, WS 71.2 MB, 70 threads, 0 stderr bytes, window title "NGTM" verified
-  via MainWindowTitle). Predecessor 1556 (hide-to-tray build) exited clean before this build —
-  the owner closed it; the hide-to-tray fix (`1c0be82`) is what makes X-close a hide.
+  clean — no crash artifacts either way). **Current instance: pid 15080** (scrollbar build
+  `3ca9d8e`, detached schtasks launch, WS 76.5 MB, 70 threads, 0 stderr bytes, window title
+  "NGTM" verified via MainWindowTitle). Predecessor 7456 (2.9 build) was already closed when
+  this build landed.
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -43,9 +44,11 @@
   **`0659ad6`** (2.6c Details page) · **`0956f5e`** (2.7a Users page) · `663d860` (2.7b tray
   + global hotkey) · `5ad2ccf` (docs 2.7a+2.7b) · `6dc348f` (2.7c title + ghost-free tray) ·
   `f1b2246` (docs 2.7c) · `049870c` (2.8 Services Restart) · `1c0be82` (hide-to-tray fix) ·
-  `ee16ffa` (docs hide-to-tray) · **`c18a863`** (2.9 column machinery on all tabs — current).
-- **Builds/tests:** `cargo test --workspace` → **178 passed, 7 ignored** (19 core, 47 platform,
-  116 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
+  `ee16ffa` (docs hide-to-tray) · `c18a863` (2.9 column machinery on all tabs) · `8094971`
+  (test: render-level 2.9 coverage) · `4329bc5` (docs suite counts) · **`3ca9d8e`** (visible
+  scrollbars on every page + scroll-extent fix — current).
+- **Builds/tests:** `cargo test --workspace` → **180 passed, 7 ignored** (19 core, 47 platform,
+  118 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), `nt_matches_toolhelp_baseline` (AV-crashes on
   this harness — known), the real-launch smoke (`launch_smoke_direct_creates_process`;
   verified once at 2.4b), the live explorer icon check (verified once at `ce75e80`), the
@@ -214,6 +217,19 @@
 - **gpui scroll conventions (verified div.rs:2587-2604):** `max_offset = content_size -
   bounds`, POSITIVE when overflowing; scroll `offset` is the negative counterpart (clamped
   `[-max, 0]`). Scrollbar thumbs and tests must use the positive magnitude.
+- **Visible scrollbars on every page (owner report 2026-12-11, fixed `3ca9d8e`) — three
+  findings:** (1) gpui 0.3's `overflow_y_scroll` gives wheel scrolling but draws **NO visible
+  scrollbar** — every scrollable page now renders the custom 12px bar via
+  `scrollbar_for(theme, page, cx)` and tracks its own `ScrollHandle` (perf/startup/services/
+  details/users_scroll); the drag catcher dispatches vertical thumb drags by `active_page`
+  (same pattern as the h-thumb). (2) The tabular pages' `page_col` lacked `flex_1 + min_h(0)`
+  — as an auto-height flex item it grew to full rows height, the scroll div never shrank,
+  `max_offset` stayed 0, and **wheel scrolling was dead there too** (owner only noticed the
+  missing bar). Constraint chain now mirrors the Processes list. (3) **The scroll element and
+  its tracked handle SHARE the offset `Rc`**, and every paint clamps it to `[-scroll_max, 0]`
+  — a page whose content fits clamps any externally-set offset straight back to 0 (correct
+  real-app behavior: no scroll range). Headless thumb-drag tests MUST inject overflowing
+  content first; a fitting page silently eats the offset.
 - **Worker:** 2.4a done. Session `f88dde48` reusable via `sessions_send`; no chunks queued.
 - **egui contingency scaffolding (owner ask, 2026-12-10):** what carries over to a pivot —
   `ngtm-core` (all data math, zero UI deps), `ngtm-platform` (all Win32 enumeration, zero UI deps),
@@ -294,9 +310,14 @@
    drag the 7px boundary strips to resize (the columns right of them shift over), double-click
    a strip to auto-fit that column to its widest content, resize the window and the flexible
    column absorbs the change (the fixed columns only squeeze when the flexible one bottoms
-   out). Owner pass: sort each tab's headers through all three states, drag-resize +
-   double-click autofit on each tab, shrink the window below the minimums and confirm the
-   horizontal scrollbar appears and scrolls.
+   out). **Owner response 2026-12-11 15:33: "the rest looks good" — but "the performance,
+   startup, details and services tabs don't have scroll bars."** Fixed same hour (`3ca9d8e`):
+   every scrollable page now has the same slim visible scrollbar as Processes, and the deeper
+   scroll-extent bug is gone (those tabs' wheel scrolling was dead too — see the GPUI notes).
+   **NEW (q) owner pass on the scrollbar build (`3ca9d8e`):** each tab that overflows shows the
+   slim scrollbar on the right; wheel + thumb drag work on Performance / Startup / Services /
+   Details / Users (thumb drag follows the pointer, clamps at the ends); the Performance cards
+   scroll when they're taller than the window; tabs whose content fits show no thumb.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable

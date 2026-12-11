@@ -117,6 +117,17 @@ recorded here before moving on.
   snapshots back the resorts; sorts survive page reloads; the drag catcher applies column/thumb
   drags to the active page. Processes keeps its inline copy and delegates its cycle to the
   shared rule. Suite 178/7 green. — lead
+- ✅ **2.9b** Visible scrollbars on **every page** + scroll-extent fix **LANDED** (`3ca9d8e`):
+  owner report "the performance, startup, details and services tabs don't have scroll bars, the
+  rest looks good." Root cause was two-layer: gpui 0.3's `overflow_y_scroll` draws no visible
+  bar (only Processes had the custom one), AND the tabular pages' `page_col` lacked the
+  `flex_1 + min_h(0)` constraint chain, so their scroll divs never shrank — `max_offset` stayed
+  0 and wheel scrolling was dead there too. Fix: per-page `ScrollHandle`s + the custom slim bar
+  on all five scrollable pages (`scrollbar_for` dispatch by page), catcher dispatches vertical
+  thumb drags by active page, constraint chain mirrored from the Processes list. New gpui
+  finding recorded in HANDOFF: the scroll element and its handle SHARE the offset `Rc` and every
+  paint clamps it to `[-scroll_max, 0]` — fitting pages eat external offsets (headless thumb
+  tests must inject overflow). Suite 180/7 green (+2 render tests). — lead
 
 ## Phase 3 — Polish & release
 
@@ -145,9 +156,11 @@ icon, drop the file extension from the displayed name**). Overnight 2026-12-11 (
 autonomy granted): done tonight — 2.4b, 2.4c pass 1, 2.5, app identity icons, 2.6a Startup,
 2.6b Services, 2.6c Details, **2.7a Users, 2.7b tray + global hotkey**, hide-to-tray fix
 (`1c0be82`), **2.9 column machinery on all tabs** (`c18a863` — Startup/Services/Users behave
-exactly like the Processes list: sort cycle, drag resize, autofit, refit). **Phase 2 UI pages
-complete + summonable** — next: owner feedback on the 2.6/2.7/2.9 pages, then Phase 3 polish
-(themes, keyboard-first, installer).
+exactly like the Processes list: sort cycle, drag resize, autofit, refit), **2.9b visible
+scrollbars on every page + scroll-extent fix** (`3ca9d8e` — owner reported the four non-
+Processes tabs had no scrollbars; fixed the missing bar AND the dead wheel-scroll extent).
+**Phase 2 UI pages complete + summonable** — next: owner feedback on the scrollbar build
+(`3ca9d8e`, instance pid 15080), then Phase 3 polish (themes, keyboard-first, installer).
 
 ## Worker log (running)
 
