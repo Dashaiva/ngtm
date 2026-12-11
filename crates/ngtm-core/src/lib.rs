@@ -218,12 +218,21 @@ pub struct TreeRow<'a> {
     pub depth: usize,
 }
 
-/// Processes split the way Task Manager does: **Apps** (own a visible window, shown as a tree)
-/// and **Background** (everything else, flat, sorted by name).
+/// Processes split the way Task Manager does: **Apps** — one entry per visible-window process
+/// (the app "root"), each carrying its descendant group — and **Background** (everything else:
+/// no visible window and no visible-window ancestor, flat, sorted by name).
 #[derive(Debug)]
 pub struct ProcessGroups<'a> {
-    pub apps: Vec<TreeRow<'a>>,
+    pub apps: Vec<AppGroup<'a>>,
     pub background: Vec<&'a ProcCounters>,
+}
+
+/// One app: the window-owning root plus its process group.
+#[derive(Debug)]
+pub struct AppGroup<'a> {
+    pub root: &'a ProcCounters,
+    /// Tree order, root first; `depth` is relative to the root (0).
+    pub members: Vec<TreeRow<'a>>,
 }
 
 /// Depth-first flattening over a subset of `procs`, restricted to the given indices.
@@ -324,18 +333,77 @@ pub fn process_tree(procs: &[ProcCounters]) -> Vec<TreeRow<'_>> {
         .collect()
 }
 
-/// Split processes into Apps (visible-window, tree-flattened among themselves) and
-/// Background (flat, name-sorted). An app whose parent is a background process becomes an
-/// app-tree root — matching Task Manager's Processes tab.
+/// Parent-chain walk cap: a cycle must never hang or fail a tick (R6).
+const ANCESTOR_WALK_CAP: usize = 64;
+
+/// Split processes into Apps (one group per visible-window root, descendants nested — a
+/// visible-window child of a visible parent is its *own* root, Task-Manager style) and
+/// Background (flat, name-sorted). A process joins the group of its nearest visible-window
+/// ancestor; processes with none are background.
 pub fn group_processes(procs: &[ProcCounters]) -> ProcessGroups<'_> {
-    let apps_idx: Vec<usize> =
-        procs.iter().enumerate().filter(|(_, p)| p.visible).map(|(i, _)| i).collect();
-    let apps = tree_over_subset(procs, &apps_idx)
-        .into_iter()
-        .map(|(i, depth)| TreeRow { proc: &procs[i], depth })
-        .collect();
-    let mut background: Vec<&ProcCounters> =
-        procs.iter().filter(|p| !p.visible).collect();
+    let mut by_pid: HashMap<u32, usize> = HashMap::with_capacity(procs.len());
+    for (i, p) in procs.iter().enumerate() {
+        by_pid.entry(p.pid).or_insert(i);
+    }
+    // Nearest visible-window ancestor, inclusive of `start`; None when the chain leaves the
+    // process table or cycles past the cap.
+    let nearest_visible = |start: usize| -> Option<usize> {
+        let mut cur = start;
+        for _ in 0..ANCESTOR_WALK_CAP {
+            if procs[cur].visible {
+                return Some(cur);
+            }
+            let ppid = procs[cur].ppid;
+            if ppid == procs[cur].pid {
+                return None;
+            }
+            match by_pid.get(&ppid) {
+                Some(&next) => cur = next,
+                None => return None,
+            }
+        }
+        None
+    };
+
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut background: Vec<&ProcCounters> = Vec::new();
+    for i in 0..procs.len() {
+        match nearest_visible(i) {
+            Some(r) => groups.entry(r).or_default().push(i),
+            None => background.push(&procs[i]),
+        }
+    }
+
+    let mut roots: Vec<usize> = groups.keys().copied().collect();
+    roots.sort_by(|&a, &b| {
+        procs[a]
+            .name
+            .to_lowercase()
+            .cmp(&procs[b].name.to_lowercase())
+            .then(procs[a].pid.cmp(&procs[b].pid))
+    });
+    let mut apps = Vec::with_capacity(roots.len());
+    for r in roots {
+        let members = groups.remove(&r).unwrap_or_default();
+        let tree = tree_over_subset(procs, &members);
+        // Cycle edge: the walk may seed a non-root member first; rebase depths on the actual
+        // root so the root is always depth 0 and nothing goes negative.
+        let root_depth = tree
+            .iter()
+            .find(|(i, _)| procs[*i].pid == procs[r].pid)
+            .map(|(_, d)| *d)
+            .unwrap_or(0);
+        apps.push(AppGroup {
+            root: &procs[r],
+            members: tree
+                .into_iter()
+                .map(|(i, d)| TreeRow {
+                    proc: &procs[i],
+                    depth: d.saturating_sub(root_depth),
+                })
+                .collect(),
+        });
+    }
     background.sort_by(|a, b| {
         a.name
             .to_lowercase()
@@ -392,11 +460,63 @@ mod tests {
             proc(3, 0, "svc.exe", false),
         ];
         let g = group_processes(&procs);
+        // Two window-owning processes = two app groups (a visible child of a visible parent
+        // is its own root, Task-Manager style — not nested under the parent).
         assert_eq!(g.apps.len(), 2);
         assert_eq!(g.background.len(), 1);
         assert_eq!(g.background[0].name, "svc.exe");
-        // The visible child's parent is visible too, so it nests at depth 1.
-        assert_eq!(g.apps[1].depth, 1);
+        assert!(g.apps.iter().all(|a| a.members.len() == 1));
+        // Roots are name-sorted ('-' sorts before '.').
+        assert_eq!(g.apps[0].root.name, "app-child.exe");
+        assert_eq!(g.apps[1].root.name, "app.exe");
+    }
+
+    #[test]
+    fn grouping_nests_hidden_descendants_under_visible_ancestor() {
+        // shell root with a hidden helper chain; a visible tool child becomes its OWN root
+        // with its hidden child; nothing lands in background.
+        let procs = vec![
+            proc(1, 0, "shell.exe", true),
+            proc(2, 1, "helper.exe", false),
+            proc(3, 2, "deep.exe", false),
+            proc(4, 1, "tool.exe", true),
+            proc(5, 4, "tool-child.exe", false),
+        ];
+        let g = group_processes(&procs);
+        assert_eq!(g.apps.len(), 2, "shell + tool roots");
+        let shell = g.apps.iter().find(|a| a.root.name == "shell.exe").unwrap();
+        assert_eq!(shell.members.len(), 3, "shell + helper + deep");
+        assert_eq!(shell.members[0].depth, 0);
+        assert_eq!(shell.members[1].depth, 1);
+        assert_eq!(shell.members[2].depth, 2);
+        let tool = g.apps.iter().find(|a| a.root.name == "tool.exe").unwrap();
+        assert_eq!(tool.members.len(), 2);
+        assert_eq!(tool.members[1].proc.name, "tool-child.exe");
+        assert!(g.background.is_empty());
+    }
+
+    #[test]
+    fn grouping_cycle_is_safe() {
+        // a (visible) <-> b (hidden): b joins a's group; nothing hangs, nothing drops.
+        let procs = vec![
+            proc(10, 11, "a.exe", true),
+            proc(11, 10, "b.exe", false),
+        ];
+        let g = group_processes(&procs);
+        assert_eq!(g.apps.len(), 1);
+        assert_eq!(g.apps[0].members.len(), 2);
+        assert!(g.background.is_empty());
+    }
+
+    #[test]
+    fn grouping_orphans_without_visible_ancestor_are_background() {
+        let procs = vec![
+            proc(1, 2, "svc.exe", false),
+            proc(2, 3, "services.exe", false),
+        ];
+        let g = group_processes(&procs);
+        assert!(g.apps.is_empty());
+        assert_eq!(g.background.len(), 2);
     }
 
     #[test]

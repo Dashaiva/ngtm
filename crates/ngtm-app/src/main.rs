@@ -193,23 +193,31 @@ fn claim_single_instance() -> bool {
     last != ERROR_ALREADY_EXISTS // first instance iff the mutex was newly created
 }
 
-/// Tree view: Apps (visible-window processes, nested) then Background processes (flat).
+/// Tree view: Apps (one group per visible-window root, members nested) then Background
+/// processes (flat).
 fn tree() {
     let snap = snapshot_processes();
     let g = group_processes(&snap);
 
-    let apps_mem: f64 = g.apps.iter().map(|r| r.proc.mem_mib()).sum();
+    let apps_mem: f64 = g
+        .apps
+        .iter()
+        .flat_map(|a| a.members.iter())
+        .map(|r| r.proc.mem_mib())
+        .sum();
     let bg_mem: f64 = g.background.iter().map(|p| p.mem_mib()).sum();
 
     println!("== Apps ({}) ==", g.apps.len());
-    for row in &g.apps {
-        let indent = "  ".repeat(row.depth);
-        println!(
-            "{indent}{} {} {:>8.1}M",
-            truncate(&row.proc.name, 44),
-            row.proc.pid,
-            row.proc.mem_mib()
-        );
+    for group in &g.apps {
+        for row in &group.members {
+            let indent = "  ".repeat(row.depth);
+            println!(
+                "{indent}{} {} {:>8.1}M",
+                truncate(&row.proc.name, 44),
+                row.proc.pid,
+                row.proc.mem_mib()
+            );
+        }
     }
     println!("   subtotal {apps_mem:.0} MiB");
 

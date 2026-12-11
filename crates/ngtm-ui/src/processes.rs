@@ -1,8 +1,19 @@
-//! Processes page (chunk 2.3): the default NGTM view — Apps/Background process list fed by the
-//! background sampler, with search-as-you-type, row selection, and the chrome from [`crate::widgets`].
+//! Processes page (chunk 2.3 + 2.4c interaction layer): the default NGTM view — TM-style
+//! app-grouped process list fed by the background sampler, with search-as-you-type, row
+//! selection, three-state column sorting, shift-style column resizing, row virtualization,
+//! and the chrome from [`crate::widgets`].
 //!
-//! Data flow: `Sampler` thread → frame channel → `cx.spawn` task → `apply_frame` on the entity →
-//! `cx.notify()` repaint. CPU% is differenced against the previous frame (core `cpu_pct`).
+//! Data flow: `Sampler` thread → frame channel → frame pump (`schedule_frame_pump`) →
+//! `apply_frame` on the entity → `cx.notify()` repaint. CPU% is differenced against the
+//! previous frame (core `cpu_pct`).
+//!
+//! Interaction rules (owner audit 2026-12-11, design-language.md §5):
+//! - Sorting cycles **up → down → default** per column; the caret marks the active state.
+//! - A boundary drag resizes the column to its left and **shifts** the columns right of it
+//!   (they are pulled over); overflow past the viewport engages the horizontal scrollbar.
+//! - Hover feedback must never wait on data: rows are virtualized (~viewport-sized repaints)
+//!   so interaction frames stay cheap and independent of the ~1 Hz sampler.
+//! - Apps group per visible-window root (caret + count, aggregated CPU/Mem); Background is flat.
 
 use gpui::{
     div, point, prelude::*, App, FocusHandle, InteractiveElement, KeyDownEvent, MouseButton,
@@ -12,7 +23,7 @@ use ngtm_core::{cpu_pct, group_processes, ProcCounters};
 use ngtm_platform::{
     set_efficiency_mode, terminate_process, efficiency_mode, SampleFrame, Sampler, TerminateOutcome,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::tokens::{self, Theme};
 use crate::widgets;
@@ -22,19 +33,30 @@ use crate::widgets;
 struct Row {
     kind: RowKind,
     pid: u32,
+    /// 0 for roots/headers; ≥1 for app members (relative to the root).
     depth: usize,
     name: String,
+    /// AppRoot rows carry the **aggregated** CPU/Mem of the whole group.
     cpu: f64,
     mem_mib: f64,
-    count: usize, // group headers only
-    is_app: bool, // true for rows inside the Apps group (tree-aware End task)
+    /// AppRoot: group size (root included). Group headers: block count.
+    count: usize,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum RowKind {
     AppsHeader,
+    AppRoot,
+    AppMember,
     BackgroundHeader,
     Proc,
+}
+
+impl RowKind {
+    /// Apps-block rows end tasks tree-aware (TM semantics).
+    fn is_app(self) -> bool {
+        matches!(self, RowKind::AppRoot | RowKind::AppMember)
+    }
 }
 
 pub struct ProcessesView {
@@ -45,25 +67,34 @@ pub struct ProcessesView {
     query: String,
     selected: Option<u32>,
     rows: Vec<Row>,
+    /// Display order before sorting, rebuilt by every sampler frame.
+    natural: Vec<Row>,
     prev: Option<Vec<ProcCounters>>,
-    counts: (usize, usize, usize), // total, apps, background
+    counts: (usize, usize, usize), // total, app groups, background
     tick_ms: u64,
     num_cpus: usize,
     /// Shared with the list's `track_scroll`: read for scrollbar geometry, written for thumb
     /// drags. gpui's wheel listener and the thumb drag mutate the same offset state.
     scroll_handle: ScrollHandle,
-    /// Active thumb drag (mouse down on the thumb until mouse up anywhere).
+    /// Active vertical thumb drag (mouse down on the thumb until mouse up anywhere).
     thumb_drag: Option<ThumbDrag>,
+    /// Active horizontal thumb drag.
+    h_thumb_drag: Option<ThumbDrag>,
+    /// Horizontal scroll offset of the column strip (0 while columns fit the viewport).
+    scroll_x: f32,
     /// Open context menu (right-click on a row), if any.
     menu: Option<MenuState>,
     /// Transient status-bar message (e.g. access denied on End task).
     status_msg: Option<String>,
-    /// Current sort spec (default: Name ascending).
-    sort: SortSpec,
-    /// Resizable column widths [PID, CPU, Mem]; Name flexes to the remainder.
-    col_w: [f32; 3],
+    /// Sort state: `None` = default (natural) order.
+    sort: Option<SortSpec>,
+    /// Column widths [Name, PID, CPU, Mem]. Name initializes from the viewport on first
+    /// render (`0` sentinel); the others keep user widths across resizes.
+    col_w: [f32; 4],
     /// Active column-resize drag, if any.
     col_drag: Option<ColDrag>,
+    /// Expanded app groups (root pids). Collapsed by default, like Task Manager.
+    expanded: HashSet<u32>,
 }
 
 /// Sortable columns of the process list (design-language.md §5).
@@ -75,40 +106,32 @@ pub enum SortColumn {
     Mem,
 }
 
-/// Current sort: column + direction. Text columns start ascending on first click, numeric
-/// descending; re-clicking the active column flips direction.
-#[derive(Clone, Copy, Debug)]
+/// Current sort: column + direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SortSpec {
     pub column: SortColumn,
     pub desc: bool,
 }
 
-impl Default for SortSpec {
-    fn default() -> Self {
-        Self {
-            column: SortColumn::Name,
-            desc: false,
+/// Three-state cycle per column (owner spec 2026-12-11): **up → down → default**.
+/// First click on a column sorts ascending; re-click flips to descending; a third click
+/// returns to the natural (unsorted) order. Clicking a different column starts it at up.
+fn toggle_sort(current: Option<SortSpec>, col: SortColumn) -> Option<SortSpec> {
+    match current {
+        None => Some(SortSpec { column: col, desc: false }),
+        Some(s) if s.column == col => {
+            if s.desc {
+                None
+            } else {
+                Some(SortSpec { column: col, desc: true })
+            }
         }
+        Some(_) => Some(SortSpec { column: col, desc: false }),
     }
 }
 
-impl SortSpec {
-    fn toggle(self, col: SortColumn) -> Self {
-        if self.column == col {
-            Self {
-                column: col,
-                desc: !self.desc,
-            }
-        } else {
-            Self {
-                column: col,
-                desc: matches!(col, SortColumn::Cpu | SortColumn::Mem),
-            }
-        }
-    }
-}
-
-/// Active column-resize drag (boundary strip down until mouse up anywhere).
+/// Active column-resize drag (boundary strip down until mouse up anywhere). `handle` is the
+/// index of the column being resized (the one to the strip's left).
 #[derive(Clone, Copy)]
 struct ColDrag {
     handle: usize,
@@ -116,22 +139,23 @@ struct ColDrag {
     start_w: f32,
 }
 
-/// Which resizable width (PID/CPU/Mem) a boundary handle drives. Handles: 0 = Name|PID
-/// (dragging right grows Name, so PID shrinks), 1 = PID|CPU, 2 = CPU|Mem, 3 = Mem|edge.
-fn width_idx(handle: usize) -> usize {
-    match handle {
-        0 | 1 => 0,
-        2 => 1,
-        _ => 2,
-    }
-}
-
-/// Column width bounds (px): min per design-language.md §5, plus a generous max.
-const MIN_COL_W: [f32; 3] = [40.0, 40.0, 48.0];
-const MAX_COL_W: f32 = 400.0;
+/// Column width minimums (px), design-language.md §5. The max is dynamic: see
+/// [`ProcessesView::max_col_w`] — a fixed cap would contradict the viewport-driven Name
+/// initial width (owner test, 2026-12-11).
+const MIN_COL_W: [f32; 4] = [120.0, 40.0, 40.0, 48.0];
 /// Boundary-strip width between columns; rows carry matching spacers so header and cells
 /// stay pixel-aligned.
 const COL_GAP: f32 = 3.0;
+/// Row/strip chrome: left pad, caret zone, right pad, member indent step.
+const LEFT_PAD: f32 = 12.0;
+const CARET_W: f32 = 20.0;
+const RIGHT_PAD: f32 = 12.0;
+const INDENT_STEP: f32 = 16.0;
+
+/// Total horizontal width of the column strip (header and rows share it exactly).
+fn content_w(col_w: &[f32; 4]) -> f32 {
+    col_w.iter().sum::<f32>() + LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 4.0
+}
 
 /// Context-menu state: the target row + where to anchor the panel.
 #[derive(Clone)]
@@ -146,19 +170,28 @@ struct MenuState {
 }
 
 /// Snapshot of the geometry at thumb-drag start, so the drag math doesn't depend on
-/// mid-drag relayouts.
+/// mid-drag relayouts. Axis-agnostic: vertical uses y/mouse-y, horizontal uses x.
 #[derive(Clone, Copy)]
 struct ThumbDrag {
-    start_mouse_y: f32,
-    start_offset_y: f32,
-    track_h: f32,
-    content_h: f32,
-    max_y: f32,
+    start_mouse: f32,
+    start_offset: f32,
+    track_len: f32,
+    content_len: f32,
+    max_off: f32,
 }
 
 /// Scrollbar track width and minimum thumb length (px).
 const SB_W: f32 = 12.0;
 const SB_MIN_THUMB: f32 = 24.0;
+
+/// Row height by kind (group headers are compact) — shared by render and the virtualization
+/// math so the scroll extent stays exact.
+fn row_h(kind: RowKind) -> f32 {
+    match kind {
+        RowKind::AppsHeader | RowKind::BackgroundHeader => tokens::density::COMPACT,
+        _ => tokens::density::BASE,
+    }
+}
 
 impl ProcessesView {
     pub fn new(cx: &mut gpui::Context<Self>) -> Self {
@@ -171,6 +204,7 @@ impl ProcessesView {
             query: String::new(),
             selected: None,
             rows: Vec::new(),
+            natural: Vec::new(),
             prev: None,
             counts: (0, 0, 0),
             tick_ms: 0,
@@ -179,11 +213,14 @@ impl ProcessesView {
                 .unwrap_or(1),
             scroll_handle: ScrollHandle::new(),
             thumb_drag: None,
+            h_thumb_drag: None,
+            scroll_x: 0.0,
             menu: None,
             status_msg: None,
-            sort: SortSpec::default(),
-            col_w: [64.0, 64.0, 80.0],
+            sort: None,
+            col_w: [0.0, 64.0, 64.0, 80.0],
             col_drag: None,
+            expanded: HashSet::new(),
         }
     }
 
@@ -221,19 +258,35 @@ impl ProcessesView {
             cpu: 0.0,
             mem_mib: 0.0,
             count: g.apps.len(),
-            is_app: false,
         });
-        for tr in &g.apps {
+        for group in &g.apps {
+            let root = group.root;
+            // Aggregated group values (TM shows per-app totals, not per-process).
+            let agg_cpu: f64 = group.members.iter().map(|m| cpu_map[&m.proc.pid]).sum();
+            let agg_mem: f64 = group.members.iter().map(|m| m.proc.mem_mib()).sum();
             rows.push(Row {
-                kind: RowKind::Proc,
-                pid: tr.proc.pid,
-                depth: tr.depth,
-                name: tr.proc.name.clone(),
-                cpu: cpu_map[&tr.proc.pid],
-                mem_mib: tr.proc.mem_mib(),
-                count: 0,
-                is_app: true,
+                kind: RowKind::AppRoot,
+                pid: root.pid,
+                depth: 0,
+                name: root.name.clone(),
+                cpu: agg_cpu,
+                mem_mib: agg_mem,
+                count: group.members.len(),
             });
+            for m in &group.members {
+                if m.proc.pid == root.pid {
+                    continue; // root already emitted
+                }
+                rows.push(Row {
+                    kind: RowKind::AppMember,
+                    pid: m.proc.pid,
+                    depth: m.depth,
+                    name: m.proc.name.clone(),
+                    cpu: cpu_map[&m.proc.pid],
+                    mem_mib: m.proc.mem_mib(),
+                    count: 0,
+                });
+            }
         }
         rows.push(Row {
             kind: RowKind::BackgroundHeader,
@@ -243,7 +296,6 @@ impl ProcessesView {
             cpu: 0.0,
             mem_mib: 0.0,
             count: g.background.len(),
-            is_app: false,
         });
         for p in &g.background {
             rows.push(Row {
@@ -254,23 +306,22 @@ impl ProcessesView {
                 cpu: cpu_map[&p.pid],
                 mem_mib: p.mem_mib(),
                 count: 0,
-                is_app: false,
             });
         }
 
-        self.rows = rows;
-        // Display order (design-language.md §5): sort within groups — app siblings at each
-        // tree level, background flat. Hierarchy and group identity are preserved; the same
-        // path serves frame updates and header clicks, so a sort click re-orders instantly.
+        self.natural = rows;
         self.resort_rows();
         self.counts = (frame.procs.len(), g.apps.len(), g.background.len());
         self.tick_ms = wall / 1_000_000;
         self.prev = Some(frame.procs);
     }
 
-    /// Re-order the current rows by [`Self::sort`] (see `resort_rows_impl`).
+    /// Re-order rows by the current sort (None = natural order, straight from the frame).
     fn resort_rows(&mut self) {
-        resort_rows_impl(&mut self.rows, self.sort);
+        self.rows = self.natural.clone();
+        if let Some(spec) = self.sort {
+            resort_rows_impl(&mut self.rows, spec);
+        }
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut gpui::Context<Self>) {
@@ -309,7 +360,7 @@ impl ProcessesView {
                     let is_app = self
                         .rows
                         .iter()
-                        .any(|r| r.kind == RowKind::Proc && r.pid == pid && r.is_app);
+                        .any(|r| r.pid == pid && r.kind.is_app());
                     self.request_terminate(pid, is_app);
                     cx.notify();
                 }
@@ -343,26 +394,69 @@ impl ProcessesView {
         self.menu = None;
     }
 
-    /// Rows matching the current search (group headers always stay; procs match name or pid).
-    fn visible_rows(&self) -> Vec<&Row> {
-        if self.query.is_empty() {
-            return self.rows.iter().collect();
-        }
+    /// Rows to display: group headers always stay; app roots show when they (or any member)
+    /// match the query; members show when expanded (no query) or when they match (query);
+    /// background procs match name or pid.
+    fn display_rows(&self) -> Vec<&Row> {
+        let q_empty = self.query.is_empty();
         let q = self.query.to_lowercase();
-        self.rows
-            .iter()
-            .filter(|r| {
-                r.kind != RowKind::Proc
-                    || r.name.to_lowercase().contains(&q)
-                    || r.pid.to_string().contains(&q)
-            })
-            .collect()
+        let m = |r: &Row| {
+            q_empty || r.name.to_lowercase().contains(&q) || r.pid.to_string().contains(&q)
+        };
+        let mut out: Vec<&Row> = Vec::with_capacity(self.rows.len());
+        let mut i = 0;
+        while i < self.rows.len() {
+            let row = &self.rows[i];
+            match row.kind {
+                RowKind::AppsHeader | RowKind::BackgroundHeader => {
+                    out.push(row);
+                    i += 1;
+                }
+                RowKind::AppRoot => {
+                    // Lookahead: does any member match?
+                    let mut j = i + 1;
+                    let mut member_match = false;
+                    while j < self.rows.len() && self.rows[j].kind == RowKind::AppMember {
+                        if m(&self.rows[j]) {
+                            member_match = true;
+                        }
+                        j += 1;
+                    }
+                    let root_match = m(row);
+                    if q_empty || root_match || member_match {
+                        out.push(row);
+                    }
+                    let expanded = self.expanded.contains(&row.pid);
+                    let mut k = i + 1;
+                    while k < self.rows.len() && self.rows[k].kind == RowKind::AppMember {
+                        let show = if q_empty { expanded } else { m(&self.rows[k]) };
+                        if show {
+                            out.push(&self.rows[k]);
+                        }
+                        k += 1;
+                    }
+                    i = j;
+                }
+                RowKind::AppMember => {
+                    i += 1; // handled under its root
+                }
+                RowKind::Proc => {
+                    if m(row) {
+                        out.push(row);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        out
     }
 
     fn group_header(&self, label: &str, count: usize) -> gpui::Div {
         let t = self.theme;
         div()
+            .w_full()
             .h(px(tokens::density::COMPACT))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .px(px(tokens::spacing::S12))
@@ -372,86 +466,99 @@ impl ProcessesView {
             .child(format!("{label} ({count})"))
     }
 
-    /// Sortable/resizable column header row (design-language.md §5). Cells mirror the row
-    /// layout exactly: Name flexes, PID/CPU/Mem use the resizable widths, and 3px boundary
-    /// strips sit between columns (rows carry matching spacers).
-    fn column_headers(&self, cx: &mut gpui::Context<Self>) -> gpui::Div {
-        let theme = self.theme;
-        let mut hdr = div()
-            .flex()
-            .items_center()
-            .h(px(tokens::heights::CTRL_XS))
-            .px(px(tokens::spacing::S12))
-            .text_size(px(tokens::type_scale::CAPTION))
-            .text_color(rgb(theme.text_tertiary));
-        hdr = hdr.child(self.header_cell("Name", None, SortColumn::Name, cx));
-        hdr = hdr.child(self.col_handle(0, cx));
-        hdr = hdr.child(self.header_cell("PID", Some(self.col_w[0]), SortColumn::Pid, cx));
-        hdr = hdr.child(self.col_handle(1, cx));
-        hdr = hdr.child(self.header_cell("CPU", Some(self.col_w[1]), SortColumn::Cpu, cx));
-        hdr = hdr.child(self.col_handle(2, cx));
-        hdr = hdr.child(self.header_cell("Mem", Some(self.col_w[2]), SortColumn::Mem, cx));
-        hdr = hdr.child(self.col_handle(3, cx));
-        hdr
+    /// Widest column `idx` may grow to: the viewport minus fixed chrome (pads, caret zone,
+    /// gaps) and the minimum widths of every other column — i.e. a column can expand until
+    /// all the others sit at their minimum. Viewport-relative, so it can never contradict
+    /// the initial Name width (which is itself viewport-derived).
+    fn max_col_w(&self, idx: usize, viewport_w: f32) -> f32 {
+        let others_min: f32 = MIN_COL_W
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != idx)
+            .map(|(_, &w)| w)
+            .sum();
+        (viewport_w - LEFT_PAD - CARET_W - RIGHT_PAD - COL_GAP * 4.0 - others_min)
+            .max(MIN_COL_W[idx])
     }
 
-    /// One header cell: label + sort caret when active; clicking toggles the sort.
+    /// Sortable/resizable column header row (design-language.md §5). Fixed-width cells with
+    /// 3px boundary strips; the whole strip shifts with `scroll_x` and clips at the viewport.
+    fn column_headers(&self, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let mut inner = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .ml(px(-self.scroll_x));
+        inner = inner.child(div().w(px(LEFT_PAD)).flex_shrink_0());
+        inner = inner.child(div().w(px(CARET_W)).flex_shrink_0()); // aligns under the row caret zone
+        inner = inner.child(self.header_cell("Name", self.col_w[0], SortColumn::Name, cx));
+        inner = inner.child(self.col_handle(0, cx));
+        inner = inner.child(self.header_cell("PID", self.col_w[1], SortColumn::Pid, cx));
+        inner = inner.child(self.col_handle(1, cx));
+        inner = inner.child(self.header_cell("CPU", self.col_w[2], SortColumn::Cpu, cx));
+        inner = inner.child(self.col_handle(2, cx));
+        inner = inner.child(self.header_cell("Mem", self.col_w[3], SortColumn::Mem, cx));
+        inner = inner.child(self.col_handle(3, cx));
+        inner = inner.child(div().w(px(RIGHT_PAD)).flex_shrink_0());
+        div().w_full().overflow_hidden().flex().child(inner)
+    }
+
+    /// One header cell: label + sort caret when active; clicking cycles the sort
+    /// (up → down → default).
     fn header_cell(
         &self,
         label: &str,
-        w: Option<f32>,
+        w: f32,
         col: SortColumn,
         cx: &mut gpui::Context<Self>,
     ) -> gpui::Div {
         let theme = self.theme;
-        let active = self.sort.column == col;
-        let caret = if active {
-            if self.sort.desc {
-                " ▼"
-            } else {
-                " ▲"
-            }
-        } else {
-            ""
+        let active = match self.sort {
+            Some(s) if s.column == col => Some(s),
+            _ => None,
+        };
+        let caret = match active {
+            Some(s) if s.desc => " ▼",
+            Some(_) => " ▲",
+            None => "",
         };
         let mut cell = div()
+            .w(px(w))
+            .flex_shrink_0()
             .h(px(tokens::heights::CTRL_XS))
             .flex()
             .items_center()
             .cursor_pointer()
             .text_size(px(tokens::type_scale::CAPTION))
-            .text_color(rgb(if active {
+            .text_color(rgb(if active.is_some() {
                 theme.text_secondary
             } else {
                 theme.text_tertiary
             }))
             .hover(|d| d.bg(rgb(theme.wash)))
             .child(format!("{label}{caret}"));
-        if let Some(w) = w {
-            cell = cell.w(px(w)).text_right();
-        } else {
-            cell = cell.flex_1();
-        }
+        cell = cell.text_right();
         cell.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-            this.sort = this.sort.toggle(col);
+            this.sort = toggle_sort(this.sort, col);
             this.resort_rows();
             cx.notify();
         }))
     }
 
-    /// 3px column-boundary drag strip (cursor: col-resize). Dragging the right edge of Name
-    /// grows Name (PID shrinks); the other strips grow their own column.
+    /// 3px column-boundary drag strip (cursor: col-resize). Dragging a strip resizes the
+    /// column to its **left**; the columns right of it shift over (Task-Manager semantics —
+    /// owner spec 2026-12-11). Overflow past the viewport engages the horizontal scrollbar.
     fn col_handle(&self, idx: usize, cx: &mut gpui::Context<Self>) -> gpui::Div {
         div()
             .w(px(COL_GAP))
+            .flex_shrink_0()
             .h(px(tokens::heights::CTRL_XS))
             .cursor_col_resize()
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                let wi = width_idx(idx);
                 this.col_drag = Some(ColDrag {
                     handle: idx,
                     start_x: event.position.x.as_f32(),
-                    start_w: this.col_w[wi],
+                    start_w: this.col_w[idx],
                 });
                 cx.notify();
             }))
@@ -465,13 +572,18 @@ impl ProcessesView {
     /// window-level listeners — those are paint-phase-only); gpui's own wheel listener mutates
     /// the same offset state, so wheel and drag stay consistent.
     fn scrollbar(&self, theme: Theme, cx: &mut gpui::Context<Self>) -> gpui::Div {
-        let mut sb = div().w(px(SB_W)).flex().flex_col().bg(rgb(theme.wash));
+        let mut sb = div()
+            .w(px(SB_W))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme.wash));
         let track_h = self.scroll_handle.bounds().size.height.as_f32();
         let max_y = self.scroll_handle.max_offset().y.as_f32();
         if track_h > 0.0 && max_y > 0.0 {
-            let content_h = track_h + max_y;
+            let content_h = track_h + max_y.abs();
             let thumb_h = (track_h * track_h / content_h).clamp(SB_MIN_THUMB, track_h);
-            let progress = ((-self.scroll_handle.offset().y.as_f32()) / max_y).clamp(0.0, 1.0);
+            let progress = ((-self.scroll_handle.offset().y.as_f32()) / max_y.abs()).clamp(0.0, 1.0);
             let spacer_h = progress * (track_h - thumb_h);
             let thumb = div()
                 .h(px(thumb_h))
@@ -481,19 +593,196 @@ impl ProcessesView {
                 .hover(|d| d.bg(rgb(theme.text_secondary)))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _w, cx| {
                     let track_h = this.scroll_handle.bounds().size.height.as_f32();
-                    let max_y = this.scroll_handle.max_offset().y.as_f32();
+                    let max_y = this.scroll_handle.max_offset().y.as_f32().abs();
                     this.thumb_drag = Some(ThumbDrag {
-                        start_mouse_y: event.position.y.as_f32(),
-                        start_offset_y: this.scroll_handle.offset().y.as_f32(),
-                        track_h,
-                        content_h: track_h + max_y,
-                        max_y,
+                        start_mouse: event.position.y.as_f32(),
+                        start_offset: this.scroll_handle.offset().y.as_f32(),
+                        track_len: track_h,
+                        content_len: track_h + max_y,
+                        max_off: max_y,
                     });
                     cx.notify();
                 }));
             sb = sb.child(div().h(px(spacer_h))).child(thumb);
         }
         sb
+    }
+
+    /// Horizontal scrollbar (only when the column strip overflows the viewport): same slim
+    /// styling as the vertical one, thumb dragged via the drag-catcher overlay.
+    fn h_scrollbar(
+        &self,
+        theme: Theme,
+        cx: &mut gpui::Context<Self>,
+        overflow_x: f32,
+        viewport_w: f32,
+    ) -> gpui::Div {
+        let mut sb = div().w(px(viewport_w)).h(px(SB_W)).flex().bg(rgb(theme.wash));
+        let thumb_w =
+            (viewport_w * viewport_w / (viewport_w + overflow_x)).clamp(SB_MIN_THUMB, viewport_w);
+        let progress = (self.scroll_x / overflow_x).clamp(0.0, 1.0);
+        let spacer_w = progress * (viewport_w - thumb_w);
+        let thumb = div()
+            .w(px(thumb_w))
+            .my(px(2.0))
+            .rounded(px(tokens::radii::R4))
+            .bg(rgb(theme.text_tertiary))
+            .hover(|d| d.bg(rgb(theme.text_secondary)))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                this.h_thumb_drag = Some(ThumbDrag {
+                    start_mouse: event.position.x.as_f32(),
+                    start_offset: this.scroll_x,
+                    track_len: viewport_w,
+                    content_len: viewport_w + overflow_x,
+                    max_off: overflow_x,
+                });
+                cx.notify();
+            }));
+        sb = sb.child(div().w(px(spacer_w))).child(thumb);
+        sb
+    }
+
+    /// One process row: full-width wash background (hover/selection spans the whole list, as
+    /// the owner expects) with the fixed-width column strip inside, shifted by `scroll_x`.
+    /// Horizontal overflow is clipped by the list's own scroll mask (gpui wraps descendants
+    /// in `overflow_mask`); rows must NOT carry `overflow_hidden` themselves — that makes
+    /// their layout bounds degenerate and collapses the list's content_size (scroll extent).
+    /// Every strip element is `flex_shrink_0`: taffy's default shrink would squash the strip
+    /// to the container width and desync rendered geometry from the width state.
+    fn proc_row(&self, row: &Row, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let pid = row.pid;
+        let selected = self.selected == Some(pid);
+        let is_app = row.kind.is_app();
+        let caret = row.kind == RowKind::AppRoot && row.count > 1;
+        let expanded = self.expanded.contains(&pid);
+        let indent_extra = if row.kind == RowKind::AppMember {
+            (row.depth.saturating_sub(1) as f32) * INDENT_STEP
+        } else {
+            0.0
+        };
+
+        let mut outer = div()
+            .w_full()
+            .h(px(tokens::density::BASE))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(theme.wash)));
+        if selected {
+            outer = outer.bg(rgb(theme.accent_wash));
+        }
+
+        let mut inner = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .ml(px(-self.scroll_x));
+        inner = inner.child(div().w(px(LEFT_PAD)).flex_shrink_0());
+        // Caret zone: app roots with >1 member get an expand/collapse caret (TM behavior);
+        // every row reserves the zone so names stay column-aligned.
+        if caret {
+            let root_pid = pid;
+            let glyph = if expanded { "▾" } else { "▸" };
+            inner = inner.child(
+                div()
+                    .w(px(CARET_W))
+                    .flex_shrink_0()
+                    .h(px(tokens::density::BASE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(tokens::type_scale::CAPTION))
+                    .text_color(rgb(theme.text_secondary))
+                    .hover(|d| d.bg(rgb(theme.wash_strong)))
+                    .child(glyph)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        if this.expanded.contains(&root_pid) {
+                            this.expanded.remove(&root_pid);
+                        } else {
+                            this.expanded.insert(root_pid);
+                        }
+                        cx.notify();
+                    })),
+            );
+        } else {
+            inner = inner.child(div().w(px(CARET_W)).flex_shrink_0());
+        }
+        // Name cell (fixed width; members indent inside it).
+        let mut name_cell = div()
+            .w(px(self.col_w[0]))
+            .flex_shrink_0()
+            .text_size(px(tokens::type_scale::BODY))
+            .text_color(rgb(theme.text));
+        if indent_extra > 0.0 {
+            name_cell = name_cell.pl(px(indent_extra));
+        }
+        let label = if row.count > 1 {
+            format!("{} ({})", row.name, row.count)
+        } else {
+            row.name.clone()
+        };
+        inner = inner.child(name_cell.child(label));
+        inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
+        inner = inner.child(
+            div()
+                .w(px(self.col_w[1]))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(theme.text_secondary))
+                .child(pid.to_string()),
+        );
+        inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
+        inner = inner.child(
+            div()
+                .w(px(self.col_w[2]))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(theme.text))
+                .child(format!("{:.1}%", row.cpu)),
+        );
+        inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
+        inner = inner.child(
+            div()
+                .w(px(self.col_w[3]))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(theme.text))
+                .child(format!("{:.0}M", row.mem_mib)),
+        );
+        inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
+        inner = inner.child(div().w(px(RIGHT_PAD)).flex_shrink_0());
+        outer = outer.child(inner);
+
+        // gpui 0.3: Div has no fluent on_click (that's Stateful-only); row clicks
+        // use the InteractiveElement mouse-down hooks, one per button.
+        outer = outer.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+            this.selected = Some(pid);
+            cx.notify();
+        }));
+        // Right-click: select + open the context menu at the cursor (TM behavior).
+        let row_name = row.name.clone();
+        outer = outer.on_mouse_down(MouseButton::Right, cx.listener(
+            move |this, event: &MouseDownEvent, _, cx| {
+                this.selected = Some(pid);
+                let eco = efficiency_mode(pid).ok().flatten();
+                this.menu = Some(MenuState {
+                    pid,
+                    name: row_name.clone(),
+                    is_app,
+                    x: event.position.x.as_f32(),
+                    y: event.position.y.as_f32(),
+                    eco,
+                });
+                cx.notify();
+            },
+        ));
+        outer
     }
 
     /// The cursor-anchored context menu: a full-window dismiss layer with the panel absolutely
@@ -559,7 +848,8 @@ impl ProcessesView {
                     .px(px(tokens::spacing::S12))
                     .text_size(px(tokens::type_scale::CAPTION))
                     .text_color(rgb(theme.text_tertiary))
-                    .child(div().flex_1().truncate().child(name)),
+                    .truncate()
+                    .child(name),
             );
 
         let term = cx.listener(move |this, _, _, cx| {
@@ -634,22 +924,74 @@ impl Render for ProcessesView {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let theme = self.theme;
 
-        // --- process list ---
+        // Viewport width of the list area (sidebar + vertical scrollbar removed). Deterministic
+        // from window bounds — same number the scrollbar geometry uses after layout.
+        let viewport_w =
+            (window.bounds().size.width.as_f32() - widgets::SIDEBAR_W - SB_W).max(0.0);
+
+        // Name column initializes from the viewport once (fills the list like the old flex
+        // layout); afterwards it keeps the user's width across resizes.
+        if self.col_w[0] <= 0.0 && viewport_w > 0.0 {
+            let fixed = self.col_w[1] + self.col_w[2] + self.col_w[3]
+                + LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 4.0;
+            self.col_w[0] = (viewport_w - fixed).max(MIN_COL_W[0]);
+        }
+
+        // Horizontal overflow: clamp the offset whenever columns shrink back into view.
+        let overflow_x = (content_w(&self.col_w) - viewport_w).max(0.0);
+        self.scroll_x = self.scroll_x.clamp(0.0, overflow_x);
+
+        // --- process list (virtualized: only viewport rows + overscan are laid out, so
+        // interaction repaints stay cheap and independent of data refresh — owner standard
+        // 2026-12-11: UX must always be responsive, never linked to the sampler tick) ---
         // min_h(0) is load-bearing: gpui's flex items default to `min_size: auto` (CSS
-        // min-height:auto), so a flex_1 list would refuse to shrink below its ~200-row content
-        // height — the container never overflows, scroll_max stays 0, and the wheel does nothing.
-        // Verified headlessly in tests/scroll_probe.rs.
+        // min-height:auto), so a flex_1 list would refuse to shrink below its content
+        // height — the container never overflows, scroll_max stays 0, and the wheel does
+        // nothing. Verified headlessly in tests/scroll_probe.rs.
         let mut list = div()
             .id("proc-list")
             .flex_1()
             .min_h(px(0.))
+            .min_w(px(0.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
             .flex()
-            .flex_col()
-            .bg(rgb(theme.sheet));
+            .flex_col();
 
-        for row in self.visible_rows() {
+        let vis = self.display_rows();
+        let track_h = self.scroll_handle.bounds().size.height.as_f32();
+        let view_top = -self.scroll_handle.offset().y.as_f32();
+        // Visible slice + overscan; spacers keep the total content height exact so the
+        // scroll extent (and the vertical thumb) are unaffected by virtualization.
+        let (start, end) = if track_h > 0.0 && !vis.is_empty() {
+            let overscan = 4.0 * tokens::density::BASE;
+            let mut acc = 0.0f32;
+            let mut s = usize::MAX;
+            let mut e = 0usize;
+            for (i, r) in vis.iter().enumerate() {
+                let h = row_h(r.kind);
+                if s == usize::MAX && acc + h > view_top - overscan {
+                    s = i;
+                }
+                if acc < view_top + track_h + overscan {
+                    e = i + 1;
+                }
+                acc += h;
+            }
+            if s == usize::MAX {
+                (0, 0)
+            } else {
+                (s, e.max(s))
+            }
+        } else {
+            (0, vis.len())
+        };
+        let top_pad: f32 = vis[..start].iter().map(|r| row_h(r.kind)).sum();
+        let bot_pad: f32 = vis[end..].iter().map(|r| row_h(r.kind)).sum();
+        if top_pad > 0.0 {
+            list = list.child(div().w_full().h(px(top_pad)).flex_shrink_0());
+        }
+        for row in &vis[start..end] {
             match row.kind {
                 RowKind::AppsHeader => {
                     list = list.child(self.group_header("Apps", row.count));
@@ -657,88 +999,13 @@ impl Render for ProcessesView {
                 RowKind::BackgroundHeader => {
                     list = list.child(self.group_header("Background processes", row.count));
                 }
-                RowKind::Proc => {
-                    let pid = row.pid;
-                    let selected = self.selected == Some(pid);
-                    let indent = px(
-                        row.depth as f32 * tokens::spacing::S16 as f32
-                            + tokens::spacing::S12 as f32,
-                    );
-                    let mut d = div()
-                        .h(px(tokens::density::BASE))
-                        .flex()
-                        .items_center()
-                        .pl(indent)
-                        .pr(px(tokens::spacing::S12))
-                        .cursor_pointer()
-                        .hover(|this| this.bg(rgb(theme.wash)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(tokens::type_scale::BODY))
-                                .text_color(rgb(theme.text))
-                                .child(row.name.clone()),
-                        )
-                        // Boundary spacers mirror the header's resize strips so header labels
-                        // and row values stay pixel-aligned (design-language.md §5).
-                        .child(div().w(px(COL_GAP)))
-                        .child(
-                            div()
-                                .w(px(self.col_w[0]))
-                                .text_right()
-                                .text_size(px(tokens::type_scale::SECONDARY))
-                                .text_color(rgb(theme.text_secondary))
-                                .child(pid.to_string()),
-                        )
-                        .child(div().w(px(COL_GAP)))
-                        .child(
-                            div()
-                                .w(px(self.col_w[1]))
-                                .text_right()
-                                .text_size(px(tokens::type_scale::SECONDARY))
-                                .text_color(rgb(theme.text))
-                                .child(format!("{:.1}%", row.cpu)),
-                        )
-                        .child(div().w(px(COL_GAP)))
-                        .child(
-                            div()
-                                .w(px(self.col_w[2]))
-                                .text_right()
-                                .text_size(px(tokens::type_scale::SECONDARY))
-                                .text_color(rgb(theme.text))
-                                .child(format!("{:.0}M", row.mem_mib)),
-                        )
-                        .child(div().w(px(COL_GAP)));
-                    if selected {
-                        d = d.bg(rgb(theme.accent_wash));
-                    }
-                    // gpui 0.3: Div has no fluent on_click (that's Stateful-only); row clicks
-                    // use the InteractiveElement mouse-down hooks, one per button.
-                    d = d.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                        this.selected = Some(pid);
-                        cx.notify();
-                    }));
-                    // Right-click: select + open the context menu at the cursor (TM behavior).
-                    let row_name = row.name.clone();
-                    let is_app = row.is_app;
-                    d = d.on_mouse_down(MouseButton::Right, cx.listener(
-                        move |this, event: &MouseDownEvent, _, cx| {
-                            this.selected = Some(pid);
-                            let eco = efficiency_mode(pid).ok().flatten();
-                            this.menu = Some(MenuState {
-                                pid,
-                                name: row_name.clone(),
-                                is_app,
-                                x: event.position.x.as_f32(),
-                                y: event.position.y.as_f32(),
-                                eco,
-                            });
-                            cx.notify();
-                        },
-                    ));
-                    list = list.child(d);
+                _ => {
+                    list = list.child(self.proc_row(row, cx));
                 }
             }
+        }
+        if bot_pad > 0.0 {
+            list = list.child(div().w_full().h(px(bot_pad)).flex_shrink_0());
         }
 
         // --- page content by nav selection ---
@@ -759,7 +1026,13 @@ impl Render for ProcessesView {
                         .flex()
                         .child(list)
                         .child(scrollbar),
+                    // NOTE: the list carries min_w(0) and the scrollbar flex_shrink_0 — without
+                    // them the 788px row strip (max-content) makes taffy shrink BOTH flex-row
+                    // children, squashing the 12px scrollbar.
                 );
+            if overflow_x > 0.5 {
+                content = content.child(self.h_scrollbar(theme, cx, overflow_x, viewport_w));
+            }
         } else {
             let when = match self.active_page.as_str() {
                 "Performance" => "chunk 2.5",
@@ -772,7 +1045,8 @@ impl Render for ProcessesView {
             content = content.child(widgets::placeholder_page(theme, &self.active_page, when));
         }
 
-        // --- sidebar with nav clicks ---
+        // --- sidebar with nav clicks (hover wash on every nav item — owner 2026-12-11:
+        // clickable areas get the same under-pointer feedback as rows) ---
         let mut nav = div().flex().flex_col().gap_1().flex_1();
         for (label, _ready) in widgets::NAV_ITEMS {
             let is_active = label == self.active_page;
@@ -784,10 +1058,11 @@ impl Render for ProcessesView {
                 .rounded(px(tokens::radii::R8))
                 .cursor_pointer()
                 .text_size(px(tokens::type_scale::BODY))
-                .text_color(rgb(if is_active { theme.accent } else { theme.text_secondary }))
-                .child(label.to_string());
+                .text_color(rgb(if is_active { theme.accent } else { theme.text_secondary }));
             if is_active {
                 item = item.bg(rgb(theme.accent_wash));
+            } else {
+                item = item.hover(|d| d.bg(rgb(theme.wash)));
             }
             let target = label.to_string();
             item = item.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
@@ -798,6 +1073,7 @@ impl Render for ProcessesView {
         }
         let sidebar = div()
             .w(px(widgets::SIDEBAR_W))
+            .flex_shrink_0() // fixed rail: a wide content strip must never squeeze it
             .bg(rgb(theme.window))
             .flex()
             .flex_col()
@@ -829,7 +1105,7 @@ impl Render for ProcessesView {
             .and_then(|pid| {
                 self.rows
                     .iter()
-                    .find(|r| r.kind == RowKind::Proc && r.pid == pid)
+                    .find(|r| r.kind != RowKind::AppsHeader && r.kind != RowKind::BackgroundHeader && r.pid == pid)
             })
             .map(|r| format!("{} ({})", r.name, r.pid))
             .unwrap_or_else(|| "none".to_string());
@@ -850,52 +1126,63 @@ impl Render for ProcessesView {
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.)) // shrink below content width: the strip overflows + clips inside
                     .flex()
                     .flex_col()
                     .child(widgets::top_bar(theme, &self.query, !self.query.is_empty()))
                     .child(content)
                     .child(widgets::status_bar(theme, &left, &right)),
             );
-        // Drag catcher: while a column-resize or scrollbar-thumb drag is active, a
-        // full-window transparent overlay keeps receiving mouse move/up wherever the pointer
-        // goes. (View-level code can't ride `window.on_mouse_event` — that hook is
+        // Drag catcher: while a column-resize, vertical-thumb, or horizontal-thumb drag is
+        // active, a full-window transparent overlay keeps receiving mouse move/up wherever the
+        // pointer goes. (View-level code can't ride `window.on_mouse_event` — that hook is
         // paint-phase-only and the root render runs in prepaint — so the overlay carries the
         // drag listeners instead; its hitbox is hovered everywhere, so listeners fire
         // window-wide.)
-        if self.col_drag.is_some() || self.thumb_drag.is_some() {
+        if self.col_drag.is_some() || self.thumb_drag.is_some() || self.h_thumb_drag.is_some() {
             let catcher = div()
                 .absolute()
                 .top(px(0.0))
                 .left(px(0.0))
                 .size_full()
-                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                     if let Some(drag) = this.col_drag {
+                        // Uniform: every strip resizes the column to its left; columns right
+                        // of it shift over (they're pulled along with the boundary).
                         let dx = event.position.x.as_f32() - drag.start_x;
-                        let wi = width_idx(drag.handle);
-                        let raw = if drag.handle == 0 {
-                            drag.start_w - dx
-                        } else {
-                            drag.start_w + dx
-                        };
-                        this.col_w[wi] = raw.clamp(MIN_COL_W[wi], MAX_COL_W);
+                        let max_w = this.max_col_w(drag.handle, viewport_w);
+                        this.col_w[drag.handle] =
+                            (drag.start_w + dx).clamp(MIN_COL_W[drag.handle], max_w);
                         cx.notify();
                         return;
                     }
                     if let Some(drag) = this.thumb_drag {
-                        let dy = event.position.y.as_f32() - drag.start_mouse_y;
-                        let scale = if drag.track_h > 0.0 {
-                            drag.content_h / drag.track_h
+                        let dy = event.position.y.as_f32() - drag.start_mouse;
+                        let scale = if drag.track_len > 0.0 {
+                            drag.content_len / drag.track_len
                         } else {
                             1.0
                         };
-                        let new_y = (drag.start_offset_y - dy * scale).clamp(-drag.max_y, 0.0);
+                        let new_y = (drag.start_offset - dy * scale).clamp(-drag.max_off, 0.0);
                         this.scroll_handle.set_offset(point(px(0.0), px(new_y)));
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(drag) = this.h_thumb_drag {
+                        let dx = event.position.x.as_f32() - drag.start_mouse;
+                        let scale = if drag.track_len > 0.0 {
+                            drag.content_len / drag.track_len
+                        } else {
+                            1.0
+                        };
+                        this.scroll_x = (drag.start_offset + dx * scale).clamp(0.0, drag.max_off);
                         cx.notify();
                     }
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.col_drag = None;
                     this.thumb_drag = None;
+                    this.h_thumb_drag = None;
                     cx.notify();
                 }));
             root = root.child(catcher);
@@ -919,7 +1206,8 @@ impl Render for ProcessesView {
 /// gpui 0.3's `App::spawn` needs the unstable `AsyncFnOnce` closure trait, so the pump rides
 /// [`Window::on_next_frame`] (stable): each callback re-schedules itself while the view is
 /// alive. Idle per-frame cost is a weak-ref check + an empty-channel poll (microseconds); the
-/// list itself repaints only at sampler rate (~1 Hz).
+/// list itself repaints only at sampler rate (~1 Hz). Interaction repaints (hover, selection,
+/// drag) are driven by gpui's own invalidation and stay independent of this pump.
 pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<ProcessesView>) {
     window.on_next_frame(move |window, cx| {
         let mut changed = false;
@@ -971,8 +1259,10 @@ fn keyed_cmp(a: &SortKey, b: &SortKey, spec: SortSpec) -> std::cmp::Ordering {
     }
 }
 
-/// Re-order rows by the sort spec (design-language.md §5). Apps block: siblings at each tree
-/// level sorted by key, hierarchy preserved. Background block: flat sort.
+/// Re-order rows by the sort spec (design-language.md §5). Apps block: whole groups (root +
+/// its members, kept in tree order) sorted by the root's key — app rows carry aggregated
+/// values, so sorting by CPU/Mem ranks apps by group totals, TM-style. Background block:
+/// flat sort. Group headers hold their positions.
 fn resort_rows_impl(rows: &mut Vec<Row>, spec: SortSpec) {
     let Some(a) = rows.iter().position(|r| r.kind == RowKind::AppsHeader) else {
         return;
@@ -983,12 +1273,20 @@ fn resort_rows_impl(rows: &mut Vec<Row>, spec: SortSpec) {
     if b <= a {
         return;
     }
-    let apps: Vec<(Row, SortKey)> = rows[a + 1..b]
-        .iter()
-        .map(|r| (r.clone(), row_key(r)))
-        .collect();
-    let mut sorted_apps: Vec<Row> = Vec::with_capacity(apps.len());
-    resort_level(&apps, 0, 0, spec, &mut sorted_apps);
+    // Split the apps block into groups: each AppRoot starts one; members follow it.
+    let mut groups: Vec<Vec<Row>> = Vec::new();
+    for r in &rows[a + 1..b] {
+        if r.kind == RowKind::AppRoot || groups.is_empty() {
+            groups.push(vec![r.clone()]);
+        } else {
+            groups.last_mut().unwrap().push(r.clone());
+        }
+    }
+    groups.sort_by(|g1, g2| {
+        let k1 = row_key(&g1[0]);
+        let k2 = row_key(&g2[0]);
+        keyed_cmp(&k1, &k2, spec)
+    });
     let mut bg: Vec<(Row, SortKey)> = rows[b + 1..]
         .iter()
         .map(|r| (r.clone(), row_key(r)))
@@ -997,35 +1295,17 @@ fn resort_rows_impl(rows: &mut Vec<Row>, spec: SortSpec) {
 
     let mut new_rows = Vec::with_capacity(rows.len());
     new_rows.push(rows[a].clone());
-    new_rows.extend(sorted_apps);
+    for g in groups {
+        new_rows.extend(g);
+    }
     new_rows.push(rows[b].clone());
     new_rows.extend(bg.into_iter().map(|(r, _)| r));
     *rows = new_rows;
 }
 
-/// Sibling-level walk over keyed rows: contiguous rows whose depth drops back to the parent
-/// end a sibling's subtree; each sibling is emitted followed by its sorted subtree.
-fn resort_level(
-    rows: &[(Row, SortKey)],
-    start: usize,
-    depth: usize,
-    spec: SortSpec,
-    out: &mut Vec<Row>,
-) {
-    let mut i = start;
-    let mut sibs: Vec<usize> = Vec::new();
-    while i < rows.len() && rows[i].0.depth >= depth {
-        if rows[i].0.depth == depth {
-            sibs.push(i);
-        }
-        i += 1;
-    }
-    sibs.sort_by(|x, y| keyed_cmp(&rows[*x].1, &rows[*y].1, spec));
-    for &idx in &sibs {
-        out.push(rows[idx].0.clone());
-        resort_level(rows, idx + 1, depth + 1, spec, out);
-    }
-}
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 /// Shared headless harness (owner standard: validate at meaningful checkpoints, not code
 /// presence). Real `ProcessesView`, real sampler frames, simulated input.
@@ -1062,6 +1342,28 @@ mod test_harness {
             cx.notify();
         });
         (app, win)
+    }
+
+    /// Deterministic fixture row: 100 MiB working set, zero counters.
+    pub fn sproc(pid: u32, ppid: u32, name: &str, visible: bool) -> ProcCounters {
+        ProcCounters {
+            pid,
+            ppid,
+            name: name.to_string(),
+            visible,
+            working_set: 100 * 1024 * 1024,
+            ..Default::default()
+        }
+    }
+
+    pub fn synthetic_frame(procs: Vec<ProcCounters>) -> SampleFrame {
+        SampleFrame {
+            at: std::time::Instant::now(),
+            wall_ns: 0,
+            procs,
+            sys: Default::default(),
+            delta: None,
+        }
     }
 }
 
@@ -1122,69 +1424,84 @@ mod menu_tests {
     }
 }
 
-/// Column interaction tests (design-language.md §5): header-click sorting and boundary
-/// resizing, verified with simulated input against the real view.
+/// Column interaction tests (design-language.md §5): three-state sorting, shift-style
+/// boundary resizing, and the horizontal scrollbar — verified with simulated input against
+/// the real view.
+///
+/// Geometry for the 900×600 test window: sidebar 200 → content [200, 900]; list viewport
+/// [200, 888] (688 px; 12 px vertical scrollbar). Name initializes to viewport − fixed
+/// columns − chrome = 688 − 264 = 424. Header row y [48, 72] (top bar 48 + CTRL_XS 24).
+/// At scroll_x = 0: Name [232, 656] | h0 [656, 659] | PID [659, 723] | h1 [723, 726] |
+/// CPU [726, 790] | h2 [790, 793] | Mem [793, 873] | h3 [873, 876].
 #[cfg(test)]
 mod column_tests {
     use super::test_harness::open_view;
     use super::*;
 
-    // Geometry for the 900×600 test window: sidebar 200 → header content [212, 888];
-    // columns: Name [212,668] | h0 | PID [671,735] | h1 | CPU [738,802] | h2 | Mem [805,885] | h3.
-    // Header row spans y [48, 72] (top bar 48 + CTRL_XS 24).
     const HDR_Y: f32 = 60.0;
-    const X_NAME: f32 = 440.0;
-    const X_PID: f32 = 703.0;
-    const X_CPU: f32 = 770.0;
-    const H1_X: f32 = 736.5;
+    const X_NAME: f32 = 400.0;
+    const X_PID: f32 = 690.0;
+    const X_CPU: f32 = 750.0;
+    const H0_X: f32 = 657.5;
+    const H1_X: f32 = 724.5;
+
+    fn spec(col: SortColumn, desc: bool) -> SortSpec {
+        SortSpec { column: col, desc }
+    }
 
     fn bg_rows(win: &gpui::TestAppWindow<ProcessesView>) -> Vec<(u32, String, f64)> {
         win.read(|v, _| {
             v.rows
                 .iter()
-                .filter(|r| r.kind == RowKind::Proc && !r.is_app)
+                .filter(|r| r.kind == RowKind::Proc)
                 .map(|r| (r.pid, r.name.clone(), r.cpu))
                 .collect()
         })
     }
 
     #[test]
-    fn header_clicks_sort_background_rows() {
+    fn header_clicks_cycle_up_down_default() {
         let (_app, mut win) = open_view();
         assert!(win.read(|v, _| !v.rows.is_empty()));
+        let natural_pids: Vec<u32> = bg_rows(&win).iter().map(|r| r.0).collect();
 
-        // CPU header: first click sorts descending (numeric default).
+        // CPU: first click = up (ascending).
         win.simulate_mouse_down(point(px(X_CPU), px(HDR_Y)), MouseButton::Left);
-        assert_eq!(
-            win.read(|v, _| (v.sort.column, v.sort.desc)),
-            (SortColumn::Cpu, true)
-        );
-        let cpus: Vec<f64> = bg_rows(&win).iter().map(|r| r.2).collect();
-        let mut desc = cpus.clone();
-        desc.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-        assert_eq!(cpus, desc, "CPU sort is not descending");
-
-        // Re-click flips to ascending.
-        win.simulate_mouse_down(point(px(X_CPU), px(HDR_Y)), MouseButton::Left);
-        assert!(!win.read(|v, _| v.sort.desc));
+        assert_eq!(win.read(|v, _| v.sort), Some(spec(SortColumn::Cpu, false)));
         let cpus: Vec<f64> = bg_rows(&win).iter().map(|r| r.2).collect();
         let mut asc = cpus.clone();
         asc.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        assert_eq!(cpus, asc, "CPU re-click is not ascending");
+        assert_eq!(cpus, asc, "first click must sort ascending");
 
-        // Name header sorts a-z (case-insensitive).
+        // Second click = down.
+        win.simulate_mouse_down(point(px(X_CPU), px(HDR_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.sort), Some(spec(SortColumn::Cpu, true)));
+        let cpus: Vec<f64> = bg_rows(&win).iter().map(|r| r.2).collect();
+        let mut desc = cpus.clone();
+        desc.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        assert_eq!(cpus, desc, "second click must sort descending");
+
+        // Third click = default: natural order restored, no sort state.
+        win.simulate_mouse_down(point(px(X_CPU), px(HDR_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.sort), None, "third click must clear the sort");
+        let pids: Vec<u32> = bg_rows(&win).iter().map(|r| r.0).collect();
+        assert_eq!(pids, natural_pids, "default must restore the natural order");
+
+        // Fourth click restarts the cycle at up.
+        win.simulate_mouse_down(point(px(X_CPU), px(HDR_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.sort), Some(spec(SortColumn::Cpu, false)));
+
+        // Switching columns starts the new column at up.
         win.simulate_mouse_down(point(px(X_NAME), px(HDR_Y)), MouseButton::Left);
-        assert_eq!(
-            win.read(|v, _| (v.sort.column, v.sort.desc)),
-            (SortColumn::Name, false)
-        );
+        assert_eq!(win.read(|v, _| v.sort), Some(spec(SortColumn::Name, false)));
         let names: Vec<String> = bg_rows(&win).iter().map(|r| r.1.to_lowercase()).collect();
         let mut az = names.clone();
         az.sort();
         assert_eq!(names, az, "Name sort is not a-z");
 
-        // PID header sorts ascending.
+        // PID sorts ascending on first click.
         win.simulate_mouse_down(point(px(X_PID), px(HDR_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.sort), Some(spec(SortColumn::Pid, false)));
         let pids: Vec<u32> = bg_rows(&win).iter().map(|r| r.0).collect();
         let mut pid_asc = pids.clone();
         pid_asc.sort();
@@ -1192,40 +1509,293 @@ mod column_tests {
     }
 
     #[test]
-    fn boundary_drag_resizes_columns() {
+    fn boundary_drag_resizes_and_shifts_columns() {
         let (_app, mut win) = open_view();
-        let w0 = win.read(|v, _| v.col_w[0]);
+        let (name0, pid0) = win.read(|v, _| (v.col_w[0], v.col_w[1]));
 
-        // PID|CPU boundary: drag +100px right → PID grows by 100.
+        // PID|CPU boundary (h1): drag +100px right → PID grows by 100.
         win.simulate_mouse_down(point(px(H1_X), px(HDR_Y)), MouseButton::Left);
         win.simulate_mouse_move(point(px(H1_X + 100.0), px(HDR_Y)));
         win.simulate_mouse_up(point(px(H1_X + 100.0), px(HDR_Y)), MouseButton::Left);
-        let w1 = win.read(|v, _| v.col_w[0]);
+        let (name1, pid1) = win.read(|v, _| (v.col_w[0], v.col_w[1]));
         assert!(
-            (w1 - (w0 + 100.0)).abs() < 0.5,
-            "PID|CPU drag: {w0} -> {w1} (expected +100)"
+            (pid1 - (pid0 + 100.0)).abs() < 0.5,
+            "PID|CPU drag: {pid0} -> {pid1} (expected +100)"
         );
-
-        // Name|PID boundary: drag +50px right → Name grows, so PID shrinks by 50.
-        // NB: the boundary moved after the first resize — Name is the flex remainder:
-        // name_w = header_content(676) - handles(12) - PID - CPU(64) - Mem(80).
-        let h0_x = 212.0 + (520.0 - w1) + 1.5;
-        win.simulate_mouse_down(point(px(h0_x), px(HDR_Y)), MouseButton::Left);
-        win.simulate_mouse_move(point(px(h0_x + 50.0), px(HDR_Y)));
-        win.simulate_mouse_up(point(px(h0_x + 50.0), px(HDR_Y)), MouseButton::Left);
-        let w2 = win.read(|v, _| v.col_w[0]);
+        // Owner spec: columns to the right are pulled over — Name must NOT absorb the drag.
         assert!(
-            (w2 - (w1 - 50.0)).abs() < 0.5,
-            "Name|PID drag: {w1} -> {w2} (expected -50)"
+            (name1 - name0).abs() < 0.5,
+            "Name absorbed the drag ({name0} -> {name1}); columns must shift instead"
         );
+        // The wider strip overflows the 688px viewport → horizontal scrollbar engages.
+        let cw = win.read(|v, _| content_w(&v.col_w));
+        assert!(cw > 688.0, "expected horizontal overflow, content_w={cw}");
 
-        // Minimum clamp: dragging far left (within window bounds — events outside the
-        // window never reach the app) cannot go below MIN_COL_W[0]. The PID|CPU boundary
-        // (h1) sits at the PID column's right edge, which never moved.
-        let clamp_x = H1_X - 600.0;
+        // Minimum clamp: drag h1 far left. The boundary moved after the resize (PID now
+        // ends at 659 + pid1); the drag-catcher receives moves anywhere in the window, but
+        // events outside the window never reach the app — stay inside.
+        let h1_x2 = 659.0 + pid1 + 1.5;
+        win.simulate_mouse_down(point(px(h1_x2), px(HDR_Y)), MouseButton::Left);
+        win.simulate_mouse_move(point(px(300.0), px(HDR_Y)));
+        win.simulate_mouse_up(point(px(300.0), px(HDR_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.col_w[1]), MIN_COL_W[1], "min clamp failed");
+
+        // Name|PID boundary (h0): drag +50px right → Name grows (PID shifts, width kept).
+        // Name width didn't change, so h0 is still at 657.5.
+        win.simulate_mouse_down(point(px(H0_X), px(HDR_Y)), MouseButton::Left);
+        win.simulate_mouse_move(point(px(H0_X + 50.0), px(HDR_Y)));
+        win.simulate_mouse_up(point(px(H0_X + 50.0), px(HDR_Y)), MouseButton::Left);
+        let name2 = win.read(|v, _| v.col_w[0]);
+        assert!(
+            (name2 - (name0 + 50.0)).abs() < 0.5,
+            "Name|PID drag: {name0} -> {name2} (expected +50)"
+        );
+    }
+
+    #[test]
+    fn horizontal_thumb_drags_scroll_x() {
+        let (_app, mut win) = open_view();
+        // Widen PID by 100 → overflow of 100px → horizontal scrollbar appears below the
+        // list. List area: [73, 562] (600 − topbar 48 − header 24 − line 1 − hsb 12 −
+        // status 26); the hsb row is [562, 574].
         win.simulate_mouse_down(point(px(H1_X), px(HDR_Y)), MouseButton::Left);
-        win.simulate_mouse_move(point(px(clamp_x), px(HDR_Y)));
-        win.simulate_mouse_up(point(px(clamp_x), px(HDR_Y)), MouseButton::Left);
-        assert_eq!(win.read(|v, _| v.col_w[0]), MIN_COL_W[0], "min clamp failed");
+        win.simulate_mouse_move(point(px(H1_X + 100.0), px(HDR_Y)));
+        win.simulate_mouse_up(point(px(H1_X + 100.0), px(HDR_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| content_w(&v.col_w)) > 688.0, "setup: no overflow");
+
+        // Thumb: track [200, 888], thumb ≈ 600px wide at progress 0 → grab mid-thumb.
+        win.simulate_mouse_down(point(px(500.0), px(568.0)), MouseButton::Left);
+        win.simulate_mouse_move(point(px(600.0), px(568.0)));
+        win.simulate_mouse_up(point(px(600.0), px(568.0)), MouseButton::Left);
+        let sx = win.read(|v, _| v.scroll_x);
+        // dx=100 × scale(788/688) ≈ 114.5, clamped at max_off = 100.
+        assert!(
+            (sx - 100.0).abs() < 0.5,
+            "h-thumb drag: scroll_x={sx} (expected ≈100, clamped)"
+        );
+    }
+
+    #[test]
+    fn virtualization_keeps_full_scroll_extent() {
+        let (app, mut win) = open_view();
+        assert!(win.read(|v, _| !v.rows.is_empty()));
+        // Force a layout pass so the ScrollHandle carries bounds + max_offset.
+        win.update(|_, _, cx| cx.notify());
+        app.run_until_parked();
+
+        let (total, track, max_y) = win.read(|v, _| {
+            // The extent covers *displayed* rows: collapsed app groups hide their members
+            // (TM semantics), so `rows` would over-count vs what the list actually lays out.
+            let total: f32 = v.display_rows().iter().map(|r| row_h(r.kind)).sum();
+            (
+                total,
+                v.scroll_handle.bounds().size.height.as_f32(),
+                v.scroll_handle.max_offset().y.as_f32(),
+            )
+        });
+        // Real machines have ~200 processes; virtualization must not shrink the extent.
+        assert!(total > 4000.0, "expected a long list, got {total}px");
+        // gpui convention (div.rs): max_offset = content_size - bounds, POSITIVE when the
+        // content overflows; scroll offsets are the negative counterpart.
+        let expected = total - track;
+        assert!(
+            (max_y - expected).abs() < 2.0,
+            "scroll extent wrong: max_y={max_y}, expected {expected}"
+        );
+    }
+}
+
+/// App-grouping tests (owner spec 2026-12-11, TM parity): foreground apps group per
+/// visible-window root with counts + carets; background stays flat. Deterministic
+/// synthetic frames — no dependence on what happens to be running.
+#[cfg(test)]
+mod grouping_tests {
+    use super::test_harness::{open_view, sproc, synthetic_frame};
+    use super::*;
+
+    // Geometry: list top = 73 (top bar 48 + header 24 + line 1). Apps header (COMPACT 26)
+    // occupies [73, 99]; the first root row [99, 131]. Caret zone x [212, 232].
+    const ROOT_Y: f32 = 115.0;
+    const CARET_X: f32 = 222.0;
+
+    fn apply_fixture(win: &mut gpui::TestAppWindow<ProcessesView>) {
+        win.update(|v, _, cx| {
+            v.apply_frame(synthetic_frame(vec![
+                sproc(100, 1, "shell.exe", true),
+                sproc(101, 100, "helper.exe", false),
+                sproc(102, 100, "tool.exe", true),
+                sproc(103, 102, "tool-child.exe", false),
+            ]));
+            cx.notify();
+        });
+    }
+
+    fn vis_kinds(win: &gpui::TestAppWindow<ProcessesView>) -> Vec<RowKind> {
+        win.read(|v, _| v.display_rows().iter().map(|r| r.kind.clone()).collect())
+    }
+
+    #[test]
+    fn app_groups_collapse_by_default_and_expand_on_caret_click() {
+        let (_app, mut win) = open_view();
+        apply_fixture(&mut win);
+
+        // Two groups (shell + tool), roots name-sorted, each with count 2.
+        let roots: Vec<(u32, usize)> = win.read(|v, _| {
+            v.rows
+                .iter()
+                .filter(|r| r.kind == RowKind::AppRoot)
+                .map(|r| (r.pid, r.count))
+                .collect()
+        });
+        assert_eq!(roots, vec![(100, 2), (102, 2)], "expected shell + tool groups");
+
+        // Aggregated group values (2 × 100 MiB members).
+        let mems: Vec<f64> = win.read(|v, _| {
+            v.rows
+                .iter()
+                .filter(|r| r.kind == RowKind::AppRoot)
+                .map(|r| r.mem_mib)
+                .collect()
+        });
+        assert!(mems.iter().all(|m| (m - 200.0).abs() < 0.01), "agg mem: {mems:?}");
+
+        // Collapsed by default: only headers + roots display.
+        assert_eq!(
+            vis_kinds(&win),
+            vec![
+                RowKind::AppsHeader,
+                RowKind::AppRoot,
+                RowKind::AppRoot,
+                RowKind::BackgroundHeader
+            ],
+            "collapsed default wrong"
+        );
+
+        // Caret click on the shell root expands it (member appears under the root).
+        win.simulate_mouse_down(point(px(CARET_X), px(ROOT_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.expanded.contains(&100)), "caret click did not expand");
+        assert_eq!(
+            vis_kinds(&win),
+            vec![
+                RowKind::AppsHeader,
+                RowKind::AppRoot,
+                RowKind::AppMember,
+                RowKind::AppRoot,
+                RowKind::BackgroundHeader
+            ],
+            "expanded display wrong"
+        );
+
+        // Clicking the caret again collapses.
+        win.simulate_mouse_down(point(px(CARET_X), px(ROOT_Y)), MouseButton::Left);
+        assert!(!win.read(|v, _| v.expanded.contains(&100)), "caret re-click did not collapse");
+        assert_eq!(vis_kinds(&win).len(), 4, "collapsed display wrong");
+    }
+
+    #[test]
+    fn search_shows_matching_roots_and_members() {
+        let (_app, mut win) = open_view();
+        apply_fixture(&mut win);
+        win.update(|v, _, cx| {
+            v.query = "helper".to_string();
+            cx.notify();
+        });
+        // Root doesn't match but its member does → root shows (so the member isn't orphaned)
+        // plus the matching member; everything else filters out.
+        assert_eq!(
+            vis_kinds(&win),
+            vec![
+                RowKind::AppsHeader,
+                RowKind::AppRoot,
+                RowKind::AppMember,
+                RowKind::BackgroundHeader
+            ],
+            "search display wrong"
+        );
+        let names: Vec<String> = win.read(|v, _| {
+            v.display_rows()
+                .iter()
+                .filter(|r| r.kind == RowKind::AppMember)
+                .map(|r| r.name.clone())
+                .collect()
+        });
+        assert_eq!(names, vec!["helper.exe".to_string()]);
+    }
+}
+
+/// Pure-data sort tests (no window): group-aware re-ordering keeps member subtrees intact.
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+
+    fn row(kind: RowKind, pid: u32, name: &str, cpu: f64) -> Row {
+        Row {
+            kind,
+            pid,
+            depth: if kind == RowKind::AppMember { 1 } else { 0 },
+            name: name.to_string(),
+            cpu,
+            mem_mib: 0.0,
+            count: 0,
+        }
+    }
+
+    #[test]
+    fn sort_moves_whole_groups_and_keeps_headers() {
+        let mut rows = vec![
+            row(RowKind::AppsHeader, 0, "", 0.0),
+            row(RowKind::AppRoot, 1, "zebra.exe", 5.0),
+            row(RowKind::AppMember, 2, "zebra-child.exe", 1.0),
+            row(RowKind::AppRoot, 3, "alpha.exe", 9.0),
+            row(RowKind::BackgroundHeader, 0, "", 0.0),
+            row(RowKind::Proc, 4, "svc.exe", 2.0),
+        ];
+        resort_rows_impl(&mut rows, SortSpec { column: SortColumn::Cpu, desc: false });
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        // Ascending CPU: zebra(5.0) ranks before alpha(9.0); whole groups move together.
+        assert_eq!(
+            names,
+            vec![
+                "",                  // Apps header stays
+                "zebra.exe",         // group root (5.0)
+                "zebra-child.exe",   // its member follows the group
+                "alpha.exe",         // group root (9.0)
+                "",                  // Background header stays
+                "svc.exe",
+            ]
+        );
+    }
+
+    #[test]
+    fn headers_hold_their_blocks_under_sort() {
+        // resort_rows_impl never reorders headers out of place: the apps block stays above
+        // the background header no matter the sort spec.
+        let mut rows = vec![
+            row(RowKind::AppsHeader, 0, "", 0.0),
+            row(RowKind::AppRoot, 1, "b.exe", 0.0),
+            row(RowKind::BackgroundHeader, 0, "", 0.0),
+            row(RowKind::Proc, 2, "a.exe", 0.0),
+        ];
+        resort_rows_impl(&mut rows, SortSpec { column: SortColumn::Name, desc: true });
+        assert_eq!(rows[0].kind, RowKind::AppsHeader);
+        assert_eq!(rows[2].kind, RowKind::BackgroundHeader);
+        assert_eq!(rows[1].name, "b.exe");
+        assert_eq!(rows[3].name, "a.exe");
+    }
+
+    #[test]
+    fn toggle_sort_cycles_three_states() {
+        // up → down → default, per column; a different column restarts at up.
+        let s1 = toggle_sort(None, SortColumn::Cpu);
+        assert_eq!(s1, Some(SortSpec { column: SortColumn::Cpu, desc: false }));
+        let s2 = toggle_sort(s1, SortColumn::Cpu);
+        assert_eq!(s2, Some(SortSpec { column: SortColumn::Cpu, desc: true }));
+        let s3 = toggle_sort(s2, SortColumn::Cpu);
+        assert_eq!(s3, None);
+        let s4 = toggle_sort(s3, SortColumn::Mem);
+        assert_eq!(s4, Some(SortSpec { column: SortColumn::Mem, desc: false }));
+        // Switching mid-cycle restarts the new column at up.
+        let s5 = toggle_sort(Some(SortSpec { column: SortColumn::Cpu, desc: true }), SortColumn::Name);
+        assert_eq!(s5, Some(SortSpec { column: SortColumn::Name, desc: false }));
     }
 }
