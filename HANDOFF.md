@@ -2,12 +2,37 @@
 
 ## Current state (2026-12-11)
 
+- **PHASE 3 COMPLETE (owner 22:32 UTC "add to p4 and finish p3").** Parity gaps folded into
+  Phase 4 (`58c34af`); 3.2 and 3.3 landed this session.
+  - **3.2 (`7e4adc4` + `eec704d`):** keybinding model (Action/KeyChord, `key_<id>=` ini
+    lines, defaults EndTask=Delete / FocusSearch=Ctrl+F), binding dispatch FIRST in on_key,
+    Up/Down selection navigation; settings dialog gains a shortcut rebind editor (click →
+    capture next key; Esc cancels, Backspace clears) + toolbar layout toggles (hide Run-new-
+    task / End-task buttons, persisted, render respects them). Geometry re-measured by
+    click-scan (dialog 340→566 est; all settings_tests y-constants re-derived). **Real bug
+    caught en route:** a scan test wrote `show_end_task=false` into the REAL %APPDATA%
+    settings.ini — repaired (file removed; predated no owner change) and `open_view` made
+    hermetic (full Settings::default() reset + per-test scratch settings_path). Suite 236/0/7.
+  - **3.3 (`8c31aaa` + `5f44306`):** buildable scope done — installer/NGTM.iss (Inno Setup 6,
+    per-user), installer/scoop/ngtm.json (template; hash auto-refreshed), scripts/package.ps1
+    (PS 5.1-compatible: release → portable zip → SHA256SUMS → manifest refresh → optional
+    iscc), THIRD_PARTY_LICENSES.md from the real build graph (`cargo tree --workspace`, 268
+    crates, zero unknown; scripts/third_party_licenses.py), docs/distribution.md. **Portable
+    exe verified standalone** (clean-dir extract, ran with no other instance, liveness/threads/
+    handles/responding). **Owner blockers surfaced, not guessed:** code-signing cert, Scoop
+    bucket repo + release URLs (OWNER_REPO placeholders), update infra (app never phones home),
+    Inno Setup install decision (no-install ruling stands until owner says otherwise).
+  - Delivered instance redeployed WITH 3.2: **pid 9336** via schtasks "NGTM" (WS 69.9 MB,
+    70 threads, 771 handles, responding).
+
 - **3.5 visual pass DONE (owner 22:30 UTC: "3.5 looks great").** Grouping parity + heat gradient
   confirmed. Owner then asked when old-TM **feature parity** lands (Processes has no Net column;
   the Performance tab is far from TM's screenshot). Gaps recorded on the PLAN board as an
   **UNSCHEDULED "TM feature parity" section** pending owner ordering; per-process net + GPU were
   already Phase 4 (deferred), the rest (per-disk tiles, per-adapter Net tiles, CPU GHz) were not
-  on the board at all. Answered + awaiting steer: schedule parity as its own phase vs leave it.
+  on the board at all. **Resolved by owner 22:32 UTC: "add to p4"** — gaps folded into the
+  Phase 4 board (`58c34af`), recommended internal order: per-adapter Net tiles → per-disk
+  tiles → CPU GHz → machine-wide GPU → GPU detail pane → per-process Net.
 
 - **3.4 COMPLETE (owner "finish 3.4" 21:42 UTC).** Both remaining sub-items landed; benchmark
   round 1 was already reported 20:25 UTC. Suite **226/0/7** throughout.

@@ -192,12 +192,35 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   expanded). Persisted as `nav=expanded|collapsed` in settings.ini; the settings dialog has a
   Navigation section (With labels / Icons only). Viewport/columns refit on toggle (688↔832 at
   900w). Suite 214/0/7. — lead
-- 🟡 **3.2** Keyboard-first + remappable shortcuts; layout editor (hide toolbar buttons). — lead
-  **IN PROGRESS (owner 22:32 UTC "finish p3").**
-- 🟡 **3.3** Installer + Scoop bucket + portable exe + signed updates (mirror Arke model). — worker
-  **IN PROGRESS (owner 22:32 UTC "finish p3").** Buildable now: portable exe verify, installer
-  script, Scoop manifest. Blocked on owner resources: code-signing cert, update infra, Scoop
-  bucket repo — will surface, not guess.
+- ✅ **3.2** Keyboard-first + remappable shortcuts; layout editor (hide toolbar buttons).
+  **LANDED (owner 22:32 UTC "finish p3").** 3.2a (`7e4adc4`): Action enum (EndTask/
+  RunNewTask/FocusSearch/Efficiency) + KeyChord parse/format/matches; bindings persisted
+  as `key_<id>=` ini lines (missing line keeps default, empty unassigns); defaults
+  EndTask=Delete, FocusSearch=Ctrl+F, others unassigned. `on_key` dispatches bindings
+  FIRST (rebindings always win over type-anywhere); Up/Down move the selection through
+  the list (headers skipped, clamped). 3.2b (`eec704d`): settings dialog grows Keyboard
+  shortcuts (click row → capture next keystroke; Esc cancels, Backspace clears, bare
+  modifiers inert) + Toolbar layout toggles (show/hide Run-new-task / End-task buttons,
+  persisted `show_run_task=`/`show_end_task=`; toolbar render respects them). Geometry
+  re-measured by click-scan (dialog grew 340→566 est; all section y-constants shifted up).
+  Test hygiene bug caught en route: a scan test wrote `show_end_task=false` into the REAL
+  %APPDATA% ini — file repaired (removed; predated no owner change) and `open_view` made
+  hermetic (full Settings::default() reset + per-test scratch settings_path). Suite 236/0/7.
+- ✅ **3.3** Installer + Scoop bucket + portable exe + signed updates (mirror Arke model).
+  **BUILDABLE SCOPE LANDED (owner 22:32 UTC "finish p3"); remaining items are owner-resource
+  blockers, surfaced not guessed.** `8c31aaa` + `5f44306`: installer/NGTM.iss (Inno Setup 6,
+  per-user/no-admin, close-apps guard); installer/scoop/ngtm.json (manifest template with
+  checkver/autoupdate); scripts/package.ps1 (release build → portable zip → SHA256SUMS →
+  manifest refresh; compiles the installer when iscc is present — PS 5.1-compatible);
+  THIRD_PARTY_LICENSES.md generated from the REAL build graph (`cargo tree --workspace`:
+  268 crates, zero unknown) by scripts/third_party_licenses.py; docs/distribution.md.
+  **Portable exe VERIFIED standalone** (zip extracted clean, ran with no other instance,
+  liveness + 70 threads + 794 handles + responding). **Owner blockers:** (1) code-signing
+  cert (everything unsigned → SmartScreen), (2) Scoop bucket repo + release URLs (manifest
+  placeholders OWNER_REPO), (3) update infrastructure (nothing phones home today),
+  (4) Inno Setup install decision (declined-by-default per the 2026-12-11 no-install
+  ruling — say the word and `winget install JRSoftware.InnoSetup` goes in).
+  Delivered instance redeployed with 3.2: pid 9336, WS 69.9 MB.
 - ✅ **3.4** Benchmarks vs TM / Process Explorer; ARM64 build; crash-isolation review. — lead.
   **Benchmark round 1 DONE (2026-12-11 20:23 UTC):** 5-round cold-start protocol (alternating
   launch order, kill-verified, new-pid guards; footprint/WS/private bytes + idle/startup CPU +
