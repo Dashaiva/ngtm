@@ -103,6 +103,11 @@ recorded here before moving on.
   with the existing state-poll outcomes (TM semantics: enabled for Running + Paused); rides the
   ngtm-svc worker + optimistic status line; toolbar is now Start/Stop/Restart; bogus-name
   round-trips verified (mapped 1060). Remaining Services deltas: context menu, on-demand UAC.
+- ✅ **Hide-to-tray fix** **LANDED** (`1c0be82`): owner report "app didn't load with ctrl/alt/t"
+  — root cause: X-close quit the whole app, leaving nothing to summon. X / Alt+F4 now hide the
+  window to the tray (`on_window_should_close` veto + `ShowWindow SW_HIDE`); the app stays
+  resident (sampler slows to 5 s ticks) and Ctrl+Alt+T / tray / Show always bring it back.
+  Exit-from-tray is the only full-quit path. Suite 153/7 green; hotkey probe re-passed. — lead
 
 ## Phase 3 — Polish & release
 

@@ -148,10 +148,15 @@ line (the app's own brand tokens), 32px, pure pixel math (unit-tested) + GDI ass
 main window's HWND comes from gpui's `HasWindowHandle` impl. R6 everywhere: a taken hotkey
 degrades to tray-only, icon failure means no tray icon, shell failure means no shell — the app
 never crashes over it. **2.7c lifecycle polish:** the window title is set via `SetWindowTextW`
-from the window init (gpui's `WindowOptions` has no title field; one constant — `NGTM`); and
-X-close now retires the tray icon cleanly — gpui runs `on_app_quit` handlers before the process
-exits (verified: last-window-close → `cx.quit()` → observers), and the shutdown is
-bounded-blocking, so NIM_DELETE lands first (no ghost icon). Honest v1 deltas: the tooltip text
+from the window init (gpui's `WindowOptions` has no title field; one constant — `NGTM`).
+**Hide-to-tray (`1c0be82`):** X / Alt+F4 hides the window to the tray instead of quitting —
+gpui's `on_window_should_close` vetoes the close (false → the window lives; verified against
+gpui-0.3 source that shutdown destroys windows via `windows.clear → Drop → DestroyWindow` with
+no WM_CLOSE, so the quit path is unaffected). The app stays resident (sampler slows to 5 s ticks
+via the existing `Sampler::set_visible`) and Ctrl+Alt+T / tray double-click / Show always bring
+it back. **Exit-from-tray is the only full-quit path** — gpui then runs `on_app_quit` handlers
+before the process exits and the shutdown is bounded-blocking, so NIM_DELETE lands first (no
+ghost icon). Honest v1 deltas: the tooltip text
 is a constant; no single-instance guard yet (a second instance degrades to tray-only per R6).
 
 ## 4. Iconography

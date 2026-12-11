@@ -8,15 +8,16 @@
   **2.5 Performance page** (`3a84429`) + **app identity icons** (`ce75e80`) + **2.6a Startup
   page** (`d75b29a`) + **2.6b Services page** (`754d6c2`) + **2.6c Details page** (`0659ad6`) +
   **2.7a Users page** (`0956f5e`) + **2.7b tray + global hotkey** (`663d860`) + **2.7c title
-  + ghost-free tray retirement** (`6dc348f`) + **2.8 Services Restart** (`049870c`).
-  Suite 153/7 green. **Phase 2 UI pages complete + summonable.** Clean-exit
+  + ghost-free tray retirement** (`6dc348f`) + **2.8 Services Restart** (`049870c`) +
+  **hide-to-tray fix** (`1c0be82`). Suite 153/7 green. **Phase 2 UI pages complete + summonable.** Clean-exit
   mystery CLOSED by owner ("don't hunt") — operational note: owner-delivered instances must be
   launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
   reaped when the session ends (verified: detached instance survives, session children vanish
-  clean — no crash artifacts either way). **Current instance: pid 5248** (2.8 build,
-  detached schtasks launch, WS 71.8 MB, 70 threads, window title "NGTM" verified via
-  MainWindowTitle; session lineage 8680 → 14080 → 1000 → 16464 → 1988 → 14868 → 5248, each killed
-  before its successor).
+  clean — no crash artifacts either way). **Current instance: pid 1556** (hide-to-tray build
+  `1c0be82`, detached schtasks launch, WS 71 MB, 70 threads, window title "NGTM" verified via
+  MainWindowTitle). Predecessor 5248 (2.8 build) exited clean before this session — the owner
+  closed its window, which under the pre-fix build quit the app entirely; that is the bug the
+  hide-to-tray fix addresses.
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -41,7 +42,7 @@
   identity icons) · **`d75b29a`** (2.6a Startup page) · **`754d6c2`** (2.6b Services page) ·
   **`0659ad6`** (2.6c Details page) · **`0956f5e`** (2.7a Users page) · `663d860` (2.7b tray
   + global hotkey) · `5ad2ccf` (docs 2.7a+2.7b) · `6dc348f` (2.7c title + ghost-free tray) ·
-  `f1b2246` (docs 2.7c) · **`049870c`** (2.8 Services Restart — current).
+  `f1b2246` (docs 2.7c) · `049870c` (2.8 Services Restart) · **`1c0be82`** (hide-to-tray fix — current).
 - **Builds/tests:** `cargo test --workspace` → **153 passed, 7 ignored** (19 core, 47 platform,
   91 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), `nt_matches_toolhelp_baseline` (AV-crashes on
@@ -277,9 +278,12 @@
    the tray shows the brand mark (charcoal tile + orange pulse line); double-click summons the
    window; right-click → Show / Exit; **Ctrl+Alt+T** summons from anywhere (even while another
    window is focused). Headless-verified (foreign-process RegisterHotKey fails 1409 while the
-   app runs) — the owner pass is the visual confirmation. 2.7c: closing via X now retires the
-   tray icon cleanly (on_app_quit + bounded-blocking shutdown) — close via X and check the icon
-   disappears; Exit-from-tray is the other clean quit path.
+   app runs) — the owner pass is the visual confirmation. **hide-to-tray fix (`1c0be82`):** X /
+   Alt+F4 now hide the window to the tray instead of quitting — the app stays resident (sampler
+   slows to a 5 s tick), so Ctrl+Alt+T / tray double-click / "Show NGTM" always bring it back;
+   **Exit-from-tray is the only full-quit path** (and when the tray icon finally disappears).
+   Owner pass: close via X → the window hides but the app runs (icon stays); Ctrl+Alt+T
+   re-summons; tray Exit quits and the icon vanishes.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
