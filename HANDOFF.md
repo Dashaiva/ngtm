@@ -2,15 +2,17 @@
 
 ## Current state (2026-12-11)
 
-- **FINAL SWEEP DONE (owner ask 21:30 UTC: "last opportunities ... be creative").** Verdict: the
-  pipeline is at the floor of this design — nothing left above 0.1 ms except one optional lever.
-  Findings in docs/telemetry-perf-review.md ("Final sweep" section): **S1** cross-tick handle
-  cache for IO counters (~0.22 ms / 13%; probes proved zombie-safety + pid-reuse exactness;
-  recommendation SKIP unless the owner wants the last 13% — handle-lifecycle complexity vs a
-  2x-under-target tick); **S2** name-decode skip on cache hit (~0.02-0.04 ms, needs Arc<str>
-  ripple — skip); **S3** NT headroom shrink (~0.01 ms — skip). Everything else measured
-  negligible (prev clone 0.008, EnumWindows 0.02, grouping 0.032, UI maps trivial, icons
-  already worker-threaded). Awaiting owner steer on S1.
+- **S1 LANDED (owner "do s1" 21:34 UTC) — telemetry perf work COMPLETE.** Cross-tick IO handle
+  cache (`IO_HANDLES`): open+close pair was 0.178 ms/tick of the 0.384 ms IO core; one handle
+  per live pid, pruned against the live set each snapshot (CloseHandle on eviction), dropped on
+  failed query, poison-recovering lock, R6 throughout. Safety probed first (zombie check: held
+  handles don't pollute the NT table; pid-reuse: impossible while the handle is held).
+  Suite **226/0/7** (+2 tests incl. NtQueryInformationProcess basic-info pid validation — note:
+  PROCESS_BASIC_INFORMATION.UniqueProcessId is at offset 32, ExitStatus leads; first read of
+  offset 0 was wrong and the test caught it). Measured: snapshot 1.22 → 1.15 ms, `--bench` p50
+  1.19 → **1.08–1.12** / p99 ~1.4, sampler tick 1.60 → 1.55 ms. WS unchanged (71.6 MB).
+  Delivered build: pid 17576 via schtasks "NGTM". Full arc: tick p50 2.76 → 1.08 ms (−61%).
+  Review doc: docs/telemetry-perf-review.md. telprof at `..\telprof` (scratch, uncommitted).
 
 - **PERF CHUNKS P1+P2+P3 ALL LANDED (owner "go" 20:54 UTC).** Tick p50 **2.76 → 1.22 ms
   (−56%)**, p99 3.24 → ~1.65 ms (213 procs; review projected ~1.6 — beat it). Suite 221/0/7.

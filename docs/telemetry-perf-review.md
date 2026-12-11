@@ -187,3 +187,10 @@ The warm-start buffer zeroes ~need+256 KiB per tick; shrinking the headroom save
 Remaining tick anatomy (~1.6-1.7 ms): NT query+decode ~0.7, IO core ~0.38,
 friendly-cache hits ~0.05, EnumWindows ~0.02, system core ~0.02, net amortized
 ~0.27. Nothing left above 0.1 ms except the S1 lever.
+
+### S1 status: IMPLEMENTED (owner "do s1" 21:34 UTC)
+
+Cross-tick IO handle cache landed: snapshot p50 1.22 -> 1.15 ms; --bench tick
+p50 1.19 -> 1.08-1.12 ms, p99 ~1.4; sampler tick 1.60 -> 1.55 ms. Suite 226/0/7.
+Footprint unchanged; handle count +~210 by design (pruned on pid exit).
+S2/S3 remain rejected as measured.

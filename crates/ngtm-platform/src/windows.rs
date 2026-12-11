@@ -198,26 +198,118 @@ fn nt_wide_to_string(s: &NT_UNICODE_STRING, base: *const u8, end: *const u8) -> 
 /// (`process_details::details_of_pid`) — the per-tick `GetProcessMemoryInfo` ran for every
 /// process but displayed nowhere except the Details page (docs P2, ~0.45 ms/tick).
 ///
+/// IO handles are cached across ticks (S1, final sweep): the open+close syscall pair was
+/// ~0.18 ms/tick of the IO core; one handle per live pid turns the per-tick cost into a pure
+/// query. See `io_handle_for` for the safety argument.
+///
 /// `create_time` is the record-decoded creation time (FILETIME ticks), used as the pid-reuse
 /// guard for the per-pid friendly-name cache: a hit with a *different* creation time means the
 /// pid was recycled and the cache must be re-queried, not trusted (docs P1).
 fn per_process_extras(pid: u32, create_time: u64) -> (u64, u64, Option<String>) {
-    // SAFETY: plain Win32 calls with documented contracts; the handle is closed on every path.
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if bad_handle(h) {
-            return (0, 0, None);
-        }
-        let mut io: IO_COUNTERS = mem::zeroed();
-        let io_ok = GetProcessIoCounters(h, &mut io) != 0;
-        let friendly = friendly_cached(pid, create_time, h);
-        CloseHandle(h);
-        (
-            if io_ok { io.ReadTransferCount } else { 0 },
-            if io_ok { io.WriteTransferCount } else { 0 },
-            friendly,
-        )
+    let h = io_handle_for(pid);
+    if bad_handle(h) {
+        return (0, 0, None);
     }
+    // SAFETY: plain Win32 calls with documented contracts; the handle belongs to the cache
+    // (pruning owns its lifetime) and must NOT be closed here.
+    let mut io: IO_COUNTERS = unsafe { mem::zeroed() };
+    let io_ok = unsafe { GetProcessIoCounters(h, &mut io) } != 0;
+    if !io_ok {
+        // Process exited or access revoked mid-tick: retire the handle so a later tick opens
+        // fresh (the pid leaves the table anyway; pruning would catch it — this is belt-and-
+        // suspenders for the same-tick case).
+        drop_io_handle(pid);
+    }
+    // P1: friendly-cache hits need no handle work; a miss queries the path via this handle.
+    let friendly = friendly_cached(pid, create_time, h);
+    (
+        if io_ok { io.ReadTransferCount } else { 0 },
+        if io_ok { io.WriteTransferCount } else { 0 },
+        friendly,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Cross-tick IO handle cache (S1, docs/telemetry-perf-review.md "Final sweep")
+// ---------------------------------------------------------------------------
+//
+// Measured: the per-tick IO core (open + GetProcessIoCounters + close x ~210 procs) cost
+// 0.384 ms, of which the open/close syscall pair alone was 0.178 ms. Holding one handle per
+// live pid cuts the tick cost to the pure query (~0.167 ms). Both safety questions were
+// probed empirically (telprof M10/Z) before building this:
+//
+// - Zombie check: an exited process whose handle we hold does NOT reappear in the NT table,
+//   so pruning against the live pid set releases it (CloseHandle) the moment it leaves.
+// - Pid reuse: the kernel keeps the process object (and its pid) alive until the last handle
+//   closes, so a pid cannot be recycled while its handle is cached — (pid -> handle) is
+//   exact by construction; no per-tick validation syscall needed.
+//
+// R6: every failure path degrades to zeros / a fresh open, never a failed tick.
+
+/// pid -> held process handle (IO counters; also serves the friendly-name path query).
+static IO_HANDLES: OnceLock<Mutex<HashMap<u32, SendHandle>>> = OnceLock::new();
+
+/// Raw `HANDLE`s are not `Send`/`Sync`. Sound here: the cache only ever moves a handle
+/// between lock sections on the sampler thread (one owner per entry; closes happen under
+/// the same lock or in the single-threaded prune).
+#[derive(Clone, Copy)]
+struct SendHandle(HANDLE);
+unsafe impl Send for SendHandle {}
+unsafe impl Sync for SendHandle {}
+
+fn io_handles() -> &'static Mutex<HashMap<u32, SendHandle>> {
+    IO_HANDLES.get_or_init(Default::default)
+}
+
+/// Lock with poison recovery: the critical sections below cannot panic mid-mutation, so a
+/// poisoned lock still holds consistent data (R6: degrade, never fail the tick).
+#[inline]
+fn io_lock() -> std::sync::MutexGuard<'static, HashMap<u32, SendHandle>> {
+    io_handles().lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Peek without opening (test/diagnostic helper).
+#[cfg(test)]
+fn io_handle_cached(pid: u32) -> Option<HANDLE> {
+    io_lock().get(&pid).map(|h| h.0)
+}
+
+/// The cached handle for `pid`, opening + caching one on a miss. Null/invalid on open failure
+/// (protected processes — R6/R7 graceful). Callers must NOT close it; pruning owns lifetime.
+fn io_handle_for(pid: u32) -> HANDLE {
+    if let Some(&h) = io_lock().get(&pid) {
+        return h.0;
+    }
+    // SAFETY: OpenProcess with the documented contract; a failed open returns invalid and is
+    // never cached. The fresh handle goes straight into the cache (poison-recovering lock).
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if bad_handle(h) {
+        return h;
+    }
+    io_lock().insert(pid, SendHandle(h));
+    h
+}
+
+/// Remove + close one pid's handle (query failed: the process is gone or access revoked).
+fn drop_io_handle(pid: u32) {
+    if let Some(h) = io_lock().remove(&pid) {
+        // SAFETY: the cache owned this handle; closing it here is the only close path.
+        unsafe { CloseHandle(h.0); }
+    }
+}
+
+/// Close + evict handles for pids no longer in the snapshot (bounded ~pid-count growth).
+fn prune_io_handles(live: &HashSet<u32>) {
+    io_lock().retain(|pid, h| {
+        if live.contains(pid) {
+            true
+        } else {
+            // SAFETY: the cache owned this handle; the pid left the table, so the process is
+            // gone (or exiting) — closing releases the object and any retained memory.
+            unsafe { CloseHandle(h.0); }
+            false
+        }
+    });
 }
 
 /// Snapshot the whole process table with one NT call. Memory, CPU time and thread counts come
@@ -572,6 +664,7 @@ pub fn snapshot_processes() -> Vec<ProcCounters> {
     }
     let live: HashSet<u32> = out.iter().map(|p| p.pid).collect();
     prune_friendly_by_pid(&live);
+    prune_io_handles(&live);
     out
 }
 
@@ -1224,6 +1317,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// S1: the IO handle cache reuses one open per pid; the handle provably refers to the
+    /// expected process; drop + re-open work.
+    #[test]
+    fn io_handle_cache_reuses_and_validates() {
+        // Verify the handle's pid via NtQueryInformationProcess(ProcessBasicInformation):
+        // windows-sys 0.61 exports neither GetProcessIdOfHandle (absent from the MSVC stub
+        // lib too) nor a basic-info helper here, and ntdll is already linked in this module.
+        // Layout is the WDK-documented PROCESS_BASIC_INFORMATION (note: ExitStatus leads —
+        // UniqueProcessId sits at offset 32, NOT 0; reading offset 0 was this test's first bug).
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtQueryInformationProcess(
+                process_handle: HANDLE,
+                process_information_class: u32,
+                process_information: *mut c_void,
+                process_information_length: u32,
+                return_length: *mut u32,
+            ) -> i32;
+        }
+        #[repr(C)]
+        struct ProcessBasicInfo {
+            exit_status: i32,      // 0x00
+            peb_base_address: u64, // 0x08
+            affinity_mask: u64,    // 0x10
+            base_priority: i32,    // 0x18
+            unique_process_id: u64,// 0x20
+            inherited_from_unique_process_id: u64, // 0x28
+        }
+        const PROCESS_BASIC_INFORMATION: u32 = 0;
+        let pid_of = |h: HANDLE| -> u32 {
+            let mut info: ProcessBasicInfo = unsafe { mem::zeroed() };
+            let mut ret = 0u32;
+            // SAFETY: class 0 writes the struct above (48 bytes) into the live zeroed local;
+            // the buffer length matches its size exactly.
+            let status = unsafe {
+                NtQueryInformationProcess(
+                    h,
+                    PROCESS_BASIC_INFORMATION,
+                    &mut info as *mut ProcessBasicInfo as *mut c_void,
+                    mem::size_of::<ProcessBasicInfo>() as u32,
+                    &mut ret,
+                )
+            };
+            if status != 0 {
+                return 0;
+            }
+            info.unique_process_id as u32
+        };
+        let pid = std::process::id();
+        let h1 = io_handle_for(pid);
+        assert!(!bad_handle(h1), "self handle must open");
+        let h2 = io_handle_for(pid);
+        assert_eq!(h1, h2, "second call must reuse the cached handle");
+        // The cached handle really refers to this process (S1 exactness, live-checked).
+        assert_eq!(pid_of(h1), pid, "cached handle refers to the wrong process");
+        // Drop removes the entry; a later call opens fresh.
+        drop_io_handle(pid);
+        assert!(io_handle_cached(pid).is_none(), "dropped entry must be gone");
+        let h3 = io_handle_for(pid);
+        assert!(!bad_handle(h3), "re-open after drop must work");
+        // Cached query agrees with a fresh open+query on the same process (counters are
+        // cumulative: cached <= fresh, and the gap is one test's duration — tiny).
+        let q = |h: HANDLE| {
+            let mut io: IO_COUNTERS = unsafe { mem::zeroed() };
+            unsafe { GetProcessIoCounters(h, &mut io) };
+            (io.ReadTransferCount, io.WriteTransferCount)
+        };
+        let cached = q(h3);
+        let h_fresh = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        assert!(!bad_handle(h_fresh));
+        let fresh = q(h_fresh);
+        unsafe { CloseHandle(h_fresh); }
+        drop_io_handle(pid); // tidy: leave no entry behind for parallel tests
+        assert!(fresh.0 >= cached.0 && fresh.0 - cached.0 < (64 << 20), "read counters diverged: {cached:?} vs {fresh:?}");
+        assert!(fresh.1 >= cached.1 && fresh.1 - cached.1 < (64 << 20), "write counters diverged: {cached:?} vs {fresh:?}");
+    }
+
+    /// S1: pruning against the live set evicts entries for pids no longer live. (The evicted
+    /// handle is closed inside the retain closure — deliberately not re-queried here: a closed
+    /// handle value could be reused by a parallel test's OpenProcess in the microsecond window,
+    /// making any post-close query flaky. The eviction contract is what the cache owns.)
+    #[test]
+    fn prune_io_handles_closes_evicted() {
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
+        assert!(!bad_handle(h));
+        let fake_pid = u32::MAX - 1;
+        io_lock().insert(fake_pid, SendHandle(h));
+        let live: HashSet<u32> = [std::process::id()].into_iter().collect();
+        prune_io_handles(&live);
+        assert!(io_handle_cached(fake_pid).is_none(), "evicted entry must be gone");
     }
 
     /// The P4 warm start: a successful query records its `ret_len`, and the next query starts
