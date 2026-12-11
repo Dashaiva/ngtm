@@ -4,10 +4,10 @@
 
 - **Session 2026-12-11 (afternoon, owner awake):** owner visual pass on the scrollbar build
   closed with "Looks good" (15:46 UTC). Owner directive (15:48 UTC): **"Keep going until
-  you're ready to start 3.4"** — working the Phase 2c polish queue (Details live-refresh ✅
-  `2662f23` → Services context menu ✅ `53748e6` → svchost service name ✅ `864bf01` →
-  on-demand UAC ✅ `b11efec` → Disk column),
-  then 3.1 themes, stopping at 3.4's starting line to report (3.4 needs owner input:
+  you're ready to start 3.4"** — the Phase 2c polish queue is COMPLETE (Details live-refresh
+  ✅ `2662f23` → Services context menu ✅ `53748e6` → svchost service name ✅ `864bf01` →
+  on-demand UAC ✅ `b11efec` → Disk column ✅ `d99eae7`); next is 3.1 themes,
+  then stop at 3.4's starting line to report (3.4 needs owner input:
   benchmark methodology, TM baseline confirmation, Process Explorer availability). Release
   rebuild + schtasks relaunch + smoke at the end of the polish queue and after 3.1 (natural
   checkpoints); owner instance stays on the current build between them.
@@ -25,11 +25,9 @@
   mystery CLOSED by owner ("don't hunt") — operational note: owner-delivered instances must be
   launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
   reaped when the session ends (verified: detached instance survives, session children vanish
-  clean — no crash artifacts either way). **Current instance: none** — pid 15080 (scrollbar
-  build `3ca9d8e`) exited cleanly around 16:2x UTC (0 stderr bytes, no Application-error event;
-  almost certainly the owner exiting from the tray). It will be relaunched detached (schtasks)
-  on the next release build. Predecessor 7456 (2.9 build) was already closed when
-  this build landed.
+  clean — no crash artifacts either way). pid 15080 exited cleanly around 16:2x UTC (almost
+  certainly the owner exiting from the tray). **Current instance: pid 12248** (Disk-column
+  build `d99eae7`, detached schtasks launch, WS 74.2 MB, 70 threads, 0 stderr bytes).
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -60,9 +58,10 @@
   scrollbars on every page + scroll-extent fix) · `991d1da` (docs scrollbar state) ·
   `6795046` (docs plan-board hygiene) · `2662f23` (2.c1 Details live-refresh) ·
   **`53748e6`** (2.c2 Services context menu) · `767611b` (docs 2.c2) · `864bf01` (2.c3 svchost
-  hosted-service name) · `9473b3c` (docs 2.c3) · **`b11efec`** (2.c4 on-demand UAC — current).
-- **Builds/tests:** `cargo test --workspace` → **193 passed, 7 ignored** (19 core, 49 platform,
-  127 ui lib, 2 app, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
+  hosted-service name) · `9473b3c` (docs 2.c3) · `b11efec` (2.c4 on-demand UAC) · `25d2418`
+  (docs 2.c4) · **`d99eae7`** (2.c5 Disk column — current).
+- **Builds/tests:** `cargo test --workspace` → **196 passed, 7 ignored** (19 core, 49 platform,
+  130 ui lib, 2 app, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), `nt_matches_toolhelp_baseline` (AV-crashes on
   this harness — known), the real-launch smoke (`launch_smoke_direct_creates_process`;
   verified once at 2.4b), the live explorer icon check (verified once at `ce75e80`), the
@@ -82,8 +81,8 @@
   `run_new_task()` (CreateProcessW / ShellExecuteW runas); `app_icon_for_pid`/`encode_bmp32`
   (shell-icon extraction → 32bpp BMP, exe-path cache); `Sampler` (adaptive tick +
   ring-buffer history); `ngtm-core` delta math + process tree/grouping; `ngtm-ui::run()` GPUI
-  window (dark charcoal) with the live Processes page (grouping, sort/resize columns,
-  virtualization, context menu, search) + persistent toolbar (Run new task dialog / End task) +
+  window (dark charcoal) with the live Processes page (grouping, sort/resize columns + the
+  2.c5 Disk column, virtualization, context menu, search) + persistent toolbar (Run new task dialog / End task) +
   Performance page (sparkline cards from the ring buffer) + app identity icons (worker thread,
   reserved row slot, extension-drop naming rule) + Startup page (activation-time snapshot,
   Name/Status/Command columns) + Services page (SCM snapshot, click selection, text-only
@@ -256,84 +255,18 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the current build** (overnight build: `663d860` — NT bulk path plus
-   2.4b toolbar/dialog, nav/toolbar glyph icons, 2.5 Performance page, app identity icons,
-   2.6a Startup, 2.6b Services, 2.6c Details, 2.7a Users, 2.7b tray + global hotkey; a live
-   instance is left running for the owner): hover fix +
-   tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
-   names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
-   friendly AND raw exe name; `9b3707b` truncates long labels), **double-click column
-   auto-fit** (`d22fb7c` — double-click a `<>` boundary resizes that column to its widest
-   content), and **columns refit to window width on resize** (`6061cd7` — narrowing the window
-   compresses columns to fit instead of overflowing behind the horizontal scrollbar; Name is the
-   flexible column, numeric columns squeeze by headroom-share only when Name bottoms out).
-   Ask him to (a) eyeball names vs TM, (b) try double-click column autofit, (c) resize the window
-   horizontally and confirm columns compress to fit + re-expand makes room, (d) feel the wider
-   7px resize grab target (`37f0e19`; owner asked for +2px/side, open to more — one-constant
-   tweak if he wants), (e) check the Mem column's adaptive precision (`ec26633` then
-   `b69ff89`: KiB under 0.1 MiB, 2 decimals under 1, 1 decimal under 10, whole above —
-   no working set rounds to a false 0 anymore), and (f) **the "0M" data fix (`29834ad`):**
-   protected/SYSTEM rows (lsass, dwm, MsMpEng, Memory Compression, csrss, Winlogon-class
-   services) must now show real memory AND CPU instead of zeros — that was the NT bulk path
-   landing. **Clean-exit anomaly: OWNER SAYS DROP IT ("don't hunt", 2026-12-11 06:43 UTC).**
-   Three NT-build instances (pids 12236/2336/13468) exited cleanly during owner machine
-   activity — no crash dump, no WER event, empty stderr; he did not close them (he was
-   clicking/moving screens while working). Do NOT re-investigate unless he raises it again.
-   (The only crash artifacts today: the KNOWN `nt_matches_toolhelp_baseline` AV — test
-   harness exe, morning diagnosis — plus yesterday's resize-era release dumps.) **App icons**
-   (companion ask) are the separate 2.4c platform chunk — lead can do it solo (worker optional).
-   Nav labels + section collapse still await confirmation. **NEW overnight items:**
-   (g) toolbar buttons top-right — "Run new task" opens the dialog (type → Run launches and the
-   status bar reports the pid; blank → Run disabled-look; bad name → error line, dialog stays;
-   checkbox → UAC prompt; Esc/Cancel/outside-click dismiss); "End task" ends the selected row
-   (disabled-look without a selection); (h) sidebar nav glyphs (accent on the active section) +
-   toolbar icon+label buttons render cleanly at the default window size; (i) **Performance
-   page** — click the nav's Performance entry: four stacked cards (CPU/Memory/Disk/Network),
-   values filling in as the ~1 Hz history accumulates, lines growing left→right, no layout jump
-   while switching pages back and forth; (j) **app identity icons** — process rows show their
-   exe's shell icon in a reserved slot (names don't shift as icons trickle in); rows whose exe
-   has no friendly name show the name WITHOUT the .exe extension ("cmd", not "cmd.exe") once
-   the icon arrives; protected/system rows without an extractable icon keep an empty slot;
-   (k) **Startup page** — sidebar "Startup": the sign-in list (Name/Status/Command), icons on
-   rows that have an exe, disabled entries dimmed, empty list shows a caption; (l) **Services
-   page** — sidebar "Services": Name/PID/Status/Startup-type list; click a row to select it;
-   Start/Stop/Restart buttons in the top-right toolbar light up per the selected service's state
-   (Running → Stop + Restart, Stopped → Start only, Paused → Stop + Restart, pending → all dim;
-   2.8 added Restart); a started/stopped/restarted service flips its Status after the action and
-   the status bar reports the result (error services show a mapped Win32 message, e.g. code 1060
-   for a nonexistent service).
-   ⚠ Actions on a REAL service will actually start/stop it — try something harmless
-   (e.g. the MapsBroker-class demo services are usually Stopped/Manual); (m) **Details page** —
-   select a process on the Processes page, then click "Details" in the sidebar: the sheet shows
-   Command line / Path / Parent / CPU time / Memory / Handles / Threads for that process;
-   switch to another process and back to re-snapshot; with nothing selected it says so;
-   end a selected process, reopen Details — it says the process is gone instead of failing.
-   (n) **Users page** — sidebar "Users": one row per session (User / Session / Status /
-   Processes / CPU / Mem); the console session shows your username with aggregated process
-   counts; a disconnected session row shows its state dimmed. (o) **tray + hotkey (2.7b)** —
-   the tray shows the brand mark (charcoal tile + orange pulse line); double-click summons the
-   window; right-click → Show / Exit; **Ctrl+Alt+T** summons from anywhere (even while another
-   window is focused). Headless-verified (foreign-process RegisterHotKey fails 1409 while the
-   app runs) — the owner pass is the visual confirmation. **hide-to-tray fix (`1c0be82`):** X /
-   Alt+F4 now hide the window to the tray instead of quitting — the app stays resident (sampler
-   slows to a 5 s tick), so Ctrl+Alt+T / tray double-click / "Show NGTM" always bring it back;
-   **Exit-from-tray is the only full-quit path** (and when the tray icon finally disappears).
-   Owner pass: close via X → the window hides but the app runs (icon stays); Ctrl+Alt+T
-   re-summons; tray Exit quits and the icon vanishes.
-   **NEW (p) column machinery on all tabs (2.9, `c18a863`):** Startup / Services / Users now
-   behave exactly like the Processes list — click a header to sort (▲ → ▼ → default cycle),
-   drag the 7px boundary strips to resize (the columns right of them shift over), double-click
-   a strip to auto-fit that column to its widest content, resize the window and the flexible
-   column absorbs the change (the fixed columns only squeeze when the flexible one bottoms
-   out). **Owner response 2026-12-11 15:33: "the rest looks good" — but "the performance,
-   startup, details and services tabs don't have scroll bars."** Fixed same hour (`3ca9d8e`):
-   every scrollable page now has the same slim visible scrollbar as Processes, and the deeper
-   scroll-extent bug is gone (those tabs' wheel scrolling was dead too — see the GPUI notes).
-   **NEW (q) owner pass on the scrollbar build (`3ca9d8e`):** each tab that overflows shows the
-   slim scrollbar on the right; wheel + thumb drag work on Performance / Startup / Services /
-   Details / Users (thumb drag follows the pointer, clamps at the ends); the Performance cards
-   scroll when they're taller than the window; tabs whose content fits show no thumb.
-2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
+1. **3.1 themes** — light/dark/system theme mode + accent colors + density variants.
+   `tokens.rs` already supports light/dark and 7 accents (2.2a); what's needed is mode
+   selection plumbing (system = follow the Windows app-mode registry value), persistence
+   across runs, and a discoverable toggle surface (tray menu vs toolbar — decide and note
+   the choice here). Owner directive 15:48 UTC: keep building autonomously between chunks;
+   commit per chunk; release rebuild + schtasks relaunch + smoke after 3.1 lands (natural
+   checkpoint — the owner's instance stays on the current build until then).
+2. **Then STOP at 3.4's starting line and report.** 3.4 (benchmarks vs TM / Process
+   Explorer, ARM64 build, crash-isolation review) needs owner input first: benchmark
+   methodology, TM baseline confirmation (94.8 MB / 0.3% CPU), Process Explorer availability.
+
+3. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
    Rust 1.100. Owner data-refresh principle (2026-12-11): a refresh may only affect where its

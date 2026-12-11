@@ -162,7 +162,10 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   confirmation channel (GUI subsystem = no console). UAC prompt = consent gate; declining maps
   to an error; other errors never elevate. Elevated successes read "(with administrator
   rights)". +6 tests across platform/app/ui, suite 193/0/7; real-binary exit-code verified. — lead
-- ⬜ **2.c5** Per-process Disk column (IO counters already in `ProcCounters`; UI never built). — lead
+- ✅ **2.c5** Per-process Disk column **LANDED** (`d99eae7`): fifth column (read+write MiB/s,
+  pid-matched delta like CPU%, AppRoot aggregates the group, TM semantics). New `SortColumn::Disk`
+  on the shared three-state cycle; `fmt_disk` mirrors `fmt_mem`'s no-false-zero bands; auto-fit
+  measures the painted string. Suite 196/0/7. **Phase 2c polish queue complete.** — lead
 
 ## Phase 3 — Polish & release
 
