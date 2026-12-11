@@ -108,6 +108,15 @@ recorded here before moving on.
   window to the tray (`on_window_should_close` veto + `ShowWindow SW_HIDE`); the app stays
   resident (sampler slows to 5 s ticks) and Ctrl+Alt+T / tray / Show always bring it back.
   Exit-from-tray is the only full-quit path. Suite 153/7 green; hotkey probe re-passed. — lead
+- ✅ **2.9** Column machinery on **all tabs** **LANDED** (`c18a863`): owner ask "all the work we
+  did on the columns, sorting, resizing, etc. need to be implemented on all of the tabs." New
+  shared `cols.rs` (pure, unit-tested geometry: three-state sort cycle, `refit`/`max_col_w`/
+  `content_w`, `TabCols<N>` state, header-cell + drag-strip builders); Startup / Services /
+  Users get sortable headers (▲ → ▼ → default), 7px boundary drag strips (shift semantics),
+  double-click autofit, viewport refit, and the h-scrollbar fallback. Per-tab natural-order
+  snapshots back the resorts; sorts survive page reloads; the drag catcher applies column/thumb
+  drags to the active page. Processes keeps its inline copy and delegates its cycle to the
+  shared rule. Suite 174/7 green. — lead
 
 ## Phase 3 — Polish & release
 
@@ -134,9 +143,11 @@ icons** (`3da6035`: hand-drawn 16px PathBuilder glyphs, nav + toolbar) + **2.5 P
 extraction → dependency-free BMP → icon worker thread → reserved row slot; owner rule **with an
 icon, drop the file extension from the displayed name**). Overnight 2026-12-11 (owner asleep,
 autonomy granted): done tonight — 2.4b, 2.4c pass 1, 2.5, app identity icons, 2.6a Startup,
-2.6b Services, 2.6c Details, **2.7a Users, 2.7b tray + global hotkey**. **Phase 2 UI pages
-complete + summonable** — next: Phase 3 polish (themes, keyboard-first, installer) or owner
-feedback on the 2.6/2.7 pages.
+2.6b Services, 2.6c Details, **2.7a Users, 2.7b tray + global hotkey**, hide-to-tray fix
+(`1c0be82`), **2.9 column machinery on all tabs** (`c18a863` — Startup/Services/Users behave
+exactly like the Processes list: sort cycle, drag resize, autofit, refit). **Phase 2 UI pages
+complete + summonable** — next: owner feedback on the 2.6/2.7/2.9 pages, then Phase 3 polish
+(themes, keyboard-first, installer).
 
 ## Worker log (running)
 

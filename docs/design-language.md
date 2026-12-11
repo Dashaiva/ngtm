@@ -36,7 +36,7 @@ affordances are never optional, and the design language is embedded in the desig
 | **Motion** | durations + easings per Principle 6 | new |
 | **Z-layers** | content 0, sticky chrome 10, menu 100, dialog 200, tooltip 300 | new |
 | **Focus ring** | 2px accent at 60% outside the control, R8-following | new |
-| **Column widths** | defaults PID 64 / CPU 64 / Mem 80; min 40/40/48; max 400 | new |
+| **Column widths** | per-tab initial widths (design-language §5); minimums 40–140; max is dynamic (viewport − chrome − other minimums) | new |
 
 Tokens are plain `u32` colors + `f32` sizes: they map 1:1 to gpui `rgb()`/`px()` today and to
 egui `Color32`/`fe` if the R9 pivot ever happens. Toolkit-agnostic rule stands.
@@ -91,8 +91,9 @@ name = FileDescription when known, else the source name (parity with the Process
 Row derivation is pure + unit-tested: icon/friendly-name qualification = **absolute + existing**
 exe (relative paths would resolve against the GUI app's CWD — meaningless; `%var%` commands stay
 unresolved until environment expansion lands). Icons reuse the Processes worker via
-`IconKey::Path` (same reserved-slot, no-jump rule). v1 is source-ordered with no sort/resize —
-the list is short; interaction parity is a follow-up.
+`IconKey::Path` (same reserved-slot, no-jump rule). **2.9:** full column machinery — sortable
+headers, drag-resize strips, autofit, refit (the Command column is the flexible one; the icon
+slot is reserved chrome).
 
 **Services page (landed 2.6b):** one-shot SCM snapshot (`list_services`), re-fetched on **every
 nav activation and after every action reply** (an action changes the state by definition).
@@ -197,17 +198,38 @@ permanently show the previous owner's icon. **Owner naming rule:** with an icon 
 name, drop the exe extension from the display ("cmd", not "cmd.exe") — `row_label()` is the
 single source shared by the row renderer and the autofit measurer so they cannot diverge.
 
-## 5. Column interaction spec (Processes)
+## 5. Column interaction spec (all list tabs, 2.9)
 
-- **Sort:** click a header cell cycles direction (text columns start ascending, numeric start
-  descending; re-click flips). Active column shows ▲/▼ caret + brightened label. Applies
-  *within* groups: app siblings at each tree level, background flat. App-group roots sort by
-  their own key. Default: Name ascending.
-- **Resize:** 3px boundary strips between columns (cursor: col-resize). Dragging the right edge
-  of Name shrinks PID (Name flexes); right edges of PID/CPU/Mem grow their own column; Name
-  absorbs the remainder. Min 40/40/48, max 400 per column.
-- **Alignment:** header cells and row cells share identical widths and 3px boundary spacers —
-  pixel-aligned columns are non-negotiable.
+Every tabular tab — Processes, Startup, Services, Users — carries the same machinery (owner
+request 2026-12-11). The shared, pure rules live in `ngtm-ui/src/cols.rs`; the Processes page
+keeps an inline copy of its row chrome (caret zone, tree indent) but delegates its sort cycle
+to the shared rule, so the behavior has one source.
+
+- **Sort:** click a header cell to cycle **up → down → default** (▲/▼ caret + brightened
+  label on the active column; a third click restores the natural/enumeration order). Clicking
+  a different column starts it ascending. Rows resort from a natural-order snapshot (stable
+  sort — ties keep enumeration order) and the sort survives page reloads. Processes applies
+  sorting *within* groups: app siblings at each tree level (roots sort by their own key,
+  members follow), background flat.
+- **Resize:** 7px boundary strips between columns (cursor: col-resize; the generous grab
+  target is an owner request — +2px/side over the original 3px). Dragging a strip resizes the
+  column to its **left** and shifts the columns right of it over (TM semantics); max per
+  column is dynamic — viewport minus chrome and every other column's minimum. Minimums: 120
+  for text columns, 40–80 for the short ones (per-tab constants). **Double-click** a strip to
+  auto-fit that column to its widest content (real text metrics + 4px buffer, clamped into
+  [min, viewport max]).
+- **Refit on window resize:** the flexible column (Processes/Services/Users: Name/User;
+  Startup: Command) absorbs slack and deficit first; only when it bottoms out do the other
+  columns squeeze, proportional to their headroom above minimum. Manual widths of the fixed
+  columns survive until the window size changes.
+- **Overflow:** when even all-minimums exceed the viewport, a horizontal scrollbar appears
+  (shared per-tab scroll offset; the full-window drag catcher applies column/thumb drags to
+  the active page).
+- **Alignment:** header cells and row cells share identical widths and 7px boundary spacers —
+  pixel-aligned columns are non-negotiable. Headers are fixed (outside the row scroll); rows
+  scroll vertically beneath them; every interactive cell carries an id (hover invalidation).
+- **Hover:** every header cell and row gets the wash under the pointer (owner rule: feedback
+  never waits on data refresh).
 
 ## 6. Keyboard map
 

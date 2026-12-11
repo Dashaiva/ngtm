@@ -9,15 +9,15 @@
   page** (`d75b29a`) + **2.6b Services page** (`754d6c2`) + **2.6c Details page** (`0659ad6`) +
   **2.7a Users page** (`0956f5e`) + **2.7b tray + global hotkey** (`663d860`) + **2.7c title
   + ghost-free tray retirement** (`6dc348f`) + **2.8 Services Restart** (`049870c`) +
-  **hide-to-tray fix** (`1c0be82`). Suite 153/7 green. **Phase 2 UI pages complete + summonable.** Clean-exit
+  **hide-to-tray fix** (`1c0be82`) + **2.9 column machinery on all tabs** (`c18a863`). Suite
+  174/7 green. **Phase 2 UI pages complete + summonable.** Clean-exit
   mystery CLOSED by owner ("don't hunt") — operational note: owner-delivered instances must be
   launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
   reaped when the session ends (verified: detached instance survives, session children vanish
-  clean — no crash artifacts either way). **Current instance: pid 1556** (hide-to-tray build
-  `1c0be82`, detached schtasks launch, WS 71 MB, 70 threads, window title "NGTM" verified via
-  MainWindowTitle). Predecessor 5248 (2.8 build) exited clean before this session — the owner
-  closed its window, which under the pre-fix build quit the app entirely; that is the bug the
-  hide-to-tray fix addresses.
+  clean — no crash artifacts either way). **Current instance: pid 7456** (2.9 build `c18a863`,
+  detached schtasks launch, WS 71.2 MB, 70 threads, 0 stderr bytes, window title "NGTM" verified
+  via MainWindowTitle). Predecessor 1556 (hide-to-tray build) exited clean before this build —
+  the owner closed it; the hide-to-tray fix (`1c0be82`) is what makes X-close a hide.
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -42,9 +42,10 @@
   identity icons) · **`d75b29a`** (2.6a Startup page) · **`754d6c2`** (2.6b Services page) ·
   **`0659ad6`** (2.6c Details page) · **`0956f5e`** (2.7a Users page) · `663d860` (2.7b tray
   + global hotkey) · `5ad2ccf` (docs 2.7a+2.7b) · `6dc348f` (2.7c title + ghost-free tray) ·
-  `f1b2246` (docs 2.7c) · `049870c` (2.8 Services Restart) · **`1c0be82`** (hide-to-tray fix — current).
-- **Builds/tests:** `cargo test --workspace` → **153 passed, 7 ignored** (19 core, 47 platform,
-  91 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
+  `f1b2246` (docs 2.7c) · `049870c` (2.8 Services Restart) · `1c0be82` (hide-to-tray fix) ·
+  `ee16ffa` (docs hide-to-tray) · **`c18a863`** (2.9 column machinery on all tabs — current).
+- **Builds/tests:** `cargo test --workspace` → **174 passed, 7 ignored** (19 core, 47 platform,
+  112 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), `nt_matches_toolhelp_baseline` (AV-crashes on
   this harness — known), the real-launch smoke (`launch_smoke_direct_creates_process`;
   verified once at 2.4b), the live explorer icon check (verified once at `ce75e80`), the
@@ -73,6 +74,10 @@
   line with mapped Win32 errors) + Details page (selected-process sheet: command line via
   NtQueryInformationProcess class 60, CPU time, handles, threads; activation-time snapshot,
   vanished-selection graceful) + Users page (per-session rows with aggregated CPU/Mem) +
+  **all four list tabs share the chunk-2.9 column machinery** (`cols.rs`: three-state sort
+  cycle, boundary drag resize + shift, double-click autofit, viewport refit, h-scrollbar
+  fallback; Processes keeps its inline copy — its caret zone/tree indent are special — and
+  delegates its sort cycle to the shared rule) +
   shell (Ctrl+Alt+T global hotkey + code-drawn tray icon + Show/Exit menu on a dedicated
   `ngtm-shell` thread);
   `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`, `--hist`, `--ui`).
@@ -284,6 +289,14 @@
    **Exit-from-tray is the only full-quit path** (and when the tray icon finally disappears).
    Owner pass: close via X → the window hides but the app runs (icon stays); Ctrl+Alt+T
    re-summons; tray Exit quits and the icon vanishes.
+   **NEW (p) column machinery on all tabs (2.9, `c18a863`):** Startup / Services / Users now
+   behave exactly like the Processes list — click a header to sort (▲ → ▼ → default cycle),
+   drag the 7px boundary strips to resize (the columns right of them shift over), double-click
+   a strip to auto-fit that column to its widest content, resize the window and the flexible
+   column absorbs the change (the fixed columns only squeeze when the flexible one bottoms
+   out). Owner pass: sort each tab's headers through all three states, drag-resize +
+   double-click autofit on each tab, shrink the window below the minimums and confirm the
+   horizontal scrollbar appears and scrolls.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
