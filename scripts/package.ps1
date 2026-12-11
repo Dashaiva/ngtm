@@ -29,7 +29,7 @@ if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
 } else {
     throw "could not read workspace version from Cargo.toml"
 }
-Write-Host "NGTM distribution packager — version $version"
+Write-Host "NGTM distribution packager - version $version"
 
 # --- build ------------------------------------------------------------------
 if (-not $SkipBuild) {
@@ -77,11 +77,12 @@ $sumsPath = Join-Path $dist 'SHA256SUMS.txt'
 
 $manifest = Join-Path $repo 'installer\scoop\ngtm.json'
 if (Test-Path $manifest) {
-    $text = Get-Content $manifest -Raw
+    $text = Get-Content $manifest -Raw -Encoding UTF8
     $text = $text -replace '"version":\s*"[^"]+"', "`"version`": `"$version`""
     $text = $text -replace '"hash":\s*"HASH_PLACEHOLDER"', "`"hash`": `"$hash`""
     $text = $text -replace 'NGTM-[\d\.\-]+-portable\.zip', "NGTM-$version-portable.zip"
-    Set-Content -Encoding utf8NoBOM $manifest $text
+    # BOM-free UTF-8 (Windows PowerShell 5.1 has no utf8NoBOM; a BOM breaks strict JSON parsers).
+    [System.IO.File]::WriteAllText($manifest, $text, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "scoop manifest refreshed: $manifest"
 }
 
@@ -92,13 +93,14 @@ if ($iscc) {
     & $iscc.Source (Join-Path $repo 'installer\NGTM.iss')
     if ($LASTEXITCODE -ne 0) { throw "iscc failed ($LASTEXITCODE)" }
 } else {
-    Write-Host 'iscc not on PATH — skipping installer (portable zip only).'
+    Write-Host 'iscc not on PATH - skipping installer (portable zip only).'
 }
 
 Write-Host ''
 Write-Host "done:"
 Write-Host "  portable: $zipPath"
 Write-Host "  sha256:   $hash"
-if (Test-Path (Join-Path $dist "NGTM-$version-setup.exe")) {
-    Write-Host "  installer: $(Join-Path $dist "NGTM-$version-setup.exe")"
+$installerPath = Join-Path $dist "NGTM-$version-setup.exe"
+if (Test-Path $installerPath) {
+    Write-Host "  installer: $installerPath"
 }
