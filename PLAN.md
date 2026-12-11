@@ -63,8 +63,11 @@ recorded here before moving on.
   (framework baseline). (`314bad6`) — lead
 - ⬜ **2.3** Processes page: virtualized tree list, columns (CPU/Mem/Disk/Net), search-as-you-type,
   Apps/Background grouping, expand/collapse, status bar. — lead
-- ⬜ **2.4** Actions: End task (tree-aware), Efficiency mode (EcoQoS), Run new task
-  (`CreateProcess` + optional UAC `runas`). — lead
+- ✅ **2.4** Actions: End task (tree-aware, `8e4e1d5` + context menu/Delete `e84b34b`),
+  Efficiency mode (EcoQoS, `8e4e1d5`; toolbar toggle deferred — readback broken on 26100),
+  **Run new task** dialog (`1beb3d1`: CreateProcessW direct + ShellExecuteW `runas` elevated,
+  toolbar slot, dialog owns keyboard). Remaining under 2.4c: sidebar/toolbar SVG icons, status
+  glyphs, app identity icons. — lead
 - ⬜ **2.5** Performance page: sparkline graphs from ring buffers (CPU/mem/disk/net), totals. — lead
 - ⬜ **2.6** Startup page + Services page (start/stop/restart, on-demand UAC) + Details page
   (command line, CPU time, handles, threads). — lead (services data from 1.5a)
@@ -88,10 +91,12 @@ Phase 1 complete (1.1–1.5c; NT bulk 1.1b **LANDED** `29834ad` — NT primary, 
 the app window now shows a live process list. Owner decision 2026-12-10: **keep GPUI, leave
 egui-fallback scaffolding** (core/platform/tokens are toolkit-agnostic). Since: **friendly process
 names** (`6232d52`, TM-style FileDescription display) + **double-click column auto-fit**
-(`d22fb7c`) + **columns refit to window width on resize** (`6061cd7`). Next: **app identity icons** (2.4c platform chunk — HICON→RGBA→PNG cache→gpui `img()`;
-owner rule: **with an icon, drop the file extension from the displayed name**), **2.4 actions**
-(End task tree-aware, Efficiency mode, Run new task), **2.5 Performance** page (ring-buffer
-graphs from the Sampler history), then 2.6/2.7.
+(`d22fb7c`) + **columns refit to window width on resize** (`6061cd7`) + **2.4b Run new task**
+(`1beb3d1` — dialog + persistent toolbar slot: Run new task / End task). Overnight 2026-12-11
+(owner asleep, autonomy granted): next up **2.4c UI-basics** (sidebar/toolbar SVG icons via
+canvas+paint_path, status glyphs), **2.5 Performance** page (ring-buffer sparklines), then app
+identity icons (2.4c platform chunk — HICON→RGBA→PNG cache→gpui `img()`; owner rule: **with an
+icon, drop the file extension from the displayed name**), then 2.6/2.7.
 
 ## Worker log (running)
 

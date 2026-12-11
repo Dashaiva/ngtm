@@ -2,6 +2,12 @@
 
 ## Current state (2026-12-11)
 
+- **Overnight session (owner asleep ~06:50 UTC, autonomy granted, ~6h window):** building
+  toward the final vision solo; defer-not-block on anything owner-input; per-chunk commits.
+  Landed: **2.4b Run new task** (`1beb3d1`). Suite 104/3 green. In progress next: 2.4c UI
+  basics (SVG icons via `canvas`+`paint_path`, status glyphs), then 2.5 Performance page,
+  then app identity icons. Clean-exit mystery CLOSED by owner ("don't hunt").
+
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
 - **Commits:** `1aeb7ad` (docs) · `faf8596` (scaffold + 1.1 spike) · `078659e` (docs) ·
@@ -18,10 +24,13 @@
   (friendly process names) · `9b3707b` (truncate long labels) · `7efdd80` (docs) ·
   `d22fb7c` (double-click column auto-fit) · `6061cd7` (columns refit to window width on
   resize) · `37f0e19` (wider 7px column-resize grab target) · `ec26633` (Mem one-decimal
-  below 10 MiB) · `b69ff89` (adaptive Mem precision — no false 0) · **`29834ad`**
-  (NT bulk path primary — protected processes show real memory/CPU; current).
-- **Builds/tests:** `cargo test --workspace` → **81 passed, 2 ignored** (19 core, 25 platform,
-  34 ui lib, 3 scroll_probe), zero warnings. Release bench (212 procs, NT bulk +
+  below 10 MiB) · `b69ff89` (adaptive Mem precision — no false 0) · `29834ad`
+  (NT bulk path primary — protected processes show real memory/CPU) · `0beb065` (docs) ·
+  **`1beb3d1`** (2.4b Run new task — dialog + persistent toolbar; current).
+- **Builds/tests:** `cargo test --workspace` → **104 passed, 3 ignored** (19 core, 30 platform,
+  52 ui lib, 3 scroll_probe), zero warnings. The 3 ignored: the NT offset-discovery probe
+  (re-derive only on a Windows layout shift) + the real-launch smoke (`launch_smoke_direct_
+  creates_process`, run manually when a live check is wanted; verified once at 2.4b). Release bench (212 procs, NT bulk +
   EnumWindows): **tick p50 ~3.4 ms / p99 ~3.9 ms** (Toolhelp era was ~3.5–3.8 / ~3.9–4.2).
   Session lookups are on-demand (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in
   1.5c review). The NT bulk path (1.1b) is now **primary and verified** (`29834ad`): record
@@ -29,11 +38,13 @@
   to Toolhelp on any mismatch (R3).
 - **What exists:** workspace (`ngtm-core/platform/ui/app`); `snapshot_processes()` (NT bulk
   record decode + per-process IO/friendly-name extras + EnumWindows visibility; Toolhelp
-  fallback); `sample_system()` (CPU/mem/network);
-  `list_services()`/start/stop; `list_startup_apps()`; `list_sessions()` + `session_of_pid()`;
-  `Sampler` (adaptive tick + ring-buffer history); `ngtm-core` delta math + process tree/grouping;
-  `ngtm-ui::run()` GPUI window (dark charcoal, bootstrap view); `ngtm.exe` CLI (`--list`, `--watch`,
-  `--bench`, `--sys`, `--tree`, `--hist`, `--ui`).
+  fallback); `sample_system()` (CPU/mem/network); `list_services()`/start/stop;
+  `list_startup_apps()`; `list_sessions()` + `session_of_pid()`; `terminate_process`/`set_efficiency_mode`;
+  `run_new_task()` (CreateProcessW / ShellExecuteW runas); `Sampler` (adaptive tick +
+  ring-buffer history); `ngtm-core` delta math + process tree/grouping; `ngtm-ui::run()` GPUI
+  window (dark charcoal) with the live Processes page (grouping, sort/resize columns,
+  virtualization, context menu, search) + persistent toolbar (Run new task dialog / End task);
+  `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`, `--hist`, `--ui`).
 - **2.1 footprint gate (R9 — flagged to owner):** release exe **9.7 MB** (≤20 target ✅). Idle GUI:
   **WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles** — bare gpui spike identical →
   framework baseline, no feature trims. ✗ vs ≤40 MB internal target; likely still below TM
@@ -212,7 +223,11 @@
    double-click auto-fit `d22fb7c` + refit-on-resize `6061cd7`, interaction batch `95bee7a`,
    carets, virtualization, hover layer, nav labels + collapsible sections `7201aee`, hover
    repaint fix `29f2fec`.
-4. **2.4b Run new task** (lead): dialog + ShellExecuteEx/runas (on-demand UAC).
+4. **2.4b Run new task — LANDED `1beb3d1`** (dialog + ShellExecuteEx/runas on-demand UAC +
+   persistent toolbar slot). Design decisions recorded in design-language.md §3 (toolbar lives
+   in the top bar's trailing slot; Efficiency mode stays context-menu-only until the EcoQoS
+   readback works on 24H2). Owner check when back: the dialog flow (type → Run → new process
+   appears; blank → Run disabled-look; bad name → error line; checkbox → UAC prompt).
 5. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`.
 6. **1.1b — NT bulk enumeration: LANDED `29834ad`.** Build-26100 layout decoded empirically
    (`nt_offset_discovery`, ignored test), struct offsets guarded in code

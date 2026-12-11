@@ -27,7 +27,7 @@ affordances are never optional, and the design language is embedded in the desig
 
 | Layer | Contents | Status |
 |---|---|---|
-| Color roles | 18 semantic roles (window/sheet/card/overlay/scrim, text×4, line×2, accent+wash, chart palette×7) | done |
+| Color roles | 19 semantic roles (window/sheet/card/overlay/scrim, text×4, line×2, accent+accent_hover+wash, chart palette×7) | done |
 | Type scale | window title / page title / body / secondary / caption | done |
 | Spacing | S2…S32 | done |
 | Heights | CTRL_LG/MD/SM/XS (32/30/26/24), density rows (26/28/32/38) | done |
@@ -53,6 +53,23 @@ Everything composes upward; no page reaches for raw gpui primitives when a rung 
   `scrollbar`.
 - **Pages:** Processes, Performance, Startup, Services, Details, Users — each composes the
   ladder only.
+
+**Toolbar placement (landed 2.4b):** the persistent toolbar lives in the **top bar's trailing
+slot** (right side; the search pill centers in the space left of it, so the two never collide at
+any width). A separate toolbar row was rejected: it would add ~40px of chrome above an already
+compact list for two buttons. Primary actions today: **Run new task** (opens the dialog) and
+**End task** (selection-gated, disabled-look without one). **Efficiency mode stays
+context-menu-only** until the EcoQoS readback works (broken on build 26100 — 2.4a finding):
+a toolbar toggle could not show trustworthy state, and a toggle that lies is worse than no
+toggle. Revisit when `GetProcessInformation(ProcessPowerThrottling)` is queryable.
+
+**Dialog pattern (landed 2.4b, "Run new task"):** floating panel (overlay surface, R12, elevated
+shadow) centered over a full-window dismiss layer — the context-menu pattern reused, geometry-
+checked dismiss (no stop_propagation). Rows carry explicit heights from named constants so the
+estimated panel height (placement + dismiss rect) can never drift from layout. The dialog owns
+the keyboard while open (§6). Primary button: accent surface + `accent_hover` under pointer,
+disabled-look (card surface, disabled text) when the command line is blank. Failed submits keep
+the dialog open with a danger-colored error line (fix-in-place, TM behavior).
 
 ## 4. Iconography
 
@@ -87,6 +104,10 @@ Everything composes upward; no page reaches for raw gpui primitives when a rung 
 | Delete / Del | End task on selection (tree-aware for apps) |
 | ↑ / ↓ | move selection (planned, 2.4c) |
 | Enter | open row context (planned) |
+
+**While the Run-new-task dialog is open** (2.4b) the dialog owns the keyboard: printable chars /
+backspace / ←→ / Home / End edit the command line (caret included), **Enter** runs,
+**Esc** cancels. Search typing stays gated off.
 
 ## 7. Framework decision (the remainder of the build)
 

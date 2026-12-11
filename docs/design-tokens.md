@@ -14,7 +14,9 @@ of app code; route through these tokens.
 - **Accent (signal):** selection, primary buttons, chosen-option check, links, progress. Default a
   warm orange; offer a small accent set (blue/violet/purple/pink/red/amber) like Arke.
 - **Destructive:** danger red + danger surface behind warning boxes (always with an icon).
-- **Interaction states:** wash (under pointer), wash-strong (pressed / arrow-key row / on-toggle).
+- **Interaction states:** wash (under pointer), wash-strong (pressed / arrow-key row / on-toggle),
+  accent_hover (under-pointer fill for accent-surface controls — dark theme lightens, light theme
+  deepens; added 2.4b for the primary Run button).
 - **States are colors, never opacity** — under Mica/Acrylic a faded control lets the desktop show
   through. (Only exception: a settings section that applies only while another setting is on.)
 
