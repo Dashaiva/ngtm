@@ -28,8 +28,6 @@ pub struct ProcCounters {
     pub write_bytes: u64,
     /// Current working set size in bytes.
     pub working_set: u64,
-    /// Private bytes in bytes.
-    pub private_bytes: u64,
     /// Process creation time in FILETIME ticks (100 ns since 1601-01-01), 0 when unknown
     /// (protected processes, layout gaps). Identity guard: a pid that gets reused carries a
     /// different creation time, so caches keyed (pid, create_time) stay exact (docs P1).

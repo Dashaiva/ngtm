@@ -6099,13 +6099,13 @@ mod details_page_tests {
                 read_bytes: 0,
                 write_bytes: 0,
                 working_set: 8 * 1024 * 1024,
-                private_bytes: 2 * 1024 * 1024,
                 create_time: 0,
                 visible: false,
             };
             let extras = ProcessDetails {
                 command_line: Some("synthetic.exe --test".to_string()),
                 handle_count: Some(99),
+                private_bytes: Some(2 * 1024 * 1024),
             };
             v.details = Some(super::details_page::DetailsData::from_parts(
                 4242,
@@ -6146,7 +6146,6 @@ mod details_page_tests {
             user_ticks: 100_000,
             kernel_ticks: 200_000,
             working_set: 16 * 1024 * 1024,
-            private_bytes: 4 * 1024 * 1024,
             ..Default::default()
         }]);
         win.update(|v, _, _| v.apply_frame(frame));

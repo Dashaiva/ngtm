@@ -1,6 +1,6 @@
-//! On-demand per-process details (chunk 2.6c platform): **command line** + **handle count**.
-//! Everything else the Details page shows is already in the per-tick snapshot (`ProcCounters`:
-//! threads, CPU ticks, ppid, working set, private bytes) or one existing call away
+//! On-demand per-process details (chunk 2.6c platform): **command line** + **handle count** +
+//! **private bytes**. Everything else the Details page shows is already in the per-tick
+//! snapshot (`ProcCounters`: threads, CPU ticks, ppid, working set) or one existing call away
 //! (`exe_path_of_pid`).
 //!
 //! The command line comes from `NtQueryInformationProcess` with
@@ -15,7 +15,11 @@
 //! `OpenProcess` serves both fields; a failed open yields both-`None`.
 
 use std::ffi::c_void;
+use std::mem;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows_sys::Win32::System::Threading::{
     GetProcessHandleCount, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -57,10 +61,14 @@ pub struct ProcessDetails {
     /// Handle count, or `None` when the handle could not be opened (needs
     /// `PROCESS_DUP_HANDLE`; protected/other-user processes deny it).
     pub handle_count: Option<u32>,
+    /// Private bytes, or `None` when the memory query failed. Moved here from the per-tick
+    /// snapshot (docs P2): the page is the only consumer, and the handle is already open.
+    pub private_bytes: Option<u64>,
 }
 
-/// Read the command line + handle count of `pid`. One `OpenProcess` for both; every failure
-/// degrades to `None` (R6) — this never reports errors, the caller just shows em-dashes.
+/// Read the command line + handle count + private bytes of `pid`. One `OpenProcess` for all;
+/// every failure degrades to `None` (R6) — this never reports errors, the caller just shows
+/// em-dashes.
 pub fn details_of_pid(pid: u32) -> ProcessDetails {
     // SAFETY: `OpenProcess`/`GetProcessHandleCount`/`NtQueryInformationProcess` are called
     // with the handle this scope opened (or the early-return keeps us off the calls), and
@@ -79,11 +87,24 @@ pub fn details_of_pid(pid: u32) -> ProcessDetails {
                 None
             }
         };
+        let private_bytes = {
+            let mut pmc: PROCESS_MEMORY_COUNTERS_EX = mem::zeroed();
+            pmc.cb = mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            // GetProcessMemoryInfo is typed to the base struct, but fills the _EX tail
+            // (PrivateUsage) when cb is the EX size; the layouts are prefix-compatible.
+            let pmc_ptr = &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS;
+            if GetProcessMemoryInfo(h, pmc_ptr, pmc.cb) != 0 {
+                Some(pmc.PrivateUsage as u64)
+            } else {
+                None
+            }
+        };
         let command_line = command_line_of(h);
         CloseHandle(h);
         ProcessDetails {
             command_line,
             handle_count,
+            private_bytes,
         }
     }
 }
@@ -181,6 +202,10 @@ mod tests {
             "expected the test exe path in the command line, got: {cmd}"
         );
         assert!(d.handle_count.unwrap() > 0, "a live process always has handles");
+        assert!(
+            d.private_bytes.unwrap() > 0,
+            "a live process always has private bytes"
+        );
     }
 
     /// Live probe (ignored, run once manually — same convention as the launch smoke and the

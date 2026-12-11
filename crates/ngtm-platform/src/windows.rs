@@ -173,34 +173,31 @@ fn nt_wide_to_string(s: &NT_UNICODE_STRING, base: *const u8, end: *const u8) -> 
     unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(s.buffer, chars)) }
 }
 
-/// Per-PID extras that still need an open handle: IO counters, private usage, friendly name.
-/// Protected/SYSTEM processes refuse `OpenProcess` — they get zeroed IO, zero private usage and
-/// no friendly name (exe-name fallback), exactly like the Toolhelp path (R6/R7: graceful).
+/// Per-PID extras that still need an open handle: IO counters and the friendly name.
+/// Protected/SYSTEM processes refuse `OpenProcess` — they get zeroed IO and no friendly name
+/// (exe-name fallback), exactly like the Toolhelp path (R6/R7: graceful).
+///
+/// Private usage is deliberately NOT here: it moved to the on-demand Details handle
+/// (`process_details::details_of_pid`) — the per-tick `GetProcessMemoryInfo` ran for every
+/// process but displayed nowhere except the Details page (docs P2, ~0.45 ms/tick).
 ///
 /// `create_time` is the record-decoded creation time (FILETIME ticks), used as the pid-reuse
 /// guard for the per-pid friendly-name cache: a hit with a *different* creation time means the
 /// pid was recycled and the cache must be re-queried, not trusted (docs P1).
-fn per_process_extras(pid: u32, create_time: u64) -> (u64, u64, u64, Option<String>) {
+fn per_process_extras(pid: u32, create_time: u64) -> (u64, u64, Option<String>) {
     // SAFETY: plain Win32 calls with documented contracts; the handle is closed on every path.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if bad_handle(h) {
-            return (0, 0, 0, None);
+            return (0, 0, None);
         }
         let mut io: IO_COUNTERS = mem::zeroed();
         let io_ok = GetProcessIoCounters(h, &mut io) != 0;
-        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = mem::zeroed();
-        pmc.cb = mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        // GetProcessMemoryInfo is typed to the base struct, but fills the _EX tail
-        // (PrivateUsage) when cb is the EX size; the layouts are prefix-compatible.
-        let pmc_ptr = &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS;
-        let priv_ok = GetProcessMemoryInfo(h, pmc_ptr, pmc.cb) != 0;
         let friendly = friendly_cached(pid, create_time, h);
         CloseHandle(h);
         (
             if io_ok { io.ReadTransferCount } else { 0 },
             if io_ok { io.WriteTransferCount } else { 0 },
-            if priv_ok { pmc.PrivateUsage as u64 } else { 0 },
             friendly,
         )
     }
@@ -209,7 +206,8 @@ fn per_process_extras(pid: u32, create_time: u64) -> (u64, u64, u64, Option<Stri
 /// Snapshot the whole process table with one NT call. Memory, CPU time and thread counts come
 /// from the record itself — which is why protected/SYSTEM processes (lsass, dwm, MsMpEng, ...)
 /// show real values here where the per-process Toolhelp reads cannot open them. IO counters,
-/// private usage and friendly names still need `OpenProcess` per PID (R6/R7: graceful zeros).
+/// IO counters and friendly names still need `OpenProcess` per PID (R6/R7: graceful zeros).
+/// Private usage is read on demand by the Details page instead (P2).
 /// `None` when NT refuses or the chain fails to decode — the caller falls back to Toolhelp.
 fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
     let buf = query_system_process_information().ok()?;
@@ -239,7 +237,7 @@ fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
                 // "[System Process]" — match it so both paths are indistinguishable.
                 name = "[System Process]".to_string();
             }
-            let (read_bytes, write_bytes, private_bytes, friendly) =
+            let (read_bytes, write_bytes, friendly) =
                 per_process_extras(pid, rec.create_time.max(0) as u64);
             out.push(ProcCounters {
                 pid,
@@ -252,7 +250,6 @@ fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
                 read_bytes,
                 write_bytes,
                 working_set: rec.working_set_size,
-                private_bytes,
                 create_time: rec.create_time.max(0) as u64,
                 visible: false, // filled by snapshot_processes from the EnumWindows pass
             });
@@ -305,7 +302,6 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
                 let mut read_bytes = 0u64;
                 let mut write_bytes = 0u64;
                 let mut working_set = 0u64;
-                let mut private_bytes = 0u64;
                 let mut friendly: Option<String> = None;
                 let mut create_time = 0u64;
 
@@ -328,12 +324,12 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
                     let mut pmc: PROCESS_MEMORY_COUNTERS_EX = mem::zeroed();
                     pmc.cb = mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
                     // GetProcessMemoryInfo is typed to the base struct, but fills the _EX tail
-                    // (PrivateUsage) when cb is the EX size; the layouts are prefix-compatible.
+                    // when cb is the EX size; the layouts are prefix-compatible. Only the
+                    // working set is used here — private usage moved to the Details page (P2).
                     let pmc_ptr =
                         &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS;
                     if GetProcessMemoryInfo(h, pmc_ptr, pmc.cb) != 0 {
                         working_set = pmc.WorkingSetSize as u64;
-                        private_bytes = pmc.PrivateUsage as u64;
                     }
                     // Friendly display name: exe path -> cached FileDescription (None when
                     // unavailable — protected processes, description-less exes).
@@ -352,7 +348,6 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
                     read_bytes,
                     write_bytes,
                     working_set,
-                    private_bytes,
                     create_time,
                     visible: false, // filled by snapshot_processes from the EnumWindows pass
                 });
@@ -1192,7 +1187,6 @@ mod tests {
             read_bytes: 0,
             write_bytes: 0,
             working_set: ws,
-            private_bytes: 0,
             create_time: 1_700_000_000_000_000,
             visible: false,
         };

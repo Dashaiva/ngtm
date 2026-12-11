@@ -58,7 +58,7 @@ impl DetailsData {
             path,
             cpu_ticks: row.map(|r| r.user_ticks.saturating_add(r.kernel_ticks)),
             working_set: row.map(|r| r.working_set),
-            private_bytes: row.map(|r| r.private_bytes),
+            private_bytes: details.private_bytes,
             handles: details.handle_count,
             threads: row.map(|r| r.threads),
         }
@@ -202,7 +202,6 @@ mod tests {
             read_bytes: 0,
             write_bytes: 0,
             working_set: 10 * 1024 * 1024,
-            private_bytes: 4 * 1024 * 1024,
             create_time: 0,
             visible: false,
         }
@@ -214,6 +213,7 @@ mod tests {
         let details = ProcessDetails {
             command_line: Some("test.exe --flag".to_string()),
             handle_count: Some(42),
+            private_bytes: Some(4 * 1024 * 1024),
         };
         let d = DetailsData::from_parts(
             100,
@@ -226,6 +226,7 @@ mod tests {
         assert_eq!(d.name.as_deref(), Some("Test App"), "friendly name wins");
         assert_eq!(d.cpu_ticks, Some(3_000_000), "user + kernel saturating");
         assert_eq!(d.handles, Some(42));
+        assert_eq!(d.private_bytes, Some(4 * 1024 * 1024), "private bytes come from extras");
         assert_eq!(d.threads, Some(7));
         assert_eq!(d.command_line.as_deref(), Some("test.exe --flag"));
         assert_eq!(d.path.as_deref(), Some("C:\\test.exe"));

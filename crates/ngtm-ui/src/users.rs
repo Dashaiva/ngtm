@@ -467,7 +467,6 @@ mod tests {
             read_bytes: 0,
             write_bytes: 0,
             working_set: (mem_mib * 1024.0 * 1024.0) as u64,
-            private_bytes: 0,
             create_time: 0,
             visible: false,
         }
