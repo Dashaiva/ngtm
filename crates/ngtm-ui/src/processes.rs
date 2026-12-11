@@ -171,8 +171,10 @@ struct ColDrag {
 /// initial width (owner test, 2026-12-11).
 const MIN_COL_W: [f32; 4] = [120.0, 40.0, 40.0, 48.0];
 /// Boundary-strip width between columns; rows carry matching spacers so header and cells
-/// stay pixel-aligned.
-const COL_GAP: f32 = 3.0;
+/// stay pixel-aligned. 7px (owner request 2026-12-11: a more generous grab target than the
+/// original 3px — +2px on either side of the boundary makes the col-resize cursor easier to
+/// hit). The strip is invisible, so widening it only adds whitespace between columns.
+const COL_GAP: f32 = 7.0;
 /// Row/strip chrome: left pad, caret zone, right pad, member indent step.
 const LEFT_PAD: f32 = 12.0;
 const CARET_W: f32 = 20.0;
@@ -1708,8 +1710,10 @@ mod column_tests {
     const X_NAME: f32 = 400.0;
     const X_PID: f32 = 690.0;
     const X_CPU: f32 = 750.0;
-    const H0_X: f32 = 657.5;
-    const H1_X: f32 = 724.5;
+    // COL_GAP 7 geometry (Name = 408, cells/pads per column_tests comment below):
+    // h0 strip [640, 647] center 643.5; PID [647, 711]; h1 strip [711, 718] center 714.5.
+    const H0_X: f32 = 643.5;
+    const H1_X: f32 = 714.5;
 
     fn spec(col: SortColumn, desc: bool) -> SortSpec {
         SortSpec { column: col, desc }
@@ -1798,9 +1802,10 @@ mod column_tests {
         assert!(cw > 688.0, "expected horizontal overflow, content_w={cw}");
 
         // Minimum clamp: drag h1 far left. The boundary moved after the resize (PID now
-        // ends at 659 + pid1); the drag-catcher receives moves anywhere in the window, but
-        // events outside the window never reach the app — stay inside.
-        let h1_x2 = 659.0 + pid1 + 1.5;
+        // ends at 647 + pid1, where 647 is the PID cell's left edge under COL_GAP 7); the
+        // drag-catcher receives moves anywhere in the window, but events outside the window
+        // never reach the app - stay inside.
+        let h1_x2 = 647.0 + pid1 + 3.5;
         win.simulate_mouse_down(point(px(h1_x2), px(HDR_Y)), MouseButton::Left);
         win.simulate_mouse_move(point(px(300.0), px(HDR_Y)));
         win.simulate_mouse_up(point(px(300.0), px(HDR_Y)), MouseButton::Left);
@@ -1880,9 +1885,10 @@ mod autofit_tests {
     use super::*;
 
     // 900×600 window geometry (see column_tests notes): boundary h0 — the strip that resizes
-    // Name (col 0) — is centered at x=657.5, header row y=60.
+    // Name (col 0) — is centered at x=643.5, header row y=60. (COL_GAP 7: Name cell ends at
+    // 232 + 408 = 640, strip [640, 647].)
     const HDR_Y: f32 = 60.0;
-    const H0_X: f32 = 657.5;
+    const H0_X: f32 = 643.5;
 
     /// The fit math: widest content (indent + measured text + buffer), floored at MIN_COL_W.
     #[test]
@@ -2055,11 +2061,13 @@ mod refit_tests {
             (before - (vp0 - CHROME - OTHERS)).abs() < 1.0,
             "Name should fill the initial viewport: {before}"
         );
-        // Narrow the window: columns must compress to fit, not overflow.
-        win.simulate_resize(size(px(600.0), px(600.0)));
+        // Narrow the window: columns must compress to fit, not overflow. 700px keeps the
+        // Name fill (vp - chrome - others = 208) above MIN_COL_W so Name absorbs the whole
+        // refit; the squeeze path is covered by the unit tests above.
+        win.simulate_resize(size(px(700.0), px(600.0)));
         win.update(|_, _, cx| cx.notify());
         let (w, last_vp) = win.read(|v, _| (v.col_w, v.last_viewport));
-        let vp1 = 600.0 - widgets::SIDEBAR_W - SB_W;
+        let vp1 = 700.0 - widgets::SIDEBAR_W - SB_W;
         assert!(
             (last_vp - vp1).abs() < 1.0,
             "refit must track the new viewport: {last_vp}"
