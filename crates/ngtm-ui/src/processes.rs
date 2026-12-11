@@ -29,7 +29,9 @@ use ngtm_platform::startup::list_startup_apps;
 use ngtm_platform::users::list_sessions;
 use ngtm_platform::session_of_pid;
 use ngtm_platform::shell::{ShellEvent, ShellHandle};
-use ngtm_platform::services::{list_services, restart_service, start_service, stop_service};
+use ngtm_platform::services::{
+    list_services, restart_service, start_service, stop_service, ServiceInfo,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -185,8 +187,13 @@ pub struct ProcessesView {
     pub(crate) services_cols: cols::TabCols<4>,
     services_sort: Option<(services_page::SortCol, bool)>,
     selected_service: Option<String>,
-    /// Details page (2.6c): activation-time snapshot of the selected process (row +
-    /// on-demand extras). None = no selection (caption path).
+    /// svchost display map (2.c3): pid → hosted-service display names (SCM order). Built
+    /// once lazily on the first svchost frame; refreshed by `load_services`. None = not
+    /// built yet (svchost rows fall back to their friendly name).
+    svchost_map: Option<HashMap<u32, Vec<String>>>,
+    /// Details page (2.6c): the selected process's sheet (row + on-demand extras). Live —
+    /// re-snapshotted per frame while the page is open (2.c1). None = no selection
+    /// (caption path).
     details: Option<DetailsData>,
     /// Per-pid CPU% from the latest frame (built in `apply_frame` for the row CPU column;
     /// retained so the Users page can aggregate per session without a second delta pass).
@@ -283,6 +290,34 @@ impl SvcAction {
             Self::Start(s) | Self::Stop(s) | Self::Restart(s) => s,
         }
     }
+}
+
+/// Group services by the pid that hosts them (2.c3), display names in SCM enumeration
+/// order. Pure — the caller does the SCM pass. Pid 0 (a service not running in a process)
+/// never enters the map.
+fn svchost_map_from(svcs: &[ServiceInfo]) -> HashMap<u32, Vec<String>> {
+    let mut map: HashMap<u32, Vec<String>> = HashMap::new();
+    for s in svcs {
+        if s.process_id > 0 {
+            map.entry(s.process_id).or_default().push(s.display_name.clone());
+        }
+    }
+    map
+}
+
+/// Display name for a row (2.c3): an svchost row shows the first hosted service's display
+/// name (TM shows what an svchost hosts, not "Host Process for Windows Services"); every
+/// other row keeps its friendly name. Pure — the map is injected. An svchost pid missing
+/// from the map (new since the last build) falls back to the friendly name (R6 — display
+/// degrades, never fails). The row's `name` stays `svchost.exe`, so search/sort identity
+/// is unaffected.
+fn row_friendly(p: &ProcCounters, svchost_map: &HashMap<u32, Vec<String>>) -> Option<String> {
+    if p.name.eq_ignore_ascii_case("svchost.exe") {
+        if let Some(first) = svchost_map.get(&p.pid).and_then(|v| v.first()) {
+            return Some(first.clone());
+        }
+    }
+    p.friendly_name.clone()
 }
 
 /// Services-page toolbar button widths (px). Text-only buttons (TM's services toolbar is
@@ -596,6 +631,7 @@ impl ProcessesView {
             services_cols: services_page::initial_cols(),
             services_sort: None,
             selected_service: None,
+            svchost_map: None,
             details: None,
             last_cpu_map: HashMap::new(),
             users: None,
@@ -611,6 +647,14 @@ impl ProcessesView {
 
     /// Fold one sampler frame into display rows.
     fn apply_frame(&mut self, frame: SampleFrame) {
+        // 2.c3: the svchost display map is built once, lazily, on the first frame that
+        // contains an svchost (a one-time ~100 ms SCM pass, cached; `load_services`
+        // refreshes it from its own snapshot afterwards).
+        if self.svchost_map.is_none()
+            && frame.procs.iter().any(|p| p.name.eq_ignore_ascii_case("svchost.exe"))
+        {
+            self.ensure_svchost_map();
+        }
         let g = group_processes(&frame.procs);
 
         // CPU% against the previous frame (pid-matched; first frame shows 0). Computed once
@@ -635,6 +679,9 @@ impl ProcessesView {
             .collect();
 
         let mut rows = Vec::with_capacity(frame.procs.len() + 2);
+        // 2.c3 display map (read-only for the row builders below).
+        let empty_svchost: HashMap<u32, Vec<String>> = HashMap::new();
+        let svchost_map = self.svchost_map.as_ref().unwrap_or(&empty_svchost);
         rows.push(Row {
             kind: RowKind::AppsHeader,
             pid: 0,
@@ -655,7 +702,7 @@ impl ProcessesView {
                 pid: root.pid,
                 depth: 0,
                 name: root.name.clone(),
-                friendly: root.friendly_name.clone(),
+                friendly: row_friendly(root, svchost_map),
                 cpu: agg_cpu,
                 mem_mib: agg_mem,
                 count: group.members.len(),
@@ -669,7 +716,7 @@ impl ProcessesView {
                     pid: m.proc.pid,
                     depth: m.depth,
                     name: m.proc.name.clone(),
-                    friendly: m.proc.friendly_name.clone(),
+                    friendly: row_friendly(&m.proc, svchost_map),
                     cpu: cpu_map[&m.proc.pid],
                     mem_mib: m.proc.mem_mib(),
                     count: 0,
@@ -692,7 +739,7 @@ impl ProcessesView {
                 pid: p.pid,
                 depth: 0,
                 name: p.name.clone(),
-                friendly: p.friendly_name.clone(),
+                friendly: row_friendly(p, svchost_map),
                 cpu: cpu_map[&p.pid],
                 mem_mib: p.mem_mib(),
                 count: 0,
@@ -908,10 +955,17 @@ impl ProcessesView {
     /// action reply (an action changes the state by definition). SCM enumeration is a few ms.
     fn load_services(&mut self) {
         let svcs = list_services();
+        // 2.c3: refresh the svchost display map from the same snapshot (zero extra SCM pass).
+        self.svchost_map = Some(svchost_map_from(&svcs));
         let rows = services_page::build_rows(&svcs);
         self.services_natural = rows.clone();
         self.services = Some(rows);
         self.resort_services();
+    }
+
+    /// Build the svchost pid→hosted-services map (2.c3) with one `list_services` pass.
+    fn ensure_svchost_map(&mut self) {
+        self.svchost_map = Some(svchost_map_from(&list_services()));
     }
 
     /// Load the Details snapshot (2.6c): the selected process's latest per-tick row merged
@@ -3566,13 +3620,21 @@ mod column_tests {
         win.simulate_mouse_down(point(px(X_CPU), px(HDR_Y)), MouseButton::Left);
         assert_eq!(win.read(|v, _| v.sort), Some(spec(SortColumn::Cpu, false)));
 
-        // Switching columns starts the new column at up.
+        // Switching columns starts the new column at up. The Name column sorts by what it
+        // displays (2.c3: svchost rows display their hosted service), with pid as the
+        // tie-break — the check mirrors the comparator exactly.
         win.simulate_mouse_down(point(px(X_NAME), px(HDR_Y)), MouseButton::Left);
         assert_eq!(win.read(|v, _| v.sort), Some(spec(SortColumn::Name, false)));
-        let names: Vec<String> = bg_rows(&win).iter().map(|r| r.1.to_lowercase()).collect();
-        let mut az = names.clone();
-        az.sort();
-        assert_eq!(names, az, "Name sort is not a-z");
+        let actual: Vec<(String, u32)> = win.read(|v, _| {
+            v.rows
+                .iter()
+                .filter(|r| r.kind == RowKind::Proc)
+                .map(|r| (r.display().to_lowercase(), r.pid))
+                .collect()
+        });
+        let mut expected = actual.clone();
+        expected.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        assert_eq!(actual, expected, "Name sort is not a-z");
 
         // PID sorts ascending on first click.
         win.simulate_mouse_down(point(px(X_PID), px(HDR_Y)), MouseButton::Left);
@@ -5022,6 +5084,112 @@ mod details_page_tests {
         });
         assert!(vanished.0, "a selection absent from the frame must render vanished");
         assert_eq!(vanished.1, 4242);
+        win.draw();
+    }
+}
+
+/// svchost display names (2.c3): the pure map/friendly rules + a render-level check that an
+/// svchost row shows its first hosted service while keeping `svchost.exe` as its identity.
+#[cfg(test)]
+mod svchost_tests {
+    use super::test_harness::{open_view, synthetic_frame};
+    use super::*;
+    use ngtm_platform::services::{ServiceInfo, ServiceStartType, ServiceState, ServiceType};
+
+    fn svc(name: &str, pid: u32) -> ServiceInfo {
+        ServiceInfo {
+            name: name.to_string(),
+            display_name: format!("{name} Display"),
+            state: ServiceState::Running,
+            start_type: ServiceStartType::Automatic,
+            service_type: ServiceType::Win32ShareProcess,
+            process_id: pid,
+        }
+    }
+
+    #[test]
+    fn svchost_map_groups_by_pid_in_scm_order() {
+        let svcs = vec![svc("SvcA", 100), svc("SvcB", 100), svc("SvcC", 0)];
+        let map = svchost_map_from(&svcs);
+        assert_eq!(
+            map[&100],
+            vec!["SvcA Display".to_string(), "SvcB Display".to_string()],
+            "SCM order preserved"
+        );
+        assert!(
+            !map.contains_key(&0),
+            "pid 0 (not running in a process) never enters the map"
+        );
+    }
+
+    #[test]
+    fn row_friendly_svchost_shows_first_hosted_service() {
+        let mut map: HashMap<u32, Vec<String>> = HashMap::new();
+        map.insert(100, vec!["First".to_string(), "Second".to_string()]);
+        let p = |name: &str, pid: u32, friendly: Option<&str>| ProcCounters {
+            pid,
+            ppid: 1,
+            name: name.to_string(),
+            friendly_name: friendly.map(|s| s.to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            row_friendly(&p("svchost.exe", 100, Some("Host Process for Windows Services")), &map)
+                .as_deref(),
+            Some("First"),
+            "the first hosted service wins"
+        );
+        assert_eq!(
+            row_friendly(&p("SVCHOST.EXE", 100, None), &map).as_deref(),
+            Some("First"),
+            "the exe match is case-insensitive"
+        );
+        assert_eq!(
+            row_friendly(&p("svchost.exe", 999, Some("Host Process for Windows Services")), &map)
+                .as_deref(),
+            Some("Host Process for Windows Services"),
+            "an unknown svchost pid falls back to the friendly name (R6)"
+        );
+        assert_eq!(
+            row_friendly(&p("chrome.exe", 100, Some("Google Chrome")), &map).as_deref(),
+            Some("Google Chrome"),
+            "non-svchost rows are untouched"
+        );
+    }
+
+    /// Render-level: the map is injected (the row assertion stays off the real SCM); the
+    /// row keeps `svchost.exe` as its name, so search/sort identity is unchanged.
+    #[test]
+    fn svchost_row_displays_hosted_service() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            let mut map: HashMap<u32, Vec<String>> = HashMap::new();
+            map.insert(
+                7777,
+                vec!["First Service".to_string(), "Second Service".to_string()],
+            );
+            v.svchost_map = Some(map);
+            v.apply_frame(synthetic_frame(vec![ProcCounters {
+                pid: 7777,
+                ppid: 1,
+                name: "svchost.exe".to_string(),
+                friendly_name: Some("Host Process for Windows Services".to_string()),
+                ..Default::default()
+            }]));
+            cx.notify();
+        });
+        let row = win.update(|v, _, _| {
+            v.rows
+                .iter()
+                .find(|r| r.pid == 7777)
+                .map(|r| (r.name.clone(), r.display().to_string()))
+        });
+        let (name, display) = row.expect("the svchost row must exist");
+        assert_eq!(name, "svchost.exe", "the exe name stays the row identity");
+        assert_eq!(
+            display, "First Service",
+            "the first hosted service wins the display"
+        );
         win.draw();
     }
 }
