@@ -193,15 +193,22 @@ pub fn net_outfile_path() -> PathBuf {
 /// view's liveness check leaves it alone).
 #[doc(hidden)]
 pub fn net_worker_for_test() -> NetWorker {
+    let (w, _tx) = net_worker_for_test_with_sender();
+    w // _tx dropped: the tail never runs; the view just sees an empty stream
+}
+
+/// Like [`net_worker_for_test`], but also hands back the sender end of the update channel so
+/// a test can push real [`NetUpdate`] values through the exact path the tail thread uses.
+pub fn net_worker_for_test_with_sender() -> (NetWorker, Sender<NetUpdate>) {
     let (tx, rx) = mpsc::channel();
-    let _ = tx; // dropped: the tail never runs; the view just sees an empty stream
-    NetWorker {
+    let w = NetWorker {
         child: std::ptr::null_mut(),
         outfile: std::env::temp_dir().join(format!("ngtm-net-test-{}.txt", std::process::id())),
         rx,
         stop: std::sync::Arc::new(AtomicBool::new(false)),
         join: None,
-    }
+    };
+    (w, tx)
 }
 
 /// Spawn the elevated net-worker child and its tail thread.
@@ -231,7 +238,19 @@ pub fn start_net_worker() -> Result<NetWorker, String> {
         .spawn({
             let outfile = outfile.clone();
             let stop = std::sync::Arc::clone(&stop);
-            move || tail_worker_file(&outfile, &stop, tx)
+            let tx_report = tx.clone();
+            move || {
+                // R6: a panic here must not die silently - the chip would stay "on" with a
+                // dead stream; report on the status line instead.
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    tail_worker_file(&outfile, &stop, tx)
+                }));
+                if res.is_err() {
+                    let _ = tx_report.send(NetUpdate::Status(
+                        "net worker: the tail thread stopped unexpectedly; toggle off/on".to_string(),
+                    ));
+                }
+            }
         })
         .map_err(|e| {
             unsafe { CloseHandle(child) };
@@ -245,9 +264,11 @@ pub fn start_net_worker() -> Result<NetWorker, String> {
 /// Runs on the `ngtm-net-tail` thread; exits when `stop` is set or the file becomes
 /// unreadable (the latter reports a status line first — R6/R7).
 fn tail_worker_file(outfile: &Path, stop: &std::sync::Arc<AtomicBool>, tx: Sender<NetUpdate>) {
-    // The child may take a moment to appear (UAC latency); open with retries.
+    // The launcher pre-creates the file, so opening should succeed at once; the retry window
+    // is defensive (AV locks, slow temp dirs). If it still fails, REPORT - a silent give-up
+    // here hides a whole stream behind an "on" chip (R7: failures surface).
     let mut file = None;
-    for _ in 0..20 {
+    for _ in 0..120 {
         if stop.load(Ordering::Relaxed) {
             return;
         }
@@ -259,7 +280,12 @@ fn tail_worker_file(outfile: &Path, stop: &std::sync::Arc<AtomicBool>, tx: Sende
             Err(_) => std::thread::sleep(Duration::from_millis(250)),
         }
     }
-    let Some(mut file) = file else { return };
+    let Some(mut file) = file else {
+        let _ = tx.send(NetUpdate::Status(
+            "net worker: the data file never became readable; toggle off/on to retry".to_string(),
+        ));
+        return;
+    };
     let _ = file.seek(SeekFrom::Start(0));
     let mut reader = BufReader::new(file);
     let mut line = String::new();
@@ -306,6 +332,25 @@ fn tail_worker_file(outfile: &Path, stop: &std::sync::Arc<AtomicBool>, tx: Sende
         }
         std::thread::sleep(tick);
     }
+}
+
+/// Expose the tail thread's loop for diagnostics (an `#[ignore]`d test points it at a
+/// live worker file to isolate child-vs-tail failures; never called in production).
+#[doc(hidden)]
+pub fn tail_worker_file_for_test(outfile: &Path, tx: Sender<NetUpdate>, millis: u64) {
+    let outfile = outfile.to_path_buf();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let s = std::sync::Arc::clone(&stop);
+    let handle = std::thread::spawn(move || tail_worker_file(&outfile, &s, tx));
+    std::thread::sleep(Duration::from_millis(millis));
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+/// True when the tail thread has finished while the worker is still considered running
+/// (crash, or the file never opened). Test doubles (no thread) report false.
+pub fn net_tail_finished(worker: &NetWorker) -> bool {
+    worker.join.as_ref().map(|h| h.is_finished()).unwrap_or(false)
 }
 
 /// Stop a running worker: terminate the child (its real-time ETW session dies with the
@@ -518,12 +563,16 @@ pub fn run_net_worker_child(outfile: &Path, parent_pid: u32, limit: Option<Durat
             drop(map);
             if !out.is_empty() {
                 let _ = append_lines(outfile, &out);
-            } else if !warned && event_count().load(Ordering::Relaxed) == 0 {
+            } else if !warned && started.elapsed() >= Duration::from_secs(15) {
+                // Grace period first: a healthy worker can legitimately see zero events in
+                // its opening seconds, and a false alarm here overwrites the UI status line.
                 warned = true;
-                let _ = append_line(
-                    outfile,
-                    "NETERR no kernel-network events seen yet (payload layout unverified?)",
-                );
+                let msg = if event_count().load(Ordering::Relaxed) == 0 {
+                    "NETERR no kernel-network events seen after 15 s (provider idle or ETW blocked)"
+                } else {
+                    "NETERR events are arriving but none decoded - payload layout unverified"
+                };
+                let _ = append_line(outfile, msg);
             }
             last_write = Instant::now();
         }
@@ -678,5 +727,40 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&outfile);
+    }
+}
+#[cfg(test)]
+mod diag_tests {
+    use super::*;
+
+    /// Diagnostic (run on demand): point the REAL tail loop at a live worker file and
+    /// report what arrives. Isolate child-vs-tail failures without touching the UI.
+    #[test]
+    #[ignore]
+    fn diag_tail_live_worker_file() {
+        let path = std::env::var("NGTM_DIAG_NETFILE").unwrap_or_else(|_| {
+            std::env::temp_dir()
+                .join("ngtm-net-diag.txt")
+                .display()
+                .to_string()
+        });
+        eprintln!("diag: tailing {path}");
+        let (tx, rx) = mpsc::channel();
+        tail_worker_file_for_test(Path::new(&path), tx, 3000);
+        let mut rates = 0;
+        let mut statuses = Vec::new();
+        let mut sample = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                NetUpdate::Rates(r) => {
+                    rates += 1;
+                    if sample.is_empty() && !r.is_empty() {
+                        sample = r.iter().take(4).map(|(p, n)| (*p, n.sent_mbps, n.recv_mbps)).collect();
+                    }
+                }
+                NetUpdate::Status(m) => statuses.push(m),
+            }
+        }
+        eprintln!("diag: rates={rates} statuses={statuses:?} sample={sample:?}");
     }
 }

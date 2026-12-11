@@ -35,11 +35,38 @@
     automatic (option A). Suite **252/0/8** (+10: 8 platform decode/protocol/rate tests
     + 2 UI wiring tests; the enable path is UAC-gated = owner-verified only); bench p50
     1.07 ms; delivered pid 17344 (WS 73 MB, 70 threads, responding).
+  - **OWNER BUG ROUND 1 + HARDENING (23:36-~23:55 UTC).** Owner toggled Net on the
+    delivered build: UAC prompted, child ran and wrote REAL data (Firefox ~6.8 MB recv
+    cumulative in the temp file), but the UI delivered nothing and the header should read
+    "Network" not "Net". Diagnosis: tail code proven correct in isolation (diag test
+    pointed the real `tail_worker_file` at the live file: rates + status delivered in 3 s);
+    the failure was inside the UI process — rows frozen at their pre-toggle state, rx
+    drain receiving nothing. Binary string probes were INCONCLUSIVE about exe-vs-source
+    drift (the linker splits string literals into shared runs — "ngtm-net-tail" never
+    appears contiguous in ANY build), so root cause was not pinned; shipped hardening so
+    any recurrence self-reports instead of failing silently:
+    - column header renamed "Net" → **"Network"** (owner rule; chip stays "Net: off/on");
+    - child NETERR: 15 s grace period before the one-shot warning (a healthy worker's
+      first flush used to fire a false alarm that overwrites the UI status line), and a
+      second case — events arriving but none decoded → "payload layout unverified" line
+      (the R3 signal, previously silent);
+    - tail: open-retry window 5 s → 30 s, and give-up now REPORTS on the status line
+      (was a silent return); tail thread wrapped in `catch_unwind` (R6) reporting a panic;
+    - UI `apply_frame`: `net_tail_finished` liveness check — tail thread done while the
+      child lives → teardown + "tail stream ended; Net is off (toggle again)" (no more
+      frozen column behind an "on" chip);
+    - tests: `net_updates_from_the_worker_channel_reach_the_rows` (the previously
+      untested channel→rows link, via `net_worker_for_test_with_sender`), plus the
+      `#[ignore]`d `diag_tail_live_worker_file` (NGTM_DIAG_NETFILE) for live-file triage.
+    Suite **253/0/9**; clippy clean for the new code; child failure path smoke-verified
+    as standard user (exit 1 + "NETERR kernel-network session start failed (error 5)").
+    Redelivered: **pid 16544** (WS 72.2 MB, 70 threads, 775 handles, responding).
   - **OWNER FIRST-RUN PENDING (R3):** the community payload map (send ids 10/26/42/58,
     recv 11/27/43/59; pid u32 + size u32 LE @0/@4) is **unverified** — the first enable
-    on this machine is the empirical decode. If numbers don't track reality, or a
-    "NETERR no kernel-network events seen yet (payload layout unverified?)" status
-    appears, re-derive the offsets with the probe harness before trusting anything.
+    on this machine is the empirical decode. If numbers don't track reality, or a NETERR
+    status line appears ("no kernel-network events seen after 15 s" or "events are
+    arriving but none decoded"), re-derive the offsets with the probe harness before
+    trusting anything.
 
 - **PHASE 3 COMPLETE (owner 22:32 UTC "add to p4 and finish p3").** Parity gaps folded into
   Phase 4 (`58c34af`); 3.2 and 3.3 landed this session.

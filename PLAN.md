@@ -309,10 +309,18 @@ the tab that owns each item.
   counters to a temp file ~1 Hz; a tail thread turns deltas into `NetRates` snapshots.
   Orphan safety (child self-exits when the parent is gone), terminate-on-disable, mapped
   errors (R7). UI: **"Net: off/on" chip pinned to the status-bar right edge** (Processes
-  page) — one UAC prompt per enable, never automatic. **Owner first-run pending (R3):**
-  the community payload map is still unverified — the first enable on this machine is the
-  empirical decode; a "NETERR no kernel-network events seen yet" status means the layout
-  needs re-deriving (the probe harness shows how).
+  page) — one UAC prompt per enable, never automatic. Column header reads **"Network"**
+  (owner rule, bug round 1).
+  - **Bug round 1 hardening (23:55 UTC):** owner's first toggle ran the child (real data
+    in the temp file) but the UI delivered nothing; root cause not pinned (exe-vs-source
+    binary probes inconclusive — the linker splits string literals), so every silent
+    failure mode now self-reports: tail give-up/panic → status line; tail-thread liveness
+    (`net_tail_finished`) checked in `apply_frame`; NETERR gets a 15 s grace period and a
+    decode-failure variant; new test covers the channel→rows delivery link. Suite 253/0/9.
+  - **Owner first-run pending (R3):** the community payload map is still unverified —
+    the first enable on this machine is the empirical decode; a NETERR status ("no
+    kernel-network events seen after 15 s" or "events arriving but none decoded") or
+    wrong numbers means the layout needs re-deriving (the probe harness shows how).
 
 ### Parity inventory (sequenced per tab)
 

@@ -879,6 +879,7 @@ impl ProcessesView {
             .as_ref()
             .map(ngtm_platform::net_worker::net_worker_exited)
             .unwrap_or(false);
+        let mut tail_done = false;
         if worker_died {
             if let Some(w) = self.net_worker.take() {
                 ngtm_platform::net_worker::stop_net_worker(w);
@@ -892,6 +893,18 @@ impl ProcessesView {
                     NetUpdate::Status(m) => self.status_msg = Some(m),
                 }
             }
+            // The tail thread finishing while the child lives means the stream broke (crash,
+            // or the file never opened): surface it instead of freezing the column behind an
+            // "on" chip (R6/R7).
+            tail_done = ngtm_platform::net_worker::net_tail_finished(w);
+        }
+        if !worker_died && tail_done {
+            if let Some(w) = self.net_worker.take() {
+                ngtm_platform::net_worker::stop_net_worker(w);
+            }
+            self.net_snapshot.clear();
+            self.status_msg =
+                Some("net worker: the tail stream ended; Net is off (toggle again)".to_string());
         }
         // 2.c3: the svchost display map is built once, lazily, on the first frame that
         // contains an svchost (a one-time ~100 ms SCM pass, cached; `load_services`
@@ -2084,7 +2097,7 @@ impl ProcessesView {
         inner = inner.child(self.col_handle(4, cx));
         // Net (Phase 4.1): label-only header for now — the machine-total net strip arrives
         // with the perf-tab parity work; until then no heat-tinted value line is shown.
-        inner = inner.child(self.header_cell("Net", self.col_w[5], SortColumn::Net, None, cx));
+        inner = inner.child(self.header_cell("Network", self.col_w[5], SortColumn::Net, None, cx));
         inner = inner.child(self.col_handle(5, cx));
         inner = inner.child(div().w(px(RIGHT_PAD)).flex_shrink_0());
         div().w_full().overflow_hidden().flex().child(inner)
@@ -6194,6 +6207,54 @@ mod sort_tests {
         assert!(
             nets.contains(&Some(NetRates::default())),
             "idle pids read as observed zero while the worker runs: {nets:?}"
+        );
+    }
+
+    /// Phase 4.1b: the delivery link end-to-end in one process - a real [`NetUpdate`] pushed
+    /// through the worker's channel must land in the rows via `apply_frame`. This is the
+    /// exact link the owner's first live run exposed: tail code proven, UI consumption
+    /// previously untested.
+    #[test]
+    fn net_updates_from_the_worker_channel_reach_the_rows() {
+        let (_app, mut win) = open_view();
+        let frame = || {
+            synthetic_frame(vec![
+                sproc(300, 1, "net-a.exe", false),
+                sproc(301, 1, "net-b.exe", false),
+            ])
+        };
+        win.update(|v, _, cx| {
+            v.apply_frame(frame());
+            let (worker, tx) = ngtm_platform::net_worker::net_worker_for_test_with_sender();
+            v.net_worker = Some(worker);
+            tx.send(NetUpdate::Rates(vec![(
+                300,
+                NetRates {
+                    sent_mbps: 3.0,
+                    recv_mbps: 7.5,
+                },
+            )]))
+            .expect("the worker channel is alive");
+            v.apply_frame(frame());
+            cx.notify();
+        });
+        let nets: Vec<Option<NetRates>> = win.read(|v, _| {
+            v.rows
+                .iter()
+                .filter(|r| matches!(r.kind, RowKind::Proc))
+                .map(|r| r.net)
+                .collect()
+        });
+        assert!(
+            nets.contains(&Some(NetRates {
+                sent_mbps: 3.0,
+                recv_mbps: 7.5
+            })),
+            "a channel update reaches the rows: {nets:?}"
+        );
+        assert!(
+            nets.contains(&Some(NetRates::default())),
+            "the other live pid stays observed idle: {nets:?}"
         );
     }
 
