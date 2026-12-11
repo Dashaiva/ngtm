@@ -6,11 +6,12 @@
   closed with "Looks good" (15:46 UTC). Owner directive (15:48 UTC): **"Keep going until
   you're ready to start 3.4"** — the Phase 2c polish queue is COMPLETE (Details live-refresh
   ✅ `2662f23` → Services context menu ✅ `53748e6` → svchost service name ✅ `864bf01` →
-  on-demand UAC ✅ `b11efec` → Disk column ✅ `d99eae7`); next is 3.1 themes,
-  then stop at 3.4's starting line to report (3.4 needs owner input:
-  benchmark methodology, TM baseline confirmation, Process Explorer availability). Release
-  rebuild + schtasks relaunch + smoke at the end of the polish queue and after 3.1 (natural
-  checkpoints); owner instance stays on the current build between them.
+  on-demand UAC ✅ `b11efec` → Disk column ✅ `d99eae7`), and **3.1 themes/density LANDED**
+  (`9fa1928` theme settings + `b94afd3` density). **This is the 3.4 starting line — report
+  to the owner and await input before 3.4** (3.4 needs owner input: benchmark methodology,
+  TM baseline confirmation, Process Explorer availability). Release rebuild + schtasks
+  relaunch + smoke ran at both checkpoints (queue end + after 3.1); the live instance is on
+  the 3.1b build.
 
 - **Overnight session (owner asleep ~06:50 UTC, autonomy granted, ~6h window):** building
   toward the final vision solo; defer-not-block on anything owner-input; per-chunk commits.
@@ -26,8 +27,8 @@
   launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
   reaped when the session ends (verified: detached instance survives, session children vanish
   clean — no crash artifacts either way). pid 15080 exited cleanly around 16:2x UTC (almost
-  certainly the owner exiting from the tray). **Current instance: pid 12248** (Disk-column
-  build `d99eae7`, detached schtasks launch, WS 74.2 MB, 70 threads, 0 stderr bytes).
+  certainly the owner exiting from the tray). **Current instance: pid 14512** (3.1b density
+  build `b94afd3`, detached schtasks launch, WS ~72 MB, 71 threads, 0 stderr bytes).
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -59,9 +60,10 @@
   `6795046` (docs plan-board hygiene) · `2662f23` (2.c1 Details live-refresh) ·
   **`53748e6`** (2.c2 Services context menu) · `767611b` (docs 2.c2) · `864bf01` (2.c3 svchost
   hosted-service name) · `9473b3c` (docs 2.c3) · `b11efec` (2.c4 on-demand UAC) · `25d2418`
-  (docs 2.c4) · **`d99eae7`** (2.c5 Disk column — current).
-- **Builds/tests:** `cargo test --workspace` → **196 passed, 7 ignored** (19 core, 49 platform,
-  130 ui lib, 2 app, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
+  (docs 2.c4) · `d99eae7` (2.c5 Disk column) · `26fc374` (docs 2.c5) · **`9fa1928`** (3.1a
+  theme settings) · **`b94afd3`** (3.1b density — current).
+- **Builds/tests:** `cargo test --workspace` → **211 passed, 7 ignored** (19 core, 50 platform,
+  144 ui lib, 2 app, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), `nt_matches_toolhelp_baseline` (AV-crashes on
   this harness — known), the real-launch smoke (`launch_smoke_direct_creates_process`;
   verified once at 2.4b), the live explorer icon check (verified once at `ce75e80`), the
@@ -96,7 +98,8 @@
   fallback; Processes keeps its inline copy — its caret zone/tree indent are special — and
   delegates its sort cycle to the shared rule) +
   shell (Ctrl+Alt+T global hotkey + code-drawn tray icon + Show/Exit menu on a dedicated
-  `ngtm-shell` thread);
+  `ngtm-shell` thread) + **settings dialog (3.1: gear in every page's toolbar — Dark/Light/
+  System theme, 7 accents, row density; persisted to %APPDATA%\NGTM\settings.ini)**;
   `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`, `--hist`, `--ui`).
 - **2.1 footprint gate (R9 — flagged to owner):** release exe **9.7 MB** (≤20 target ✅). Idle GUI:
   **WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles** — bare gpui spike identical →
@@ -255,16 +258,15 @@
 
 ## Next task (exact, in order)
 
-1. **3.1 themes** — light/dark/system theme mode + accent colors + density variants.
-   `tokens.rs` already supports light/dark and 7 accents (2.2a); what's needed is mode
-   selection plumbing (system = follow the Windows app-mode registry value), persistence
-   across runs, and a discoverable toggle surface (tray menu vs toolbar — decide and note
-   the choice here). Owner directive 15:48 UTC: keep building autonomously between chunks;
-   commit per chunk; release rebuild + schtasks relaunch + smoke after 3.1 lands (natural
-   checkpoint — the owner's instance stays on the current build until then).
-2. **Then STOP at 3.4's starting line and report.** 3.4 (benchmarks vs TM / Process
-   Explorer, ARM64 build, crash-isolation review) needs owner input first: benchmark
+1. **REPORT to the owner — this is the 3.4 starting line.** All pre-3.4 work is done: the
+   Phase 2c polish queue (2.c1–2.c5) and 3.1 (themes + density) are landed, committed, and
+   the live instance is on the `b94afd3` build. 3.4 (benchmarks vs TM / Process Explorer,
+   ARM64 build, crash-isolation review) needs owner input before starting: benchmark
    methodology, TM baseline confirmation (94.8 MB / 0.3% CPU), Process Explorer availability.
+   Surface the results + these questions and WAIT — do not start 3.4 unilaterally.
+2. **Optional owner visual pass (not blocking):** the settings gear (toolbar, every page) →
+   Dark/Light/System + 7 accents + density; System mode follows the Windows app mode;
+   settings persist to %APPDATA%\NGTM\settings.ini.
 
 3. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still

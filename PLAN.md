@@ -169,7 +169,12 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
 
 ## Phase 3 — Polish & release
 
-- ⬜ **3.1** Themes: light/dark/system + accent colors; density variants. — lead
+- ✅ **3.1** Themes **LANDED** (`9fa1928` + `b94afd3`): settings gear → dialog with
+  Dark/Light/System segments (System reads the Windows app mode, re-resolved on open), 7
+  accent swatches (default orange byte-for-byte verbatim; the other six derive by explicit
+  color-math rules), Density Compact/Standard/Comfortable (Base = the approved 26/32
+  geometry). Persisted to %APPDATA%\NGTM\settings.ini (key=value, lenient parse, missing/
+  corrupt → defaults). Suite 211/0/7. — lead
 - ⬜ **3.2** Keyboard-first + remappable shortcuts; layout editor (hide toolbar buttons). — lead/worker
 - ⬜ **3.3** Installer + Scoop bucket + portable exe + signed updates (mirror Arke model). — worker
 - ⬜ **3.4** Benchmarks vs TM / Process Explorer; ARM64 build; crash-isolation review. — lead
