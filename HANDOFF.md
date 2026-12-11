@@ -14,10 +14,11 @@
   (TM-style grouping + owner interaction batch) · `7dbbcf0` (docs) · `7201aee`
   (nav labels + collapsible sections) · `da9b00f` (docs) · `29f2fec`
   (hover repaint immediate — id fix) · `29b1b5d` (docs) · `f072a14`
-  (tiny-window resize crash fixed) · `e9efb4b` (docs) · **`6232d52`**
-  (friendly process names; current).
-- **Builds/tests:** `cargo test --workspace` → **69 passed, 2 ignored** (19 core, 23 platform,
-  24 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
+  (tiny-window resize crash fixed) · `e9efb4b` (docs) · `6232d52`
+  (friendly process names) · `9b3707b` (truncate long labels) · `7efdd80` (docs) ·
+  **`d22fb7c`** (double-click column auto-fit; current).
+- **Builds/tests:** `cargo test --workspace` → **72 passed, 2 ignored** (19 core, 23 platform,
+  27 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
   EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session lookups are on-demand
   (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in 1.5c review). The NT bulk path
   (1.1b) that would cut this is **blocked** on a build-26100-verified struct (R3); Toolhelp is
@@ -165,12 +166,14 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the friendly-names build** (relaunched 2026-12-11 ~05:40 UTC):
-   hover fix + tiny-window crash CONFIRMED by owner ("Working great at the limits"). New ask
-   landed as `6232d52`: **friendly process names** (TM-style FileDescription display, cached,
-   display-only — search matches friendly AND raw exe name). Ask him to eyeball the names vs TM
-   side by side. **App icons** (the companion ask) are the separate 2.4c platform chunk — queued
-   to worker `f88dde48`, not yet wired. Nav labels + section collapse still await confirmation.
+1. **Owner test pass on the auto-fit build** (relaunched 2026-12-11 ~06:00 UTC): hover fix +
+   tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
+   names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
+   friendly AND raw exe name; `9b3707b` truncates long labels) and **double-click column
+   auto-fit** (`d22fb7c` — double-click a `<>` boundary resizes that column to its widest
+   content). Ask him to (a) eyeball names vs TM, (b) try double-click column autofit. **App
+   icons** (companion ask) are the separate 2.4c platform chunk — queued to worker `f88dde48`,
+   not yet wired. Nav labels + section collapse still await confirmation.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
@@ -180,9 +183,12 @@
    sidebar/toolbar SVG icons (`gpui::svg()` data — verified feasible), persistent toolbar
    (Run new task / End task / Efficiency mode buttons), **app identity icons** (platform chunk:
    HICON extraction → RGBA → PNG cache → gpui `img()`; worker `f88dde48` — gpui `img()` takes a
-   file path via `ImageSource::Resource(Path)`, verified), status glyphs. LANDED so far:
-   columns sort/resize/shift, interaction batch `95bee7a`, carets, virtualization, hover layer,
-   nav labels + collapsible sections `7201aee`, hover repaint fix `29f2fec`.
+   file path via `ImageSource::Resource(Path)`, verified), status glyphs. **Owner naming rule for
+   the icon chunk (2026-12-11): when a row shows an icon, drop the file extension from the
+   displayed name** ("Google Chrome", not "GoogleChrome.exe") — applies to the exe-name fallback;
+   friendly FileDescription already has none. LANDED so far: columns sort/resize/shift +
+   double-click auto-fit `d22fb7c`, interaction batch `95bee7a`, carets, virtualization, hover
+   layer, nav labels + collapsible sections `7201aee`, hover repaint fix `29f2fec`.
 4. **2.4b Run new task** (lead): dialog + ShellExecuteEx/runas (on-demand UAC).
 5. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`.
 6. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
