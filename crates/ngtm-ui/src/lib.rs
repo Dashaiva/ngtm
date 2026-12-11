@@ -57,10 +57,29 @@ pub fn run() {
                     match window.window_handle() {
                         Ok(handle) => match handle.as_raw() {
                             RawWindowHandle::Win32(wh) => {
-                                if let Some(shell) =
-                                    ngtm_platform::shell::spawn_shell(wh.hwnd.get())
-                                {
+                                let hwnd = wh.hwnd.get();
+                                // 2.7c: gpui's WindowOptions has no title field — set the
+                                // title right here so the title bar/taskbar/Alt-Tab are
+                                // labeled from the first frame.
+                                ngtm_platform::shell::set_main_window_title(
+                                    hwnd,
+                                    ngtm_platform::shell::WINDOW_TITLE,
+                                );
+                                if let Some(shell) = ngtm_platform::shell::spawn_shell(hwnd) {
+                                    let shell_hwnd = shell.shell_hwnd();
                                     view.update(cx, |v, _| v.install_shell(shell));
+                                    // 2.7c: X-close must retire the tray icon cleanly —
+                                    // gpui runs on_app_quit handlers before the process
+                                    // exits (verified: last-window-close -> cx.quit() ->
+                                    // quit observers), and our shutdown is bounded-
+                                    // blocking, so NIM_DELETE lands first (no ghost icon).
+                                    // The Subscription must stay alive (dropping it
+                                    // deregisters) — the view holds it.
+                                    let sub = cx.on_app_quit(move |_cx| {
+                                        ngtm_platform::shell::shutdown_shell_blocking(shell_hwnd);
+                                        std::future::ready(())
+                                    });
+                                    view.update(cx, |v, _| v.keep_quit_subscription(sub));
                                 }
                             }
                             _ => eprintln!("shell: non-Windows window handle; hotkey/tray disabled"),

@@ -18,8 +18,10 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -36,9 +38,9 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetMessageW, GetCursorPos, GetWindowLongPtrW,
-    IsIconic, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON,
-    ICONINFO, MF_STRING, MSG, SW_RESTORE, SW_SHOW, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+    IsIconic, IsWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
+    HICON, ICONINFO, MF_STRING, MSG, SW_RESTORE, SW_SHOW, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
     WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP,
 };
 
@@ -53,6 +55,11 @@ const MENU_SHOW: usize = 101;
 const MENU_EXIT: usize = 102;
 /// Tray icon size (px). The notification area scales it; 32 is the safe standard.
 const ICON_SIZE: usize = 32;
+
+/// Window title (title bar, taskbar, Alt-Tab). gpui's WindowOptions has no title field
+/// (verified), so 2.7c sets it via SetWindowTextW from the window init. One constant —
+/// change here.
+pub const WINDOW_TITLE: &str = "NGTM";
 
 /// Brand colors for the tray icon — the app's own design tokens (window charcoal +
 /// default warm orange). Kept as plain bytes so the pure pixel functions stay token-free.
@@ -84,19 +91,61 @@ impl ShellHandle {
         self.events.try_recv()
     }
 
+    /// The shell window's raw HWND (isize) — for the app-quit hook that must outlive
+    /// the handle itself.
+    pub fn shell_hwnd(&self) -> isize {
+        self.shell_hwnd
+    }
+
     /// Retire the shell politely: tray icon out, hotkey unregistered, window destroyed,
-    /// thread exits. Fire-and-forget PostMessage — safe even if the thread already exited.
+    /// thread exits. Bounded-blocking (see [`shutdown_shell_blocking`]) so the tray icon
+    /// is removed BEFORE the process exits — no ghost icon.
     pub fn shutdown(&self) {
-        // SAFETY: shell_hwnd is the shell thread's own window for its whole life (created
-        // before the handle exists, destroyed only in its own thread after this message).
-        unsafe {
-            PostMessageW(self.shell_hwnd as HWND, WM_SHELL_SHUTDOWN, 0, 0);
-        }
+        shutdown_shell_blocking(self.shell_hwnd);
     }
 
     /// Block until the shell thread retires (tests/lifecycle only).
     pub fn wait(self) {
         let _ = self.thread.join();
+    }
+}
+
+/// Set once the shell thread has finished its cleanup (NIM_DELETE, UnregisterHotKey,
+/// DestroyIcon) or exited for any reason.
+static SHELL_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Retire the shell by raw HWND (for app-quit hooks that only carry the HWND): post the
+/// shutdown message, then wait — bounded — for the shell thread to finish cleanup.
+/// The wait is what removes the ghost-icon race: gpui runs `on_app_quit` handlers before
+/// the process exits, so blocking here (briefly) guarantees NIM_DELETE lands first.
+/// Idempotent: an already-destroyed shell window short-circuits (IsWindow == 0).
+pub fn shutdown_shell_blocking(shell_hwnd: isize) {
+    if shell_hwnd == 0 {
+        return;
+    }
+    // SAFETY: IsWindow on a (possibly stale) HWND is safe — invalid handles return 0.
+    if unsafe { IsWindow(shell_hwnd as HWND) } == 0 {
+        return; // shell window already gone: cleanup ran, or there was nothing to clean
+    }
+    SHELL_CLEANUP_DONE.store(false, Ordering::SeqCst);
+    // SAFETY: PostMessageW to the shell thread's own window; if it was destroyed between
+    // the IsWindow check and here, the post simply fails (harmless).
+    unsafe {
+        PostMessageW(shell_hwnd as HWND, WM_SHELL_SHUTDOWN, 0, 0);
+    }
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while !SHELL_CLEANUP_DONE.load(Ordering::SeqCst) && Instant::now() < deadline {
+        thread::yield_now();
+    }
+}
+
+/// Set the window's title (2.7c — gpui's WindowOptions has no title field). Harmless
+/// no-op on failure (R6).
+pub fn set_main_window_title(hwnd: isize, title: &str) {
+    let text = wide(title);
+    // SAFETY: SetWindowTextW on a valid HWND; the text buffer outlives the call.
+    unsafe {
+        SetWindowTextW(hwnd as HWND, text.as_ptr());
     }
 }
 
@@ -321,6 +370,8 @@ fn shell_thread(main_hwnd: HWND, tx: Sender<ShellEvent>, hwnd_tx: Sender<isize>)
         if !hicon.is_null() {
             DestroyIcon(hicon);
         }
+        // Signal any shutdown_shell_blocking waiter: cleanup is complete.
+        SHELL_CLEANUP_DONE.store(true, Ordering::SeqCst);
     }
 }
 
@@ -518,7 +569,16 @@ mod tests {
         // Give the thread a moment to finish tray/hotkey registration (it happens right
         // after the HWND handoff that spawn_shell blocks on).
         std::thread::sleep(std::time::Duration::from_millis(500));
+        let hwnd = handle.shell_hwnd();
         handle.shutdown();
+        // Idempotent second call (the app-quit hook fires right after the tray Exit path
+        // in production): the window is gone, so it must return without waiting.
+        let t0 = std::time::Instant::now();
+        shutdown_shell_blocking(hwnd);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "second shutdown should not wait on a destroyed shell window"
+        );
         handle.wait(); // must return: the thread retires on WM_DESTROY
     }
 

@@ -172,6 +172,10 @@ pub struct ProcessesView {
     /// Global hotkey + tray shell (2.7b): installed by the window init (lib.rs) once the
     /// shell thread is up; polled by the frame pump.
     shell: Option<ShellHandle>,
+    /// App-quit subscription (2.7c): gpui deregisters a quit callback when its Subscription
+    /// drops, so the view holds it for the app's lifetime. It retires the tray icon on the
+    /// X-close path (gpui runs quit handlers before the process exits).
+    quit_sub: Option<gpui::Subscription>,
     /// Test-only render counter: how many times `render()` actually ran (cached prepaints do
     /// not call it). Used by `hover_repaint_tests` to prove pointer-driven repaints happen
     /// independently of the sampler tick — owner report 2026-12-11: hover highlight only
@@ -549,6 +553,7 @@ impl ProcessesView {
             last_cpu_map: HashMap::new(),
             users: None,
             shell: None,
+            quit_sub: None,
             #[cfg(test)]
             render_count: 0,
         }
@@ -786,6 +791,12 @@ impl ProcessesView {
     /// method (same convention as `select_service`).
     pub(crate) fn install_shell(&mut self, shell: ShellHandle) {
         self.shell = Some(shell);
+    }
+
+    /// Hold the app-quit subscription (2.7c): dropping a gpui Subscription deregisters
+    /// its callback, so the view keeps it alive until the app exits.
+    pub(crate) fn keep_quit_subscription(&mut self, sub: gpui::Subscription) {
+        self.quit_sub = Some(sub);
     }
 
     /// Display name of the selected service (falls back to the SCM key when the list hasn't
