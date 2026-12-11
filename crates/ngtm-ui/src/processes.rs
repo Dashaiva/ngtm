@@ -189,13 +189,25 @@ fn content_w(col_w: &[f32; 4]) -> f32 {
     col_w.iter().sum::<f32>() + LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 4.0
 }
 
-/// Mem-column formatting (owner request 2026-12-11: "go to 0.1 level since showing 0 doesn't
-/// say much"). Below 10 MiB a value gets one decimal so a process using 0.3 MiB reads "0.3M"
-/// instead of rounding to "0M"; at/above 10 MiB it stays whole so large working sets (e.g.
-/// "19088M") don't carry a meaningless fraction. Shared by the row renderer and [`col_content`]
-/// so the auto-fit width measures exactly what gets painted.
+/// Mem-column formatting (owner request 2026-12-11, follow-up: "still some things showing 0,
+/// not ok — add a decimal place where it makes sense"). Precision adapts to magnitude so a
+/// working set never rounds to a misleading zero (~2 significant digits per band):
+/// - exactly 0 → "0M" (genuinely nothing, e.g. the System placeholder);
+/// - < 0.1 MiB → whole KiB ("8K") — decimal MiB would round to "0.0M" there; working sets are
+///   page-aligned, so whole KiB is exact;
+/// - 0.1–1 MiB → two decimals ("0.56M");
+/// - 1–10 MiB → one decimal ("2.6M");
+/// - ≥ 10 MiB → whole ("23M", "19088M") so big sets don't carry a meaningless fraction.
+/// Shared by the row renderer and [`col_content`] so the auto-fit width measures exactly
+/// what gets painted.
 fn fmt_mem(mib: f64) -> String {
-    if mib < 10.0 {
+    if mib <= 0.0 {
+        "0M".to_string()
+    } else if mib < 0.1 {
+        format!("{:.0}K", mib * 1024.0)
+    } else if mib < 1.0 {
+        format!("{:.2}M", mib)
+    } else if mib < 10.0 {
         format!("{:.1}M", mib)
     } else {
         format!("{:.0}M", mib)
@@ -1889,21 +1901,28 @@ mod column_tests {
     }
 }
 
-/// Mem formatting (owner request 2026-12-11: "go to 0.1 level since showing 0 doesn't say
-/// much"): one decimal below 10 MiB, whole numbers at/above; and the auto-fit measure
-/// ([`col_content`]) must render the exact same string as the row.
+/// Mem formatting (owner request 2026-12-11: no misleading "0" — adaptive precision per
+/// magnitude band), and the auto-fit measure ([`col_content`]) must render the exact same
+/// string as the row.
 #[cfg(test)]
 mod fmt_mem_tests {
     use super::*;
 
     #[test]
-    fn small_values_get_one_decimal_large_stay_whole() {
-        assert_eq!(fmt_mem(0.0), "0.0M");
-        assert_eq!(fmt_mem(0.3), "0.3M", "the fix: 0.3 MiB must not round to 0M");
-        assert_eq!(fmt_mem(0.96), "1.0M");
-        assert_eq!(fmt_mem(2.4), "2.4M");
-        assert_eq!(fmt_mem(9.94), "9.9M");
-        assert_eq!(fmt_mem(10.0), "10M", "threshold is inclusive of whole");
+    fn precision_adapts_per_band_and_no_false_zero() {
+        // Real values from this machine's smallest working sets (2026-12-11):
+        // Idle = 8192 B, RTSSHooksLoader64 = 585728 B, SystemSettings = 2772992 B.
+        assert_eq!(fmt_mem(0.0), "0M", "genuine zero stays honest");
+        assert_eq!(fmt_mem(8192.0 / (1024.0 * 1024.0)), "8K", "Idle must not round to 0");
+        assert_eq!(fmt_mem(585728.0 / (1024.0 * 1024.0)), "0.56M");
+        assert_eq!(fmt_mem(2772992.0 / (1024.0 * 1024.0)), "2.6M");
+        // Band edges.
+        assert_eq!(fmt_mem(0.0999), "102K", "sub-0.1 MiB falls to KiB");
+        assert_eq!(fmt_mem(0.1), "0.10M");
+        assert_eq!(fmt_mem(0.94), "0.94M", "two decimals under 1 MiB");
+        assert_eq!(fmt_mem(1.0), "1.0M");
+        assert_eq!(fmt_mem(9.94), "9.9M", "one decimal from 1 to 10");
+        assert_eq!(fmt_mem(10.0), "10M", "whole from 10 up");
         assert_eq!(fmt_mem(23.0), "23M");
         assert_eq!(fmt_mem(19088.4), "19088M", "large working sets stay clean");
     }
@@ -1923,7 +1942,7 @@ mod fmt_mem_tests {
         };
         let (text, _, _) = col_content(&row, 3);
         assert_eq!(text, fmt_mem(0.34), "auto-fit must measure the rendered string");
-        assert_eq!(text, "0.3M");
+        assert_eq!(text, "0.34M");
     }
 }
 
