@@ -100,12 +100,14 @@ TM-style columns **[Name | PID | Status | Startup type]**: Name = localized disp
 key name stays internal — it's what actions take), PID shows an em-dash when the service has no
 process, Status is bright for Running / secondary for Stopped / tertiary for pending + unknown,
 Startup type dims when Disabled. Selection uses the same accent-wash highlight as Processes rows.
-Actions are **text-only Start/Stop toolbar buttons** gated by the selected service's state
-(Running → Stop only, Stopped → Start only, pending/unknown offer nothing — the End-task
-disabled-look rule applies). Every SCM call runs on a dedicated worker thread (`StartService` /
-`ControlService` can block for seconds); the status bar shows an optimistic line ("Starting X…")
-that the reply resolves, and failures surface mapped Win32 messages (e.g. 1060). Honest v1
-deltas: **Restart deferred** (needs a stop→start state machine with polling), context menu
+Actions are **text-only Start/Stop/Restart toolbar buttons** gated by the selected service's
+state (Running → Stop + Restart, Stopped → Start only, Paused → Stop + Restart, pending/unknown
+offer nothing — the End-task disabled-look rule applies). Every SCM call runs on a dedicated
+worker thread (`StartService` / `ControlService` can block for seconds); the status bar shows an
+optimistic line ("Starting X…") that the reply resolves, and failures surface mapped Win32
+messages (e.g. 1060). **Restart (landed 2.8)** is stop-then-start with the same state-poll
+outcomes (TM semantics: enabled for Running + Paused; a stop-then-start race surfaces as the
+SCM's own mapped error, no retry/backoff in v1). Remaining honest v1 deltas: context menu
 deferred (the existing menu is pid-keyed), on-demand UAC deferred (the app runs non-elevated —
 access-denied surfaces as a mapped error).
 

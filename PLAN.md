@@ -99,6 +99,10 @@ recorded here before moving on.
   `NGTM`, runtime-verified via MainWindowTitle); X-close retires the tray icon cleanly via
   `on_app_quit` (gpui awaits quit handlers before exit; shutdown is bounded-blocking so
   NIM_DELETE lands first). View holds the Subscription (gpui deregisters on drop).
+- ✅ **2.8** Services **Restart** **LANDED** (`049870c`): closes 2.6b delta #1 — stop-then-start
+  with the existing state-poll outcomes (TM semantics: enabled for Running + Paused); rides the
+  ngtm-svc worker + optimistic status line; toolbar is now Start/Stop/Restart; bogus-name
+  round-trips verified (mapped 1060). Remaining Services deltas: context menu, on-demand UAC.
 
 ## Phase 3 — Polish & release
 

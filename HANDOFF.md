@@ -8,14 +8,14 @@
   **2.5 Performance page** (`3a84429`) + **app identity icons** (`ce75e80`) + **2.6a Startup
   page** (`d75b29a`) + **2.6b Services page** (`754d6c2`) + **2.6c Details page** (`0659ad6`) +
   **2.7a Users page** (`0956f5e`) + **2.7b tray + global hotkey** (`663d860`) + **2.7c title
-  + ghost-free tray retirement** (`6dc348f`).
-  Suite 152/7 green. **Phase 2 UI pages complete + summonable.** Clean-exit
+  + ghost-free tray retirement** (`6dc348f`) + **2.8 Services Restart** (`049870c`).
+  Suite 153/7 green. **Phase 2 UI pages complete + summonable.** Clean-exit
   mystery CLOSED by owner ("don't hunt") — operational note: owner-delivered instances must be
   launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
   reaped when the session ends (verified: detached instance survives, session children vanish
-  clean — no crash artifacts either way). **Current instance: pid 14868** (2.7c build,
-  detached schtasks launch, WS 72.6 MB, 70 threads, window title "NGTM" verified via
-  MainWindowTitle; session lineage 8680 → 14080 → 1000 → 16464 → 1988 → 14868, each killed
+  clean — no crash artifacts either way). **Current instance: pid 5248** (2.8 build,
+  detached schtasks launch, WS 71.8 MB, 70 threads, window title "NGTM" verified via
+  MainWindowTitle; session lineage 8680 → 14080 → 1000 → 16464 → 1988 → 14868 → 5248, each killed
   before its successor).
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
@@ -40,10 +40,10 @@
   glyph icons) · `d97e02f` (docs) · `3a84429` (2.5 Performance page) · `ce75e80` (app
   identity icons) · **`d75b29a`** (2.6a Startup page) · **`754d6c2`** (2.6b Services page) ·
   **`0659ad6`** (2.6c Details page) · **`0956f5e`** (2.7a Users page) · `663d860` (2.7b tray
-  + global hotkey) · `5ad2ccf` (docs 2.7a+2.7b) · **`6dc348f`** (2.7c title + ghost-free tray
-  — current).
-- **Builds/tests:** `cargo test --workspace` → **152 passed, 7 ignored** (19 core, 47 platform,
-  90 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
+  + global hotkey) · `5ad2ccf` (docs 2.7a+2.7b) · `6dc348f` (2.7c title + ghost-free tray) ·
+  `f1b2246` (docs 2.7c) · **`049870c`** (2.8 Services Restart — current).
+- **Builds/tests:** `cargo test --workspace` → **153 passed, 7 ignored** (19 core, 47 platform,
+  91 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), `nt_matches_toolhelp_baseline` (AV-crashes on
   this harness — known), the real-launch smoke (`launch_smoke_direct_creates_process`;
   verified once at 2.4b), the live explorer icon check (verified once at `ce75e80`), the
@@ -260,10 +260,11 @@
    (k) **Startup page** — sidebar "Startup": the sign-in list (Name/Status/Command), icons on
    rows that have an exe, disabled entries dimmed, empty list shows a caption; (l) **Services
    page** — sidebar "Services": Name/PID/Status/Startup-type list; click a row to select it;
-   Start/Stop buttons in the top-right toolbar light up per the selected service's state
-   (Running → Stop only, Stopped → Start only, pending → both dim); a started/stopped service
-   flips its Status after the action and the status bar reports the result (error services show
-   a mapped Win32 message, e.g. code 1060 for a nonexistent service).
+   Start/Stop/Restart buttons in the top-right toolbar light up per the selected service's state
+   (Running → Stop + Restart, Stopped → Start only, Paused → Stop + Restart, pending → all dim;
+   2.8 added Restart); a started/stopped/restarted service flips its Status after the action and
+   the status bar reports the result (error services show a mapped Win32 message, e.g. code 1060
+   for a nonexistent service).
    ⚠ Actions on a REAL service will actually start/stop it — try something harmless
    (e.g. the MapsBroker-class demo services are usually Stopped/Manual); (m) **Details page** —
    select a process on the Processes page, then click "Details" in the sidebar: the sheet shows
