@@ -43,6 +43,9 @@ pub struct Theme {
     pub line_strong: Color,
     // Accent + interaction.
     pub accent: Color,
+    /// Under-pointer fill for accent-surface controls (primary buttons). Colors, never
+    /// opacity (Mica/Acrylic rule): dark theme lightens, light theme deepens.
+    pub accent_hover: Color,
     /// Accent wash on the current surface (selected row, progress track).
     pub accent_wash: Color,
     /// Under-pointer wash.
@@ -73,6 +76,7 @@ impl Theme {
             line: 0x2C2C33,
             line_strong: 0x3C3C45,
             accent: accents::DEFAULT,
+            accent_hover: 0xEA9A55,
             accent_wash: 0x3A2E22,
             wash: 0x2A2A31,
             wash_strong: 0x34343D,
@@ -97,6 +101,7 @@ impl Theme {
             line: 0xE2E2E6,
             line_strong: 0xC9C9D0,
             accent: accents::DEFAULT_LIGHT,
+            accent_hover: 0xB25C12,
             accent_wash: 0xF5E3D3,
             wash: 0xEDEDEE,
             wash_strong: 0xE0E0E3,
@@ -239,8 +244,8 @@ mod tests {
         for t in [Theme::dark(), Theme::light()] {
             for c in [
                 t.window, t.sheet, t.card, t.overlay, t.scrim, t.text, t.text_secondary,
-                t.text_tertiary, t.text_disabled, t.line, t.line_strong, t.accent, t.accent_wash,
-                t.wash, t.wash_strong, t.on_accent, t.danger, t.danger_surface,
+                t.text_tertiary, t.text_disabled, t.line, t.line_strong, t.accent, t.accent_hover,
+                t.accent_wash, t.wash, t.wash_strong, t.on_accent, t.danger, t.danger_surface,
             ] {
                 assert!(c <= 0x00FF_FFFF, "token {c:#X} out of RGB range");
             }

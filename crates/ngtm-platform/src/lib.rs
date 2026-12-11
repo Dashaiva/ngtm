@@ -27,3 +27,8 @@ pub mod users;
 pub mod actions;
 #[cfg(windows)]
 pub use actions::{efficiency_mode, set_efficiency_mode, terminate_process, TerminateOutcome};
+
+#[cfg(windows)]
+pub mod launch;
+#[cfg(windows)]
+pub use launch::{run_new_task, LaunchResult};

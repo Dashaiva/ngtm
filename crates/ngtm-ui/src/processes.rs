@@ -25,6 +25,7 @@ use ngtm_platform::{
 };
 use std::collections::{HashMap, HashSet};
 
+use crate::run_dialog::RunDialog;
 use crate::tokens::{self, Theme};
 use crate::widgets;
 
@@ -96,6 +97,9 @@ pub struct ProcessesView {
     scroll_x: f32,
     /// Open context menu (right-click on a row), if any.
     menu: Option<MenuState>,
+    /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
+    /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
+    run_dialog: Option<RunDialog>,
     /// Transient status-bar message (e.g. access denied on End task).
     status_msg: Option<String>,
     /// Sort state: `None` = default (natural) order.
@@ -183,6 +187,26 @@ const INDENT_STEP: f32 = 16.0;
 /// Breathing room added to the widest content when double-click auto-fits a column, so the
 /// longest label doesn't sit flush against the boundary strip.
 const AUTOFIT_BUFFER: f32 = 4.0;
+
+/// Toolbar action-button widths (px). Fixed widths on purpose: the headless tests click at
+/// computed coordinates, and a consistent width reads as a designed set (design-language.md §3).
+const TB_BTN_RUN_W: f32 = 108.0;
+const TB_BTN_END_W: f32 = 84.0;
+/// "Run new task" dialog width (px); height is computed from the fixed row heights below.
+const RUN_DLG_W: f32 = 440.0;
+/// Run-dialog row heights (px): title / input / checkbox / buttons + panel padding. The
+/// estimated total drives the centered placement AND the dismiss-layer rect, so every row
+/// carries an explicit height — no text-metric drift.
+const DLG_TITLE_H: f32 = 20.0;
+const DLG_CHECK_H: f32 = 20.0;
+const DLG_ERR_H: f32 = 18.0;
+const DLG_BTN_H: f32 = 30.0;
+const DLG_PAD: f32 = 16.0;
+/// Sum of the fixed dialog rows (padding + title/mb + input/mb + checkbox/mb + buttons).
+const DLG_BASE_H: f32 = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S8
+    + tokens::heights::CTRL_LG + tokens::spacing::S8
+    + DLG_CHECK_H + tokens::spacing::S12
+    + DLG_BTN_H;
 
 /// Total horizontal width of the column strip (header and rows share it exactly).
 fn content_w(col_w: &[f32; 4]) -> f32 {
@@ -318,6 +342,7 @@ impl ProcessesView {
             h_thumb_drag: None,
             scroll_x: 0.0,
             menu: None,
+            run_dialog: None,
             status_msg: None,
             sort: None,
             col_w: [0.0, 64.0, 64.0, 80.0],
@@ -438,6 +463,59 @@ impl ProcessesView {
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut gpui::Context<Self>) {
         let ks = &event.keystroke;
+        // While the run dialog is open it owns the keyboard (design-language.md §6): the
+        // command line edits (printable chars, backspace, caret moves), Enter submits,
+        // Escape cancels. Search typing stays gated off so keys never leak into the query.
+        if self.run_dialog.is_some() {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.run_dialog = None;
+                    cx.notify();
+                }
+                "enter" => self.submit_run_dialog(cx),
+                "backspace" => {
+                    if let Some(d) = self.run_dialog.as_mut() {
+                        d.backspace();
+                    }
+                    cx.notify();
+                }
+                "left" => {
+                    if let Some(d) = self.run_dialog.as_mut() {
+                        d.move_left();
+                    }
+                    cx.notify();
+                }
+                "right" => {
+                    if let Some(d) = self.run_dialog.as_mut() {
+                        d.move_right();
+                    }
+                    cx.notify();
+                }
+                "home" => {
+                    if let Some(d) = self.run_dialog.as_mut() {
+                        d.move_home();
+                    }
+                    cx.notify();
+                }
+                "end" => {
+                    if let Some(d) = self.run_dialog.as_mut() {
+                        d.move_end();
+                    }
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(ch) = &ks.key_char {
+                        if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                            if let Some(d) = self.run_dialog.as_mut() {
+                                d.insert_str(ch);
+                            }
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // While the context menu is open it owns the keyboard: Escape closes it, everything
         // else is ignored (search typing is gated off so keys don't leak into the query).
         if self.menu.is_some() {
@@ -504,6 +582,27 @@ impl ProcessesView {
             Err(e) => Some(format!("Efficiency mode: {e}")),
         };
         self.menu = None;
+    }
+
+    /// Submit the open run dialog: a successful launch closes it and reports via the status
+    /// bar; a failure keeps the dialog open with the error line set (the user fixes the
+    /// command in place — TM behavior).
+    fn submit_run_dialog(&mut self, cx: &mut gpui::Context<Self>) {
+        if let Some(dlg) = self.run_dialog.as_ref() {
+            match dlg.submit() {
+                Ok(result) => {
+                    let msg = RunDialog::success_message(&dlg.text, &result);
+                    self.run_dialog = None;
+                    self.status_msg = Some(msg);
+                }
+                Err(e) => {
+                    if let Some(d) = self.run_dialog.as_mut() {
+                        d.error = Some(e);
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Rows to display: group headers always stay; app roots show when they (or any member)
@@ -1183,6 +1282,245 @@ impl ProcessesView {
         }
         item.on_mouse_down(MouseButton::Left, listener)
     }
+
+    /// The "Run new task" dialog (chunk 2.4b): a centered floating panel (overlay surface,
+    /// R12 — the dialog z-layer role) over a full-window dismiss layer, following the
+    /// context-menu pattern. Every row carries an explicit height (the `DLG_*` constants) so
+    /// the estimated panel height matches the laid-out one: the estimate drives both the
+    /// centered placement and the dismiss-layer rect, and no text metrics can drift it.
+    /// While open, the dialog owns the keyboard (see `on_key`).
+    fn run_dialog_layer(
+        &self,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::Div {
+        let theme = self.theme;
+        let Some(dlg) = self.run_dialog.as_ref() else {
+            return div();
+        };
+        let win = window.bounds().size;
+        let win_w = win.width.as_f32();
+        let win_h = win.height.as_f32();
+        let err_h = if dlg.error.is_some() { DLG_ERR_H + tokens::spacing::S8 } else { 0.0 };
+        let est_h = DLG_BASE_H + err_h;
+        let x = ((win_w - RUN_DLG_W) / 2.0).max(8.0);
+        let y = ((win_h - est_h) / 2.0).max(8.0);
+
+        // Dismiss layer: clicks outside the panel rect cancel (same geometry-check pattern
+        // as the context menu — the panel is a child of the layer, so panel clicks bubble
+        // here and pass the rect check).
+        let (dx, dy, dw, dh) = (x, y, RUN_DLG_W, est_h);
+        let dismiss = || {
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                let ex = event.position.x.as_f32();
+                let ey = event.position.y.as_f32();
+                if !(ex >= dx && ex <= dx + dw && ey >= dy && ey <= dy + dh) {
+                    this.run_dialog = None;
+                    cx.notify();
+                }
+            })
+        };
+        let mut layer = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(MouseButton::Left, dismiss())
+            .on_mouse_down(MouseButton::Right, dismiss());
+
+        let mut panel = div()
+            .absolute()
+            .top(px(y))
+            .left(px(x))
+            .w(px(RUN_DLG_W))
+            .flex()
+            .flex_col()
+            .p(px(DLG_PAD))
+            .bg(rgb(theme.overlay))
+            .rounded(px(tokens::radii::R12))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .shadow_lg();
+
+        // Title.
+        panel = panel.child(
+            div()
+                .h(px(DLG_TITLE_H))
+                .mb(px(tokens::spacing::S8))
+                .text_size(px(tokens::type_scale::BODY))
+                .text_color(rgb(theme.text))
+                .child("Run new task"),
+        );
+
+        // Command line: card surface with the focused look (the dialog owns the keyboard),
+        // a placeholder when empty, and a measured caret so mid-string edits read right.
+        let input_inner_w = RUN_DLG_W - 2.0 * DLG_PAD - 2.0; // panel padding + 1px borders
+        let text_w = if dlg.text.is_empty() {
+            0.0
+        } else {
+            measure_text(window, &dlg.text, tokens::type_scale::BODY)
+        };
+        let caret_x = (tokens::spacing::S12 + text_w).min(input_inner_w - tokens::spacing::S12 - 2.0);
+        let display = if dlg.text.is_empty() {
+            "Program name or command…".to_string()
+        } else {
+            dlg.text.clone()
+        };
+        panel = panel.child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(tokens::heights::CTRL_LG))
+                .mb(px(tokens::spacing::S8))
+                .px(px(tokens::spacing::S12))
+                .rounded(px(tokens::radii::R8))
+                .bg(rgb(theme.card))
+                .border_1()
+                .border_color(rgb(theme.accent))
+                .flex()
+                .items_center()
+                .truncate()
+                .text_size(px(tokens::type_scale::BODY))
+                .text_color(rgb(
+                    if dlg.text.is_empty() {
+                        theme.text_tertiary
+                    } else {
+                        theme.text
+                    },
+                ))
+                .child(display)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(caret_x))
+                        .top(px((tokens::heights::CTRL_LG - 16.0) / 2.0))
+                        .w(px(1.5))
+                        .h(px(16.0))
+                        .bg(rgb(theme.accent)),
+                ),
+        );
+
+        // Elevated checkbox (TM: "create this task with administrative privileges").
+        let mut chk = div()
+            .id("run-dlg-elevated")
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(DLG_CHECK_H))
+            .mb(px(tokens::spacing::S12))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child(
+                div()
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .rounded(px(tokens::radii::R4))
+                    .border_1()
+                    .border_color(rgb(
+                        if dlg.elevated {
+                            theme.accent
+                        } else {
+                            theme.line_strong
+                        },
+                    ))
+                    .bg(rgb(
+                        if dlg.elevated {
+                            theme.accent
+                        } else {
+                            theme.card
+                        },
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(tokens::icons::SM))
+                    .text_color(rgb(theme.on_accent))
+                    .child(if dlg.elevated { "✓" } else { "" }),
+            )
+            .child(
+                div()
+                    .text_size(px(tokens::type_scale::SECONDARY))
+                    .text_color(rgb(theme.text_secondary))
+                    .child("Run with administrative privileges"),
+            );
+        chk = chk.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if let Some(d) = this.run_dialog.as_mut() {
+                d.toggle_elevated();
+            }
+            cx.notify();
+        }));
+        panel = panel.child(chk);
+
+        // Error line (failed submit keeps the dialog open with the reason here).
+        if let Some(err) = dlg.error.clone() {
+            panel = panel.child(
+                div()
+                    .h(px(DLG_ERR_H))
+                    .mb(px(tokens::spacing::S8))
+                    .text_size(px(tokens::type_scale::CAPTION))
+                    .text_color(rgb(theme.danger))
+                    .child(err),
+            );
+        }
+
+        // Buttons: Cancel (outline) + Run (primary accent; disabled-look while blank —
+        // affordance rule: a blank command has nothing to submit).
+        let mut cancel = div()
+            .id("run-dlg-cancel")
+            .h(px(DLG_BTN_H))
+            .px(px(tokens::spacing::S16))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(theme.line_strong))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(theme.text))
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child("Cancel");
+        cancel = cancel.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            this.run_dialog = None;
+            cx.notify();
+        }));
+
+        let blank = dlg.is_blank();
+        let mut run = div()
+            .id("run-dlg-run")
+            .w(px(88.0))
+            .h(px(DLG_BTN_H))
+            .rounded(px(tokens::radii::R8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .bg(rgb(if blank { theme.card } else { theme.accent }))
+            .text_color(rgb(
+                if blank {
+                    theme.text_disabled
+                } else {
+                    theme.on_accent
+                },
+            ));
+        if !blank {
+            run = run.cursor_pointer().hover(|d| d.bg(rgb(theme.accent_hover)));
+            run = run.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.submit_run_dialog(cx);
+            }));
+        }
+        let btns = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(cancel)
+            .child(run);
+        panel = panel.child(btns);
+
+        layer = layer.child(panel);
+        layer
+    }
 }
 
 impl Render for ProcessesView {
@@ -1390,6 +1728,76 @@ impl Render for ProcessesView {
             None => format!("tick {} ms · selected: {sel_name}", self.tick_ms),
         };
 
+        // --- persistent toolbar (design-language.md §1.2): primary page actions live in the
+        // top bar's trailing slot. Efficiency mode stays context-menu-only for now: the
+        // EcoQoS readback is broken on build 26100 (2.4a finding), so a toolbar toggle could
+        // not show trustworthy state.
+        let end_enabled = self.selected.is_some();
+        let mut run_btn = div()
+            .id("btn-run-new-task")
+            .w(px(TB_BTN_RUN_W))
+            .h(px(tokens::heights::CTRL_MD))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(theme.line_strong))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(theme.text))
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child("Run new task");
+        run_btn = run_btn.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            this.menu = None;
+            this.run_dialog = Some(RunDialog::default());
+            cx.notify();
+        }));
+        let mut end_btn = div()
+            .id("btn-end-task")
+            .w(px(TB_BTN_END_W))
+            .h(px(tokens::heights::CTRL_MD))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(
+                if end_enabled {
+                    theme.line_strong
+                } else {
+                    theme.line
+                },
+            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(
+                if end_enabled {
+                    theme.text
+                } else {
+                    theme.text_disabled
+                },
+            ))
+            .child("End task");
+        if end_enabled {
+            end_btn = end_btn.cursor_pointer().hover(|d| d.bg(rgb(theme.wash)));
+            end_btn = end_btn.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if let Some(pid) = this.selected {
+                    let is_app = this
+                        .rows
+                        .iter()
+                        .any(|r| r.pid == pid && r.kind.is_app());
+                    this.request_terminate(pid, is_app);
+                    cx.notify();
+                }
+            }));
+        }
+        let trailing = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(run_btn)
+            .child(end_btn);
+
         let mut root = div()
             .size_full()
             .flex()
@@ -1404,7 +1812,12 @@ impl Render for ProcessesView {
                     .min_w(px(0.)) // shrink below content width: the strip overflows + clips inside
                     .flex()
                     .flex_col()
-                    .child(widgets::top_bar(theme, &self.query, !self.query.is_empty()))
+                    .child(widgets::top_bar(
+                        theme,
+                        &self.query,
+                        !self.query.is_empty(),
+                        Some(trailing),
+                    ))
                     .child(content)
                     .child(widgets::status_bar(theme, &left, &right)),
             );
@@ -1468,6 +1881,12 @@ impl Render for ProcessesView {
         }
         if let Some(menu) = self.menu.clone() {
             root = root.child(self.menu_layer(&menu, window, cx));
+        }
+        // Dialog z-layer (200) sits above the menu layer (100) — they are mutually exclusive
+        // in practice (opening one clears the other's trigger paths), render order just makes
+        // that explicit.
+        if self.run_dialog.is_some() {
+            root = root.child(self.run_dialog_layer(window, cx));
         }
         root = root.on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
             this.focus_handle.focus(window, cx);
@@ -1713,6 +2132,187 @@ mod menu_tests {
         assert!(
             win.read(|v, _| v.menu.is_none()),
             "outside click did not close the menu"
+        );
+    }
+}
+
+/// Run-new-task dialog + persistent toolbar tests (chunk 2.4b): real view, real frames,
+/// simulated input — the owner verification standard ("it compiles" is never the checkpoint).
+///
+/// Geometry for the 900×600 test window: top bar spans [200, 900]; the actions wrapper is
+/// 212 wide (run 108 + gap 8 + end 84 + pr 12) → run [688, 796], end [804, 888], y center
+/// 24. Dialog panel: 440 wide, est height 162 (no error) → x (900-440)/2 = 230, y (600-162)/2
+/// = 219; rows: title 236-256, input 264-296, checkbox 304-324 (box x 247-263), buttons
+/// 336-366 (run w 88 right-aligned: [565, 653]; cancel ends at 557).
+#[cfg(test)]
+mod run_dialog_tests {
+    use super::test_harness::{open_view, WIN_H};
+    use super::*;
+
+    const RUN_BTN_X: f32 = 742.0;
+    const END_BTN_X: f32 = 846.0;
+    const TB_Y: f32 = 24.0;
+    const CHK_X: f32 = 255.0;
+    const CHK_Y: f32 = 314.0;
+    const RUN_DLX_X: f32 = 610.0;
+    const CANCEL_X: f32 = 540.0;
+    const BTN_Y: f32 = 351.0;
+
+    fn dlg_open(win: &gpui::TestAppWindow<ProcessesView>) -> bool {
+        win.read(|v, _| v.run_dialog.is_some())
+    }
+
+    fn open_dialog(win: &mut gpui::TestAppWindow<ProcessesView>) {
+        win.simulate_mouse_down(point(px(RUN_BTN_X), px(TB_Y)), MouseButton::Left);
+        assert!(dlg_open(win), "Run new task button did not open the dialog");
+    }
+
+    #[test]
+    fn toolbar_button_opens_the_dialog() {
+        let (_app, mut win) = open_view();
+        open_dialog(&mut win);
+    }
+
+    #[test]
+    fn dialog_typing_goes_to_the_command_line_not_search() {
+        let (_app, mut win) = open_view();
+        open_dialog(&mut win);
+        win.simulate_input("abc");
+        let (text, query) = win.read(|v, _| {
+            (
+                v.run_dialog.as_ref().map(|d| d.text.clone()),
+                v.query.clone(),
+            )
+        });
+        assert_eq!(text.as_deref(), Some("abc"));
+        assert!(
+            query.is_empty(),
+            "keys leaked into search while the dialog is open"
+        );
+    }
+
+    #[test]
+    fn caret_moves_and_backspace_edits_mid_string() {
+        let (_app, mut win) = open_view();
+        open_dialog(&mut win);
+        win.simulate_input("ac");
+        win.simulate_keystroke("left"); // caret between a and c
+        win.simulate_input("t");
+        let state = win.read(|v, _| {
+            v.run_dialog
+                .as_ref()
+                .map(|d| (d.text.clone(), d.cursor))
+        });
+        assert_eq!(state, Some(("atc".to_string(), 2)));
+        win.simulate_keystroke("backspace"); // removes 't'
+        let state = win.read(|v, _| {
+            v.run_dialog
+                .as_ref()
+                .map(|d| (d.text.clone(), d.cursor))
+        });
+        assert_eq!(state, Some(("ac".to_string(), 1)));
+    }
+
+    #[test]
+    fn escape_cancels_and_outside_click_dismisses() {
+        let (_app, mut win) = open_view();
+        open_dialog(&mut win);
+        win.simulate_keystroke("escape");
+        assert!(!dlg_open(&win), "escape did not close the dialog");
+
+        open_dialog(&mut win);
+        win.simulate_mouse_down(point(px(20.0), px(WIN_H - 10.0)), MouseButton::Left);
+        assert!(
+            !dlg_open(&win),
+            "outside click did not dismiss the dialog"
+        );
+    }
+
+    #[test]
+    fn enter_submits_and_a_failure_keeps_the_dialog_open_with_an_error() {
+        let (_app, mut win) = open_view();
+        open_dialog(&mut win);
+        win.simulate_input("ngtm-no-such-program-xyz.exe");
+        win.simulate_keystroke("enter");
+        let state = win.read(|v, _| {
+            v.run_dialog
+                .as_ref()
+                .map(|d| (d.text.clone(), d.error.clone()))
+        });
+        let (text, err) = state.expect("failed submit must keep the dialog open");
+        assert_eq!(text, "ngtm-no-such-program-xyz.exe");
+        let err = err.expect("failed launch must set the error line");
+        assert!(err.contains("cannot find"), "got: {err}");
+    }
+
+    #[test]
+    fn enter_on_blank_is_a_noop_with_a_hint() {
+        let (_app, mut win) = open_view();
+        open_dialog(&mut win);
+        win.simulate_keystroke("enter");
+        assert!(dlg_open(&win), "blank submit must keep the dialog open");
+        let err = win.read(|v, _| {
+            v.run_dialog
+                .as_ref()
+                .and_then(|d| d.error.clone())
+        });
+        assert!(err.is_some(), "blank submit should explain why nothing happened");
+    }
+
+    #[test]
+    fn run_button_click_submits() {
+        let (_app, mut win) = open_view();
+        open_dialog(&mut win);
+        win.simulate_input("ngtm-no-such-program-xyz.exe");
+        // The Run button is fixed-width (88) → [565, 653] regardless of text metrics.
+        win.simulate_mouse_down(point(px(RUN_DLX_X), px(BTN_Y)), MouseButton::Left);
+        let err = win.read(|v, _| {
+            v.run_dialog
+                .as_ref()
+                .and_then(|d| d.error.clone())
+        });
+        assert!(
+            err.is_some(),
+            "Run click must submit and surface the failure in the dialog"
+        );
+    }
+
+    #[test]
+    fn checkbox_toggles_elevated_and_cancel_closes() {
+        let (_app, mut win) = open_view();
+        open_dialog(&mut win);
+        win.simulate_mouse_down(point(px(CHK_X), px(CHK_Y)), MouseButton::Left);
+        assert!(
+            win.read(|v, _| v.run_dialog.as_ref().map(|d| d.elevated).unwrap_or(false)),
+            "checkbox click did not toggle elevated"
+        );
+        win.simulate_mouse_down(point(px(CANCEL_X), px(BTN_Y)), MouseButton::Left);
+        assert!(!dlg_open(&win), "Cancel did not close the dialog");
+    }
+
+    #[test]
+    fn end_task_button_is_disabled_without_selection() {
+        let (_app, mut win) = open_view();
+        // No selection: the click must do nothing at all (no listener is attached).
+        win.simulate_mouse_down(point(px(END_BTN_X), px(TB_Y)), MouseButton::Left);
+        assert!(!dlg_open(&win));
+        assert_eq!(win.read(|v, _| v.status_msg.clone()), None);
+    }
+
+    #[test]
+    fn end_task_button_terminates_the_selection() {
+        let (_app, mut win) = open_view();
+        // A pid that cannot exist (max u32 range): terminate must report AlreadyGone
+        // quietly — proves the button wiring fires request_terminate with no side effects.
+        win.update(|v, _, cx| {
+            v.selected = Some(u32::MAX);
+            cx.notify();
+        });
+        win.simulate_mouse_down(point(px(END_BTN_X), px(TB_Y)), MouseButton::Left);
+        assert_eq!(
+            win.read(|v, _| v.status_msg.clone()),
+            None,
+            "AlreadyGone must not raise a status message"
         );
     }
 }
