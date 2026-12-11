@@ -2,6 +2,15 @@
 
 ## Current state (2026-12-11)
 
+- **Nav-rail round (16:48 UTC, owner ask + TM screenshot) LANDED (`7a6bd34`):** collapsible
+  left nav rail. A hamburger toggle LEADS the top bar on every page; collapsing narrows the
+  200px rail to a 56px icon-only strip (wordmark + "Settings — phase 3" caption hidden).
+  Persisted as `nav=expanded|collapsed` in settings.ini; the settings dialog gains a
+  Navigation section (With labels / Icons only). Viewport/columns refit on toggle
+  (688↔832 at 900w). Suite 214/0/7. Geometry gotcha: the toggle leads the bar, so its x
+  depends on the rail width — a collapsed-state click must use x=82, not the expanded 226.
+  Live instance is pid 6980 on this build (direct-exe schtasks, WS ~72 MB, 70 threads).
+
 - **Session 2026-12-11 (afternoon, owner awake):** owner visual pass on the scrollbar build
   closed with "Looks good" (15:46 UTC). Owner directive (15:48 UTC): **"Keep going until
   you're ready to start 3.4"** — the Phase 2c polish queue is COMPLETE (Details live-refresh
@@ -31,8 +40,8 @@
   reaped when the session ends (verified: detached instance survives, session children vanish
   clean — no crash artifacts either way). pid 15080 exited cleanly around 16:2x UTC (almost
   certainly the owner exiting from the tray). Lineage continues: 12248 (disk build) → 14512
-  (3.1b build) → **15308** (owner-fixes build `03f28f4`, WS ~70 MB, 70 threads, direct-exe
-  schtasks launch — NO cmd wrapper, the DOS-window fix). **Launch pattern (owner ask
+  (3.1b build) → 15308 (owner-fixes build `03f28f4`) → **6980** (nav-rail build `7a6bd34`,
+  WS ~72 MB, 70 threads, direct-exe schtasks launch — NO cmd wrapper, the DOS-window fix). **Launch pattern (owner ask
   2026-12-11): `/tr` = exe path directly.** The old `cmd /c ngtm.exe 2> log` wrapper kept a
   console window alive for the app's whole lifetime; stderr capture is gone with it (the
   exe itself is `windows` subsystem and opens no console). Smoke = liveness + WS + threads.
@@ -68,10 +77,10 @@
   **`53748e6`** (2.c2 Services context menu) · `767611b` (docs 2.c2) · `864bf01` (2.c3 svchost
   hosted-service name) · `9473b3c` (docs 2.c3) · `b11efec` (2.c4 on-demand UAC) · `25d2418`
   (docs 2.c4) · `d99eae7` (2.c5 Disk column) · `26fc374` (docs 2.c5) · **`9fa1928`** (3.1a
-  theme settings) · **`b94afd3`** (3.1b density) · **`03f28f4`** (owner-feedback fixes —
-  current).
-- **Builds/tests:** `cargo test --workspace` → **211 passed, 7 ignored** (19 core, 50 platform,
-  144 ui lib, 2 app, 3 scroll_probe), zero warnings. **Test-determinism lesson (`03f28f4`):**
+  theme settings) · **`b94afd3`** (3.1b density) · **`03f28f4`** (owner-feedback fixes) ·
+  **`7a6bd34`** (3.2 collapsible nav rail — current).
+- **Builds/tests:** `cargo test --workspace` → **214 passed, 7 ignored** (19 core, 50 platform,
+  147 ui lib, 2 app, 3 scroll_probe), zero warnings. **Test-determinism lesson (`03f28f4`):**
   `virtualization_keeps_full_scroll_extent` read the LIVE process table AND the owner's
   persisted `%APPDATA%\NGTM\settings.ini` — the saved `density=comfortable` (38px rows)
   diverged from the test's Base-pixel extent math and broke it deterministically (gap =
@@ -226,7 +235,13 @@
   use it now; headless tests prove both paths.
 - **Test-geometry gotcha:** resizing shifts sibling column boundaries — recompute handle x
   positions after each resize in tests; and simulated drags must stay within window bounds
-  (events outside never reach the app).
+  (events outside never reach the app). **Stale-hitbox trap (nav rail, `7a6bd34`):** a click
+  at coordinates from a PREVIOUS layout silently misses after the layout changed (no error —
+  the listener just never fires). The nav toggle leads the top bar, so collapsing the rail
+  moved it 226→82; the first test run "failed" because it clicked the stale x. When a state
+  change moves the thing you're about to click, re-derive the position (a small x-sweep
+  finds it); beware "proofs" from no-redraw paths — a stale hitbox can make a wrong click
+  appear to work.
 - **taffy flex-shrink traps (owner batch, `95bee7a` — three instances, same root cause):**
   taffy's default `flex-shrink: 1` silently squashes fixed-size children whenever content
   overflows the container, desyncing rendered geometry from state. (1) A 788px column strip
@@ -271,17 +286,19 @@
 
 ## Next task (exact, in order)
 
-1. **REPORT to the owner — this is the 3.4 starting line.** All pre-3.4 work is done: the
-   Phase 2c polish queue (2.c1–2.c5) and 3.1 (themes + density) are landed, committed, and
-   the 16:18 UTC owner-feedback fixes shipped (`03f28f4`: Disk "MB/s" unit, generic icon for
-   icon-less rows, no DOS window on launch — direct-exe schtasks pattern). The live instance
-   is pid 15308 on `03f28f4`. 3.4 (benchmarks vs TM / Process Explorer, ARM64 build,
-   crash-isolation review) needs owner input before starting: benchmark methodology, TM
-   baseline confirmation (94.8 MB / 0.3% CPU), Process Explorer availability. Surface the
-   results + these questions and WAIT — do not start 3.4 unilaterally.
-2. **Owner visual pass on `03f28f4` (not blocking):** Disk column now reads e.g. "2.5 MB/s";
-   every Processes row shows an icon (generic app glyph when the exe icon isn't extractable);
-   launching via the NGTM scheduled task opens NO console window anymore.
+1. **REPORT to the owner — nav rail landed; 3.4 still gated on owner input.** The 16:48 UTC
+   owner ask (collapsible left rail, TM screenshot) shipped as `7a6bd34`: hamburger toggle
+   leads every page's top bar, rail collapses 200px → 56px icon-only, persisted
+   `nav=expanded|collapsed`, settings dialog Navigation section, viewport refits on toggle.
+   Suite 214/0/7, zero warnings; live instance pid 6980 on this build. The owner should do a
+   quick visual pass (collapse/expand, icon-only rail, persistence across restart). 3.4
+   (benchmarks vs TM / Process Explorer, ARM64 build, crash-isolation review) still needs
+   owner input before starting: benchmark methodology, TM baseline confirmation
+   (94.8 MB / 0.3% CPU), Process Explorer availability. WAIT — do not start 3.4 unilaterally.
+2. **Owner visual pass on `03f28f4` — DONE (16:18 UTC round):** theme switches + density
+   confirmed good; the three fixes (Disk "MB/s", generic icon, no DOS window) shipped and the
+   owner moved on to the nav-rail ask. Current visual ask: the nav rail (collapse/expand,
+   icon-only strip, persistence across restart).
 
 3. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
