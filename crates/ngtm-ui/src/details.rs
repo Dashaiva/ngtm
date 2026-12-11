@@ -1,11 +1,13 @@
 //! Details page (chunk 2.6c): the selected process's property sheet, TM-style field list
-//! **[label | value]**. Data is an activation-time snapshot: the selected process's latest
-//! per-tick row (threads, CPU ticks, memory, parent) merged with the on-demand extras
-//! (command line, handle count — `details_of_pid`) and the exe path.
+//! **[label | value]**. The sheet is **live**: it re-snapshots on every nav activation and,
+//! while the page is open with a selection, on every sampler frame (`apply_frame`) — the
+//! per-tick fields (CPU time, memory, threads, parent) tick with the list. The on-demand
+//! extras (command line, handle count, exe path) refresh on the same cadence. A process
+//! that exits while the sheet is open degrades to the vanished sheet (R6); switching away
+//! and back re-snapshots immediately.
 //!
-//! Honest v1 deltas: the sheet is **not live** — it re-snapshots on every nav activation
-//! (a process that exits while the sheet is open keeps its last snapshot until you switch
-//! away and back). The Processes page remains the live surface; this is the reference view.
+//! Cost note: the live path is two single-pid platform reads at sampler rate (~1 Hz visible,
+//! 5 s hidden) — inside the idle budget. The Processes page remains the always-live surface.
 
 use gpui::{div, prelude::*, px, rgb, IntoElement};
 use ngtm_core::ProcCounters;

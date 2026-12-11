@@ -692,6 +692,15 @@ impl ProcessesView {
         // Retain the per-pid CPU map for the Users page aggregation (2.7a) — the map is
         // dead after row building, so this is a move, not a clone.
         self.last_cpu_map = cpu_map;
+        // 2.6c live refresh (owner ask): while the Details page is the active page and a
+        // process is selected, re-snapshot the sheet every frame so its numbers tick live.
+        // Cost is two single-pid platform reads at sampler rate (~1 Hz visible, 5 s hidden)
+        // — well inside the idle budget. The Processes page stays the always-live surface;
+        // this only upgrades the reference sheet from an activation-time snapshot. A
+        // selection that vanishes degrades to the vanished sheet (R6), never fails.
+        if self.active_page == "Details" && self.selected.is_some() {
+            self.load_details();
+        }
     }
 
     /// Re-order rows by the current sort (None = natural order, straight from the frame).
@@ -888,8 +897,9 @@ impl ProcessesView {
     }
 
     /// Load the Details snapshot (2.6c): the selected process's latest per-tick row merged
-    /// with the on-demand extras (command line, handle count) + exe path. Re-fetched on
-    /// every page activation. The platform reads are bounded-fast (unlike SCM, nothing here
+    /// with the on-demand extras (command line, handle count) + exe path. Re-fetched on every
+    /// page activation and, while the Details page is open with a selection, on every sampler
+    /// frame (see `apply_frame`). The platform reads are bounded-fast (unlike SCM, nothing here
     /// can block for seconds), so they run inline — no worker.
     fn load_details(&mut self) {
         let pid = match self.selected {
@@ -4627,7 +4637,7 @@ mod services_page_tests {
 /// row counts (the one live read is the self-process probe, already covered platform-side).
 #[cfg(test)]
 mod details_page_tests {
-    use super::test_harness::open_view;
+    use super::test_harness::{open_view, synthetic_frame};
     use ngtm_core::ProcCounters;
     use ngtm_platform::ProcessDetails;
 
@@ -4702,6 +4712,68 @@ mod details_page_tests {
                 .unwrap_or(false)
         });
         assert!(ok, "synthetic sheet must carry the merged row");
+        win.draw();
+    }
+
+    /// Live refresh (2.6c delta closure): with Details active and a selection, every frame
+    /// re-snapshots the sheet — the per-tick fields must carry the newest frame's row.
+    #[test]
+    fn details_sheet_refreshes_live_on_frame() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Details".to_string();
+            v.selected = Some(4242);
+            cx.notify();
+        });
+        let frame = synthetic_frame(vec![ProcCounters {
+            pid: 4242,
+            ppid: 1,
+            name: "live.exe".to_string(),
+            friendly_name: Some("Live App".to_string()),
+            threads: 11,
+            user_ticks: 100_000,
+            kernel_ticks: 200_000,
+            working_set: 16 * 1024 * 1024,
+            private_bytes: 4 * 1024 * 1024,
+            ..Default::default()
+        }]);
+        win.update(|v, _, _| v.apply_frame(frame));
+        let ok = win.update(|v, _, _| {
+            v.details
+                .as_ref()
+                .map(|d| !d.vanished() && d.threads == Some(11) && d.name.as_deref() == Some("Live App"))
+                .unwrap_or(false)
+        });
+        assert!(ok, "the frame must re-snapshot the open Details sheet");
+        win.draw();
+    }
+
+    /// A selection that exits while the sheet is open degrades to the vanished sheet on the
+    /// next frame (R6) — the sheet keeps rendering, never fails.
+    #[test]
+    fn selection_vanishing_while_open_degrades_on_frame() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Details".to_string();
+            v.selected = Some(4242);
+            cx.notify();
+        });
+        // A frame without pid 4242: the row lookup misses.
+        let frame = synthetic_frame(vec![ProcCounters {
+            pid: 7,
+            ppid: 1,
+            name: "other.exe".to_string(),
+            ..Default::default()
+        }]);
+        win.update(|v, _, _| v.apply_frame(frame));
+        let vanished = win.update(|v, _, _| {
+            v.details
+                .as_ref()
+                .map(|d| (d.vanished(), d.pid))
+                .unwrap_or((false, 0))
+        });
+        assert!(vanished.0, "a selection absent from the frame must render vanished");
+        assert_eq!(vanished.1, 4242);
         win.draw();
     }
 }
