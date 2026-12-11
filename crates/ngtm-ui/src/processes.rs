@@ -45,7 +45,7 @@ use crate::services as services_page;
 use crate::startup::{self as startup_page, StartupRow};
 use crate::users::{self as users_page, UserRow};
 use crate::cols::{self, ColDrag};
-use crate::settings::{self, Settings, ThemeMode};
+use crate::settings::{self, Density, Settings, ThemeMode};
 use crate::tokens::{self, Theme};
 use crate::widgets;
 
@@ -424,6 +424,7 @@ const SETTINGS_SWATCH: f32 = 20.0;
 const SETTINGS_DLG_H: f32 = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S8
     + SETTINGS_LABEL_H + tokens::spacing::S4 + tokens::heights::CTRL_MD + tokens::spacing::S12
     + SETTINGS_LABEL_H + tokens::spacing::S4 + SETTINGS_SWATCH + tokens::spacing::S16
+    + SETTINGS_LABEL_H + tokens::spacing::S4 + tokens::heights::CTRL_MD + tokens::spacing::S12
     + DLG_BTN_H;
 /// Settings gear button width (px) — icon-only; appended to every page's trailing slot (3.1).
 const TB_BTN_SETTINGS_W: f32 = 36.0;
@@ -627,10 +628,10 @@ const SB_MIN_THUMB: f32 = 24.0;
 
 /// Row height by kind (group headers are compact) — shared by render and the virtualization
 /// math so the scroll extent stays exact.
-fn row_h(kind: RowKind) -> f32 {
+fn row_h(kind: RowKind, density: Density) -> f32 {
     match kind {
-        RowKind::AppsHeader | RowKind::BackgroundHeader => tokens::density::COMPACT,
-        _ => tokens::density::BASE,
+        RowKind::AppsHeader | RowKind::BackgroundHeader => density.header_h(),
+        _ => density.row_h(),
     }
 }
 
@@ -1483,7 +1484,7 @@ impl ProcessesView {
         div()
             .id(("section-header", kind as usize))
             .w_full()
-            .h(px(tokens::density::COMPACT))
+            .h(px(self.settings.density.header_h()))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1817,6 +1818,7 @@ impl ProcessesView {
     /// to the container width and desync rendered geometry from the width state.
     fn proc_row(&self, row: &Row, cx: &mut gpui::Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = self.theme;
+        let density_row = self.settings.density.row_h();
         let pid = row.pid;
         let selected = self.selected == Some(pid);
         let is_app = row.kind.is_app();
@@ -1833,7 +1835,7 @@ impl ProcessesView {
         let mut outer = div()
             .id(("row", pid))
             .w_full()
-            .h(px(tokens::density::BASE))
+            .h(px(density_row))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1859,7 +1861,7 @@ impl ProcessesView {
                     .id(("row-caret", root_pid))
                     .w(px(CARET_W))
                     .flex_shrink_0()
-                    .h(px(tokens::density::BASE))
+                    .h(px(density_row))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2604,6 +2606,46 @@ impl ProcessesView {
         }
         panel = panel.child(sw_row);
 
+        // Density (3.1b): three segments (Compact / Standard / Comfortable).
+        panel = panel.child(settings_section_label(&theme, "Density"));
+        let mut den_row = div().flex().gap_2().mb(px(tokens::spacing::S12));
+        for (den, label) in [
+            (Density::Compact, "Compact"),
+            (Density::Base, "Standard"),
+            (Density::Comfortable, "Comfortable"),
+        ] {
+            let active = self.settings.density == den;
+            let mut seg = div()
+                .id(("settings-density", den as usize))
+                .flex_1()
+                .h(px(tokens::heights::CTRL_MD))
+                .rounded(px(tokens::radii::R8))
+                .border_1()
+                .border_color(rgb(if active {
+                    theme.accent
+                } else {
+                    theme.line_strong
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(if active {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                }))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child(label);
+            seg = seg.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.settings.density = den;
+                this.apply_settings(cx);
+            }));
+            den_row = den_row.child(seg);
+        }
+        panel = panel.child(den_row);
+
         // Done button (right-aligned accent surface, run-dialog button metrics).
         let mut done = div()
             .id("settings-done")
@@ -2647,6 +2689,8 @@ impl Render for ProcessesView {
             self.render_count += 1;
         }
         let theme = self.theme;
+        // 3.1b: row density scales every list row height (default Base = the approved geometry).
+        let density = self.settings.density;
 
         // Viewport width of the list area (sidebar + vertical scrollbar removed). Deterministic
         // from window bounds — same number the scrollbar geometry uses after layout.
@@ -2689,12 +2733,12 @@ impl Render for ProcessesView {
         // Visible slice + overscan; spacers keep the total content height exact so the
         // scroll extent (and the vertical thumb) are unaffected by virtualization.
         let (start, end) = if track_h > 0.0 && !vis.is_empty() {
-            let overscan = 4.0 * tokens::density::BASE;
+            let overscan = 4.0 * density.row_h();
             let mut acc = 0.0f32;
             let mut s = usize::MAX;
             let mut e = 0usize;
             for (i, r) in vis.iter().enumerate() {
-                let h = row_h(r.kind);
+                let h = row_h(r.kind, density);
                 if s == usize::MAX && acc + h > view_top - overscan {
                     s = i;
                 }
@@ -2711,8 +2755,8 @@ impl Render for ProcessesView {
         } else {
             (0, vis.len())
         };
-        let top_pad: f32 = vis[..start].iter().map(|r| row_h(r.kind)).sum();
-        let bot_pad: f32 = vis[end..].iter().map(|r| row_h(r.kind)).sum();
+        let top_pad: f32 = vis[..start].iter().map(|r| row_h(r.kind, density)).sum();
+        let bot_pad: f32 = vis[end..].iter().map(|r| row_h(r.kind, density)).sum();
         if top_pad > 0.0 {
             list = list.child(div().w_full().h(px(top_pad)).flex_shrink_0());
         }
@@ -2838,6 +2882,7 @@ impl Render for ProcessesView {
                                         rows,
                                         &self.startup_icons,
                                         &self.startup_cols,
+                                        density,
                                         cx,
                                     )
                                     .flex_shrink_0(),
@@ -2896,6 +2941,7 @@ impl Render for ProcessesView {
                                         rows,
                                         self.selected_service.as_deref(),
                                         &self.services_cols,
+                                        density,
                                         cx,
                                     )
                                     .flex_shrink_0(),
@@ -2971,7 +3017,7 @@ impl Render for ProcessesView {
                                 .track_scroll(&self.users_scroll)
                                 .flex()
                                 .flex_col()
-                                .child(users_page::rows(theme, rows, &self.users_cols, cx).flex_shrink_0()),
+                                .child(users_page::rows(theme, rows, &self.users_cols, density, cx).flex_shrink_0()),
                         )
                         .child(self.scrollbar_for(theme, "Users", cx)),
                 );
@@ -4103,7 +4149,7 @@ mod column_tests {
         let (total, track, max_y) = win.read(|v, _| {
             // The extent covers *displayed* rows: collapsed app groups hide their members
             // (TM semantics), so `rows` would over-count vs what the list actually lays out.
-            let total: f32 = v.display_rows().iter().map(|r| row_h(r.kind)).sum();
+            let total: f32 = v.display_rows().iter().map(|r| row_h(r.kind, Density::Base)).sum();
             (
                 total,
                 v.scroll_handle.bounds().size.height.as_f32(),
@@ -4259,11 +4305,12 @@ mod disk_tests {
     }
 }
 
-/// Settings dialog (3.1): gear entry point, live theme/accent application, persistence,
+/// Settings dialog (3.1): gear entry point, live theme/accent/density application, persistence,
 /// dismissal. Geometry: the toolbar wrapper grew by gear 36 + gap 8 (see run_dialog_tests
-/// header) → gear [852, 888], center 870, y 24. Settings panel: 380 wide × 212 est →
-/// x (900-380)/2 = 260, y (600-212)/2 = 194. Theme segments y 260-290 (centers 331/450/
-/// 569); accent swatches y 324-344 (centers 286 + 28·i); Done (580, 375).
+/// header) → gear [852, 888], center 870, y 24. Settings panel: 380 wide × 276 est (3.1b
+/// added the density section) → x (900-380)/2 = 260, y (600-276)/2 = 162. Theme segments
+/// y 228-258 (centers 331/450/569); accent swatches y 292-312 (centers 286 + 28·i);
+/// density segments y 350-380 (same centers); Done (580, 407).
 #[cfg(test)]
 mod settings_tests {
     use super::test_harness::open_view;
@@ -4272,11 +4319,13 @@ mod settings_tests {
     const GEAR_X: f32 = 870.0;
     const TB_Y: f32 = 24.0;
     const SEG_LIGHT_X: f32 = 450.0;
-    const SEG_Y: f32 = 275.0;
+    const SEG_Y: f32 = 243.0;
     const SW_BLUE_X: f32 = 314.0;
-    const SW_Y: f32 = 334.0;
+    const SW_Y: f32 = 302.0;
+    const DEN_COMFORT_X: f32 = 569.0;
+    const DEN_Y: f32 = 365.0;
     const DONE_X: f32 = 580.0;
-    const DONE_Y: f32 = 375.0;
+    const DONE_Y: f32 = 407.0;
 
     /// Keep test writes out of the real %APPDATA% (the gear test changes nothing, so it
     /// needs no override; the change test redirects the path BEFORE any change).
@@ -4332,6 +4381,27 @@ mod settings_tests {
         win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
         win.simulate_mouse_down(point(px(DONE_X), px(DONE_Y)), MouseButton::Left);
         assert!(!win.read(|v, _| v.settings_open), "Done must close the dialog");
+    }
+
+    #[test]
+    fn density_change_applies_and_persists() {
+        let (_app, mut win) = open_view();
+        let path = temp_settings_path("density");
+        let _ = std::fs::remove_file(&path);
+        win.update(|v, _, _| v.settings_path = Some(path.clone()));
+        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.settings_open), "setup: dialog must be open");
+        // Comfortable is the third density segment.
+        win.simulate_mouse_down(point(px(DEN_COMFORT_X), px(DEN_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.settings.density), Density::Comfortable);
+        // The row-height contract follows the setting.
+        assert_eq!(
+            row_h(RowKind::Proc, Density::Comfortable),
+            tokens::density::COMFORTABLE
+        );
+        let on_disk = settings::load(&path);
+        assert_eq!(on_disk.density, Density::Comfortable);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

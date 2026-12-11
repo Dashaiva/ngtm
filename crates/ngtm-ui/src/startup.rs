@@ -281,6 +281,7 @@ pub fn rows(
     rows: &[StartupRow],
     icons: &HashMap<String, Option<Arc<Image>>>,
     cols: &TabCols<3>,
+    density: crate::settings::Density,
     _cx: &mut gpui::Context<ProcessesView>,
 ) -> gpui::Div {
     let mut col = div().w_full().flex().flex_col();
@@ -368,7 +369,7 @@ pub fn rows(
             div()
                 .id(("startup-row", idx))
                 .w_full()
-                .h(px(tokens::density::BASE))
+                .h(px(density.row_h()))
                 .flex_shrink_0()
                 .flex()
                 .items_center()

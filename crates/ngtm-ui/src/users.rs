@@ -339,7 +339,7 @@ fn col_handle(idx: usize, cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
 /// One row per session: full-width hover wash with the fixed-width column strip inside,
 /// shifted by `scroll_x`. Same row pattern as the other pages (id-bearing rows for hover
 /// invalidation; no selection in v1 — no page actions yet).
-pub fn rows(theme: Theme, rows: &[UserRow], cols: &TabCols<6>, _cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
+pub fn rows(theme: Theme, rows: &[UserRow], cols: &TabCols<6>, density: crate::settings::Density, _cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
     let mut col = div().w_full().flex().flex_col();
 
     if rows.is_empty() {
@@ -430,7 +430,7 @@ pub fn rows(theme: Theme, rows: &[UserRow], cols: &TabCols<6>, _cx: &mut gpui::C
             div()
                 .id(("user-row", idx))
                 .w_full()
-                .h(px(tokens::density::BASE))
+                .h(px(density.row_h()))
                 .flex_shrink_0()
                 .flex()
                 .items_center()

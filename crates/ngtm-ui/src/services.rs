@@ -324,6 +324,7 @@ pub fn rows(
     rows: &[ServiceRow],
     selected: Option<&str>,
     cols: &TabCols<4>,
+    density: crate::settings::Density,
     cx: &mut gpui::Context<ProcessesView>,
 ) -> gpui::Div {
     let mut col = div().w_full().flex().flex_col();
@@ -405,7 +406,7 @@ pub fn rows(
         let mut row_div = div()
             .id(("svc-row", idx))
             .w_full()
-            .h(px(tokens::density::BASE))
+            .h(px(density.row_h()))
             .flex_shrink_0()
             .flex()
             .items_center()

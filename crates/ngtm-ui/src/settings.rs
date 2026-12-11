@@ -45,12 +45,62 @@ impl ThemeMode {
     }
 }
 
+/// Row-density variant (3.1b): scales the list row heights. Base keeps the
+/// owner-approved default geometry (32px rows / 26px section headers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Density {
+    /// Tight rows (28px) — more list visible.
+    Compact,
+    /// The default (32px rows).
+    #[default]
+    Base,
+    /// Roomy rows (38px).
+    Comfortable,
+}
+
+impl Density {
+    /// Parse from the persisted token (case-insensitive); unknown → [`Density::default`].
+    pub fn parse(s: &str) -> Density {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compact" => Density::Compact,
+            "comfortable" => Density::Comfortable,
+            _ => Density::Base,
+        }
+    }
+
+    /// The persisted token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Density::Compact => "compact",
+            Density::Base => "base",
+            Density::Comfortable => "comfortable",
+        }
+    }
+
+    /// Data-row height (px).
+    pub fn row_h(self) -> f32 {
+        match self {
+            Density::Compact => tokens::density::TIGHT,
+            Density::Base => tokens::density::BASE,
+            Density::Comfortable => tokens::density::COMFORTABLE,
+        }
+    }
+
+    /// Section-header height (px) — 6px shorter than a data row, the contract the default
+    /// geometry already uses (26 vs 32).
+    pub fn header_h(self) -> f32 {
+        self.row_h() - 6.0
+    }
+}
+
 /// The user's persisted preferences.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub theme_mode: ThemeMode,
     /// One of [`tokens::accents::ALL`]; anything else persists as the default.
     pub accent: tokens::Color,
+    /// List row density (3.1b).
+    pub density: Density,
 }
 
 impl Default for Settings {
@@ -58,6 +108,7 @@ impl Default for Settings {
         Settings {
             theme_mode: ThemeMode::Dark,
             accent: tokens::accents::DEFAULT,
+            density: Density::Base,
         }
     }
 }
@@ -87,6 +138,7 @@ impl Settings {
             };
             match key.trim().to_ascii_lowercase().as_str() {
                 "theme_mode" => s.theme_mode = ThemeMode::parse(value),
+                "density" => s.density = Density::parse(value),
                 "accent" => {
                     if let Some(color) = parse_hex(value) {
                         if tokens::accents::ALL.contains(&color) {
@@ -103,9 +155,10 @@ impl Settings {
     /// The serialized form (round-trips through [`Settings::parse`]).
     pub fn to_string_form(&self) -> String {
         format!(
-            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\n",
+            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\n",
             self.theme_mode.as_str(),
-            self.accent
+            self.accent,
+            self.density.as_str()
         )
     }
 }
@@ -147,19 +200,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_dark_orange() {
+    fn defaults_are_dark_orange_base() {
         let s = Settings::default();
         assert_eq!(s.theme_mode, ThemeMode::Dark);
         assert_eq!(s.accent, tokens::accents::DEFAULT);
+        assert_eq!(s.density, Density::Base);
     }
 
     #[test]
-    fn round_trip_every_mode_and_accent() {
+    fn density_heights_keep_the_default_contract() {
+        // Base reproduces the owner-approved geometry exactly: 32px rows, 26px headers.
+        assert_eq!(Density::Base.row_h(), tokens::density::BASE);
+        assert_eq!(Density::Base.header_h(), tokens::density::COMPACT);
+        // Variants stay ordered, and every header sits 6px under its row.
+        assert!(Density::Compact.row_h() < Density::Base.row_h());
+        assert!(Density::Base.row_h() < Density::Comfortable.row_h());
+        for d in [Density::Compact, Density::Base, Density::Comfortable] {
+            assert!((d.row_h() - d.header_h() - 6.0).abs() < f32::EPSILON);
+        }
+        // Parse round-trips; unknown -> Base.
+        for d in [Density::Compact, Density::Base, Density::Comfortable] {
+            assert_eq!(Density::parse(d.as_str()), d);
+        }
+        assert_eq!(Density::parse("spacious"), Density::Base);
+    }
+
+    #[test]
+    fn round_trip_every_mode_accent_and_density() {
         for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System] {
             for accent in tokens::accents::ALL {
-                let s = Settings { theme_mode: mode, accent };
-                let parsed = Settings::parse(&s.to_string_form());
-                assert_eq!(parsed, s, "round trip {mode:?}/{accent:#X}");
+                for density in [Density::Compact, Density::Base, Density::Comfortable] {
+                    let s = Settings { theme_mode: mode, accent, density };
+                    let parsed = Settings::parse(&s.to_string_form());
+                    assert_eq!(parsed, s, "round trip {mode:?}/{accent:#X}/{density:?}");
+                }
             }
         }
     }
@@ -177,6 +251,9 @@ mod tests {
         // Unknown mode token → default.
         let s3 = Settings::parse("theme_mode=sepia\n");
         assert_eq!(s3.theme_mode, ThemeMode::Dark);
+        // Density: unknown token -> Base; known token round-trips.
+        assert_eq!(Settings::parse("density=\n").density, Density::Base);
+        assert_eq!(Settings::parse("density=comfortable\n").density, Density::Comfortable);
         // 0x-prefixed hex parses too.
         let s4 = Settings::parse("accent=0xE5484D\n");
         assert_eq!(s4.accent, tokens::accents::RED);
@@ -202,6 +279,7 @@ mod tests {
         let s = Settings {
             theme_mode: ThemeMode::System,
             accent: tokens::accents::VIOLET,
+            density: Density::Compact,
         };
         save(&path, &s).expect("save");
         assert_eq!(load(&path), s);
@@ -211,9 +289,9 @@ mod tests {
     #[test]
     fn resolve_theme_covers_every_combination() {
         // Default accent: the resolved theme is the tuned base theme, byte-for-byte.
-        let dark = Settings { theme_mode: ThemeMode::Dark, accent: tokens::accents::ORANGE }.resolve_theme();
+        let dark = Settings { theme_mode: ThemeMode::Dark, accent: tokens::accents::ORANGE, density: Density::Base }.resolve_theme();
         assert_eq!(dark, Theme::dark());
-        let light = Settings { theme_mode: ThemeMode::Light, accent: tokens::accents::ORANGE }.resolve_theme();
+        let light = Settings { theme_mode: ThemeMode::Light, accent: tokens::accents::ORANGE, density: Density::Base }.resolve_theme();
         assert_eq!(light, Theme::light());
         // Non-default accents: derived families stay valid and separable from the wash.
         for accent in tokens::accents::ALL {
@@ -221,13 +299,13 @@ mod tests {
                 continue;
             }
             for mode in [ThemeMode::Dark, ThemeMode::Light] {
-                let t = Settings { theme_mode: mode, accent }.resolve_theme();
+                let t = Settings { theme_mode: mode, accent, density: Density::Base }.resolve_theme();
                 assert_ne!(t.accent, t.accent_wash, "accent/wash separable {mode:?}/{accent:#X}");
                 assert_ne!(t.accent, t.accent_hover, "accent/hover separable {mode:?}/{accent:#X}");
             }
         }
         // System mode resolves to SOME valid theme (the registry value is machine state).
-        let t = Settings { theme_mode: ThemeMode::System, accent: tokens::accents::BLUE }.resolve_theme();
+        let t = Settings { theme_mode: ThemeMode::System, accent: tokens::accents::BLUE, density: Density::Base }.resolve_theme();
         assert!(t.window <= 0x00FF_FFFF);
     }
 }
