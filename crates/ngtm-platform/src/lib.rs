@@ -51,5 +51,8 @@ pub mod shell;
 #[cfg(windows)]
 pub use shell::{spawn_shell, ShellEvent, ShellHandle};
 
+#[cfg(test)]
+mod etw_net_probe;
+
 pub mod appearance;
 pub use appearance::apps_use_light_mode;
