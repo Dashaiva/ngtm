@@ -58,21 +58,6 @@ pub fn top_bar(theme: Theme, query: &str, has_focus: bool) -> impl IntoElement {
         )
 }
 
-/// One column-header row above the process list.
-pub fn column_header(theme: Theme) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .h(px(tokens::heights::CTRL_XS))
-        .px(px(tokens::spacing::S12))
-        .text_size(px(tokens::type_scale::CAPTION))
-        .text_color(rgb(theme.text_tertiary))
-        .child(div().flex_1().child("Name"))
-        .child(div().w(px(64.0)).text_right().child("PID"))
-        .child(div().w(px(64.0)).text_right().child("CPU"))
-        .child(div().w(px(80.0)).text_right().child("Mem"))
-}
-
 /// Bottom status bar: left-aligned summary text, right-aligned tick info.
 pub fn status_bar(theme: Theme, left: &str, right: &str) -> impl IntoElement {
     div()

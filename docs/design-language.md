@@ -1,0 +1,102 @@
+# NGTM Design Language
+
+Living document. Every UI chunk routes through this file; if a chunk introduces a new pattern,
+the pattern gets written here first. Owner directive (2026-12-11): act as the UX expert — basic
+affordances are never optional, and the design language is embedded in the design, not bolted on.
+
+## 1. Principles
+
+1. **Identity at a glance.** Every process row carries its app's icon; groups carry expand
+   state; resource states (efficiency mode, suspended) carry glyphs. Text-only rows are a
+   regression, never a feature.
+2. **Every action one click or one key away.** Persistent toolbar for primary actions
+   (Run new task, End task, Efficiency mode), context menu for row actions, keyboard for the
+   rest. Menu-only primary actions are a discoverability failure.
+3. **Affordances are always visible when they apply.** Scrollbars when content overflows,
+   sort carets on the active column, resize cursors on column boundaries, hover/press states on
+   everything interactive. Nothing is discoverable only by accident.
+4. **Stable identity under live updates.** Values update in place; list order changes only when
+   the user changes the sort. Live numeric sorts reorder on tick — that is expected and
+   acknowledged, but never reorder on unrelated ticks.
+5. **Density with respect.** 32px rows (BASE density), 30px controls, 24px compact headers.
+   Hit targets never below 24px in either axis.
+6. **Motion is feedback, never decoration.** Hover 120ms, press 90ms, menus/popovers 150ms
+   ease-out. No idle animation anywhere.
+
+## 2. Token layers (`ngtm-ui/src/tokens.rs`)
+
+| Layer | Contents | Status |
+|---|---|---|
+| Color roles | 18 semantic roles (window/sheet/card/overlay/scrim, text×4, line×2, accent+wash, chart palette×7) | done |
+| Type scale | window title / page title / body / secondary / caption | done |
+| Spacing | S2…S32 | done |
+| Heights | CTRL_LG/MD/SM/XS (32/30/26/24), density rows (26/28/32/38) | done |
+| Radii | R4 / R8 / R12 / FULL | done |
+| **Icons** | 16 / 20 / 24 grid; 1px stroke optical weight at 16px | new (this doc) |
+| **Motion** | durations + easings per Principle 6 | new |
+| **Z-layers** | content 0, sticky chrome 10, menu 100, dialog 200, tooltip 300 | new |
+| **Focus ring** | 2px accent at 60% outside the control, R8-following | new |
+| **Column widths** | defaults PID 64 / CPU 64 / Mem 80; min 40/40/48; max 400 | new |
+
+Tokens are plain `u32` colors + `f32` sizes: they map 1:1 to gpui `rgb()`/`px()` today and to
+egui `Color32`/`fe` if the R9 pivot ever happens. Toolkit-agnostic rule stands.
+
+## 3. Component ladder
+
+Everything composes upward; no page reaches for raw gpui primitives when a rung exists.
+
+- **Primitives:** `icon` (svg glyph), `button`, `text-input`, `menu` (floating panel + items +
+  separators), `caret` (expand/sort), `col-handle` (resize boundary), `list-row`, `dialog`.
+  State matrix per primitive: rest / hover / pressed / selected / disabled / focus-visible.
+- **Composites:** `sidebar` (nav + icons + settings), `top-bar` (search pill), `toolbar`
+  (page title + primary actions), `column-header` (sortable/resizable), `status-bar`,
+  `scrollbar`.
+- **Pages:** Processes, Performance, Startup, Services, Details, Users — each composes the
+  ladder only.
+
+## 4. Iconography
+
+- **Chrome/nav/toolbar glyphs:** hand-drawn SVG geometry via `gpui::svg()` — clean-room by
+  construction (we draw the paths; no reference-app assets, no glyph-table guessing). Simple
+  geometric forms, 16px optical grid, 1px strokes, `currentColor`-style theming via fill color
+  passed per use.
+- **Process identity icons:** extracted from the OS per executable (shell icon extraction,
+  cached by exe path, off the sampling tick path). Falls back to a neutral generic-app glyph
+  when extraction fails. This is the single most important scanability feature on the list.
+- **Status glyphs:** efficiency leaf, suspended/paused marker — small (12-14px), single-color,
+  right-aligned in a status slot.
+
+## 5. Column interaction spec (Processes)
+
+- **Sort:** click a header cell cycles direction (text columns start ascending, numeric start
+  descending; re-click flips). Active column shows ▲/▼ caret + brightened label. Applies
+  *within* groups: app siblings at each tree level, background flat. App-group roots sort by
+  their own key. Default: Name ascending.
+- **Resize:** 3px boundary strips between columns (cursor: col-resize). Dragging the right edge
+  of Name shrinks PID (Name flexes); right edges of PID/CPU/Mem grow their own column; Name
+  absorbs the remainder. Min 40/40/48, max 400 per column.
+- **Alignment:** header cells and row cells share identical widths and 3px boundary spacers —
+  pixel-aligned columns are non-negotiable.
+
+## 6. Keyboard map
+
+| Key | Action |
+|---|---|
+| any printable | search (gated while a menu/dialog is open) |
+| Esc | close menu → clear search |
+| Delete / Del | End task on selection (tree-aware for apps) |
+| ↑ / ↓ | move selection (planned, 2.4c) |
+| Enter | open row context (planned) |
+
+## 7. Framework decision (the remainder of the build)
+
+- **Rendering stays gpui 0.3** (owner decision 2026-12-10, R9): footprint proven (~60-75 MB
+  idle WS, 9.8 MB exe), live-update pump proven, headless input-simulation harness proven.
+  The egui-fallback scaffolding (toolkit-agnostic tokens + data layer) stays in place.
+- **The "framework" for the remainder is the component ladder above**, not a new rendering
+  framework: tokens → primitives → composites → pages. Every remaining page (Performance,
+  Startup, Services, Details, Users) and every remaining interaction (carets, toolbar, dialog,
+  graphs) is built as ladder rungs, so pages stay thin and the design language stays embedded.
+- **Verification standard (owner directive):** every chunk lands with behavior tests — headless
+  gpui input simulation where the behavior is interactive, pure-function tests where it is data
+  math, runtime smoke before reporting GUI work done. "It compiles" is never the checkpoint.
