@@ -2,14 +2,18 @@
 
 ## Current state (2026-12-11)
 
-- **Nav-rail round (16:48 UTC, owner ask + TM screenshot) LANDED (`7a6bd34`):** collapsible
-  left nav rail. A hamburger toggle LEADS the top bar on every page; collapsing narrows the
-  200px rail to a 56px icon-only strip (wordmark + "Settings — phase 3" caption hidden).
-  Persisted as `nav=expanded|collapsed` in settings.ini; the settings dialog gains a
-  Navigation section (With labels / Icons only). Viewport/columns refit on toggle
-  (688↔832 at 900w). Suite 214/0/7. Geometry gotcha: the toggle leads the bar, so its x
-  depends on the rail width — a collapsed-state click must use x=82, not the expanded 226.
-  Live instance is pid 6980 on this build (direct-exe schtasks, WS ~72 MB, 70 threads).
+- **Nav-rail round (16:48 UTC owner ask + TM screenshot, refined 17:11 UTC owner feedback) LANDED
+  (`7a6bd34` + `b75666e`):** collapsible left nav rail. The top bar spans the FULL WIDTH above
+  the rail; the hamburger toggle leads it at the TOP-LEFT corner and no longer shifts when the
+  rail collapses (a click at x=26 lands in both states). The NGTM wordmark lives in the top bar
+  beside the toggle so the brand stays visible in both rail states; the rail itself is nav items
+  only (labelled expanded / icon-only collapsed) + the phase caption. Persisted
+  `nav=expanded|collapsed` in settings.ini; settings dialog has a Navigation section. Viewport
+  refits on toggle (688↔832 at 900w). Suite 214/0/7. Live instance is pid 1780 on this build
+  (direct-exe schtasks, WS ~71 MB, 70 threads).
+  Geometry note (superseded): the original `7a6bd34` led the toggle from the CONTENT-column top
+  bar, so it moved 226→82 when collapsed; `b75666e` moved the toggle to a full-width bar (fixed
+  x=26) and the wordmark out of the collapsible rail.
 
 - **Session 2026-12-11 (afternoon, owner awake):** owner visual pass on the scrollbar build
   closed with "Looks good" (15:46 UTC). Owner directive (15:48 UTC): **"Keep going until
@@ -40,8 +44,9 @@
   reaped when the session ends (verified: detached instance survives, session children vanish
   clean — no crash artifacts either way). pid 15080 exited cleanly around 16:2x UTC (almost
   certainly the owner exiting from the tray). Lineage continues: 12248 (disk build) → 14512
-  (3.1b build) → 15308 (owner-fixes build `03f28f4`) → **6980** (nav-rail build `7a6bd34`,
-  WS ~72 MB, 70 threads, direct-exe schtasks launch — NO cmd wrapper, the DOS-window fix). **Launch pattern (owner ask
+  (3.1b build) → 15308 (owner-fixes build `03f28f4`) → 6980 (nav-rail build `7a6bd34`) →
+  **1780** (nav-toggle follow-up build `b75666e`, WS ~71 MB, 70 threads, direct-exe schtasks
+  launch — NO cmd wrapper, the DOS-window fix). **Launch pattern (owner ask
   2026-12-11): `/tr` = exe path directly.** The old `cmd /c ngtm.exe 2> log` wrapper kept a
   console window alive for the app's whole lifetime; stderr capture is gone with it (the
   exe itself is `windows` subsystem and opens no console). Smoke = liveness + WS + threads.
@@ -78,7 +83,8 @@
   hosted-service name) · `9473b3c` (docs 2.c3) · `b11efec` (2.c4 on-demand UAC) · `25d2418`
   (docs 2.c4) · `d99eae7` (2.c5 Disk column) · `26fc374` (docs 2.c5) · **`9fa1928`** (3.1a
   theme settings) · **`b94afd3`** (3.1b density) · **`03f28f4`** (owner-feedback fixes) ·
-  **`7a6bd34`** (3.2 collapsible nav rail — current).
+  **`7a6bd34`** (3.2 collapsible nav rail) · **`b75666e`** (nav toggle to the top-left corner +
+  wordmark always visible — current).
 - **Builds/tests:** `cargo test --workspace` → **214 passed, 7 ignored** (19 core, 50 platform,
   147 ui lib, 2 app, 3 scroll_probe), zero warnings. **Test-determinism lesson (`03f28f4`):**
   `virtualization_keeps_full_scroll_extent` read the LIVE process table AND the owner's
@@ -286,15 +292,17 @@
 
 ## Next task (exact, in order)
 
-1. **REPORT to the owner — nav rail landed; 3.4 still gated on owner input.** The 16:48 UTC
-   owner ask (collapsible left rail, TM screenshot) shipped as `7a6bd34`: hamburger toggle
-   leads every page's top bar, rail collapses 200px → 56px icon-only, persisted
-   `nav=expanded|collapsed`, settings dialog Navigation section, viewport refits on toggle.
-   Suite 214/0/7, zero warnings; live instance pid 6980 on this build. The owner should do a
-   quick visual pass (collapse/expand, icon-only rail, persistence across restart). 3.4
-   (benchmarks vs TM / Process Explorer, ARM64 build, crash-isolation review) still needs
-   owner input before starting: benchmark methodology, TM baseline confirmation
-   (94.8 MB / 0.3% CPU), Process Explorer availability. WAIT — do not start 3.4 unilaterally.
+1. **REPORT to the owner — nav-rail feedback round landed; 3.4 still gated on owner input.**
+   The 16:48 UTC collapsible-rail ask shipped as `7a6bd34`; the 17:11 UTC owner feedback
+   ("button placement needs to move … NGTM still visible") shipped as `b75666e`: the top bar now
+   spans the full width above the rail, the hamburger toggle sits at the top-left corner (fixed
+   x=26, no longer shifts on collapse), and the NGTM wordmark moved into the top bar beside the
+   toggle so the brand stays visible in both rail states. Suite 214/0/7, zero warnings; live
+   instance pid 1780 on this build. The owner should do a quick visual pass (toggle at the
+   top-left, NGTM visible in both rail states, collapse/expand, persistence). 3.4 (benchmarks
+   vs TM / Process Explorer, ARM64 build, crash-isolation review) still needs owner input
+   before starting: benchmark methodology, TM baseline confirmation (94.8 MB / 0.3% CPU),
+   Process Explorer availability. WAIT — do not start 3.4 unilaterally.
 2. **Owner visual pass on `03f28f4` — DONE (16:18 UTC round):** theme switches + density
    confirmed good; the three fixes (Disk "MB/s", generic icon, no DOS window) shipped and the
    owner moved on to the nav-rail ask. Current visual ask: the nav rail (collapse/expand,

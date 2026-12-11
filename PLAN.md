@@ -184,11 +184,14 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   (stderr capture dropped; smoke = liveness/WS/threads). Plus a test-determinism fix:
   the virtualization extent test now pins density + synthetic rows instead of reading live
   state (the owner's persisted comfort density broke it). Suite 211/0/7. — lead
-- ✅ **Collapsible nav rail (16:48 UTC owner ask, TM screenshot) LANDED** (`7a6bd34`):
-  hamburger toggle LEADS the top bar on every page; collapses the 200px rail to a 56px
-  icon-only strip (wordmark + caption hidden). Persisted as `nav=expanded|collapsed` in
-  settings.ini; the settings dialog gains a Navigation section (With labels / Icons only).
-  Viewport/columns refit on toggle (688↔832 at 900w). Suite 214/0/7. — lead
+- ✅ **Collapsible nav rail (16:48 UTC owner ask, TM screenshot) LANDED** (`7a6bd34`),
+  refined per owner feedback 17:11 UTC (`b75666e`): the top bar now spans the FULL WIDTH
+  above the rail, so the hamburger toggle sits at the top-left corner and no longer shifts
+  when the rail collapses; the NGTM wordmark moved into the top bar beside the toggle so the
+  brand stays visible in both rail states (the rail itself is nav items only, caption when
+  expanded). Persisted as `nav=expanded|collapsed` in settings.ini; the settings dialog has a
+  Navigation section (With labels / Icons only). Viewport/columns refit on toggle (688↔832 at
+  900w). Suite 214/0/7. — lead
 - ⬜ **3.2** Keyboard-first + remappable shortcuts; layout editor (hide toolbar buttons). — lead/worker
 - ⬜ **3.3** Installer + Scoop bucket + portable exe + signed updates (mirror Arke model). — worker
 - ⬜ **3.4** Benchmarks vs TM / Process Explorer; ARM64 build; crash-isolation review. — lead
