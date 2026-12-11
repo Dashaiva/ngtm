@@ -10,10 +10,11 @@
   `48e43ee` (1.4a tree + grouping) · `2ef9f22` (docs) · `8dd20fc` (1.5b startup apps, worker) ·
   `25975f1` (1.4b sampler) · `a8ff6b4` (docs) · `13dd68a` (1.5c sessions, worker) · `db924e2`
   (docs) · `d380007` (2.1 bootstrap + footprint gate) · `6016302` (2.2a tokens) · `ad34c95`
-  (scrollbar) · `b21b307` (sortable/resizable columns) · `23d0565` (docs) · **`95bee7a`**
-  (TM-style grouping + owner interaction batch — current).
-- **Builds/tests:** `cargo test --workspace` → **58 passed, 2 ignored** (18 core, 21 platform,
-  16 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
+  (scrollbar) · `b21b307` (sortable/resizable columns) · `23d0565` (docs) · `95bee7a`
+  (TM-style grouping + owner interaction batch) · `7dbbcf0` (docs) · **`7201aee`**
+  (nav labels + collapsible sections — current).
+- **Builds/tests:** `cargo test --workspace` → **59 passed, 2 ignored** (18 core, 21 platform,
+  17 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
   EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session lookups are on-demand
   (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in 1.5c review). The NT bulk path
   (1.1b) that would cut this is **blocked** on a build-26100-verified struct (R3); Toolhelp is
@@ -44,6 +45,8 @@
   - `on_key_down`/`track_focus`/`hover`/`id` are on `InteractiveElement`; style methods
     (`bg`, `text_size`, `overflow_y_scroll`...) on `Styled`. `prelude::*` covers all + `Render`.
   - **`App::spawn` needs unstable `AsyncFnOnce` (async closures) — unusable from stable Rust.**
+    (2026-12-11: possibly stale — `async_fn_in_trait` stabilized in Rust 1.85 and we're on 1.100;
+    re-verify empirically before planning an async pump replacement.)
     For main-thread periodic work use **`Window::on_next_frame(callback)`** (public, stable):
     callback gets `(&mut Window, &mut App)`, runs after the frame, re-schedule inside to pump.
     The Processes page rides this (`schedule_frame_pump`): poll `sampler.try_recv()` per frame,
@@ -140,18 +143,27 @@
 
 ## Next task (exact, in order)
 
-1. **2.4c UI-basics remaining** (lead, per owner UX review + docs/design-language.md):
+1. **Hover-lag — owner top complaint (2026-12-11), UNRESOLVED.** gpui source dive says the
+   mechanism is sound: mouse-move → div hover listener (`paint_mouse_listeners`, div.rs:2967) →
+   `cx.notify(current_view)` → `App::notify` invalidates the tracked window → draw next vsync —
+   independent of the sampler. Wash is perceptible (0x2A2A31 on sheet 0x1F1F24). The drag-catcher
+   overlay renders ONLY during an active drag, so it does not intercept hover. **Could not
+   reproduce on a live desktop — no computer-capable node paired.** If the owner still feels lag
+   on pid 9208: (a) live-debug together, or (b) replace the `on_next_frame` busy pump with an
+   event-driven sampler wake (values-aligned: "Async", "~0% idle CPU") — risky (data path), needs
+   live testing. Before (b): re-verify `App::spawn`/`AsyncFnOnce` on stable Rust 1.100.
+2. **2.4c UI-basics remaining** (lead, per owner UX review + docs/design-language.md):
    sidebar/toolbar SVG icons (`gpui::svg()` data — verified feasible), persistent toolbar
    (Run new task / End task / Efficiency mode buttons), app identity icons (platform chunk:
    shell icon extraction + cache → worker session `f88dde48`), status glyphs. LANDED so far:
-   columns sort/resize/shift, interaction batch `95bee7a`, carets, virtualization, hover layer.
-   **Owner test pass pending on the running instance (pid 4324)** — hover smoothness and
-   grouping are visual/feel items he flagged.
-2. **2.4b Run new task** (lead): dialog + ShellExecuteEx/runas (on-demand UAC).
-3. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`.
-4. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
+   columns sort/resize/shift, interaction batch `95bee7a`, carets, virtualization, hover layer,
+   nav labels + collapsible sections `7201aee`. **Owner test pass on the running instance
+   (pid 9208)** — nav text and section collapse are his flags; hover smoothness is item 1.
+3. **2.4b Run new task** (lead): dialog + ShellExecuteEx/runas (on-demand UAC).
+4. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`.
+5. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
    (commit `272356a`, tests `#[ignore]`d). Do NOT hand-lay-out blind (R3).
-5. No worker chunks queued; Phase 1 data is complete.
+6. No worker chunks queued; Phase 1 data is complete.
 
 ## Gotchas (learned this session)
 
