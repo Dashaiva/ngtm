@@ -26,6 +26,7 @@ use ngtm_platform::{
     efficiency_mode, SampleFrame, Sampler, TerminateOutcome,
 };
 use ngtm_platform::startup::list_startup_apps;
+use ngtm_platform::services::{list_services, start_service, stop_service};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -34,6 +35,7 @@ use std::thread;
 use crate::icons::{self, IconName};
 use crate::performance;
 use crate::run_dialog::RunDialog;
+use crate::services as services_page;
 use crate::startup::{self as startup_page, StartupRow};
 use crate::tokens::{self, Theme};
 use crate::widgets;
@@ -146,6 +148,14 @@ pub struct ProcessesView {
     startup_icons: HashMap<String, Option<Arc<Image>>>,
     /// exe paths with a request in flight (dedupe).
     path_pending: HashSet<String>,
+    /// Service action worker (2.6b): SCM calls (`StartService`/`ControlService`) can block
+    /// for seconds on slow services — they never run on the UI thread.
+    svc_req_tx: Sender<SvcAction>,
+    svc_rx: Receiver<(SvcAction, Result<(), String>)>,
+    /// Services page (2.6b): snapshot (re-fetched on activation + after every action reply)
+    /// and the selection (SCM key name).
+    services: Option<Vec<services_page::ServiceRow>>,
+    selected_service: Option<String>,
     /// Test-only render counter: how many times `render()` actually ran (cached prepaints do
     /// not call it). Used by `hover_repaint_tests` to prove pointer-driven repaints happen
     /// independently of the sampler tick — owner report 2026-12-11: hover highlight only
@@ -221,6 +231,26 @@ enum IconKey {
     Pid(u32),
     Path(String),
 }
+
+/// Service action request (2.6b): the SCM key name is the payload; replies carry the action
+/// back so the pump can phrase the status message.
+#[derive(Clone)]
+enum SvcAction {
+    Start(String),
+    Stop(String),
+}
+
+impl SvcAction {
+    fn key(&self) -> &str {
+        match self {
+            Self::Start(s) | Self::Stop(s) => s,
+        }
+    }
+}
+
+/// Services-page toolbar button widths (px). Text-only buttons (TM's services toolbar is
+/// text-only too); fixed widths keep headless test geometry stable.
+const TB_BTN_SVC_W: f32 = 84.0;
 /// Breathing room added to the widest content when double-click auto-fits a column, so the
 /// longest label doesn't sit flush against the boundary strip.
 const AUTOFIT_BUFFER: f32 = 4.0;
@@ -302,6 +332,43 @@ fn strip_extension(name: &str) -> String {
         }
         _ => name.to_string(),
     }
+}
+
+/// Plain text toolbar button (2.6b): fixed width, disabled-look when `enabled` is false —
+/// the same visual rule as End task. The click listener attaches at the call site (only
+/// when enabled), so a disabled button is inert as well as dimmed.
+fn text_toolbar_button(
+    theme: Theme,
+    id: &'static str,
+    w: f32,
+    label: &'static str,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let mut btn = div()
+        .id(id)
+        .w(px(w))
+        .h(px(tokens::heights::CTRL_MD))
+        .rounded(px(tokens::radii::R8))
+        .border_1()
+        .border_color(rgb(if enabled {
+            theme.line_strong
+        } else {
+            theme.line
+        }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(tokens::type_scale::SECONDARY))
+        .text_color(rgb(if enabled {
+            theme.text
+        } else {
+            theme.text_disabled
+        }))
+        .child(label);
+    if enabled {
+        btn = btn.cursor_pointer().hover(|d| d.bg(rgb(theme.wash)));
+    }
+    btn
 }
 
 /// The text a data row renders in column `idx`, the font size it uses, and any left indent
@@ -405,6 +472,23 @@ impl ProcessesView {
                 }
             })
             .expect("spawn icon worker");
+        // Service action worker (2.6b): one background thread owns all SCM calls.
+        let (svc_req_tx, svc_req_rx) = mpsc::channel::<SvcAction>();
+        let (svc_res_tx, svc_rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("ngtm-svc".into())
+            .spawn(move || {
+                while let Ok(action) = svc_req_rx.recv() {
+                    let result = match &action {
+                        SvcAction::Start(name) => start_service(name),
+                        SvcAction::Stop(name) => stop_service(name),
+                    };
+                    if svc_res_tx.send((action, result)).is_err() {
+                        break; // view gone
+                    }
+                }
+            })
+            .expect("spawn service action worker");
         ProcessesView {
             theme: Theme::dark(),
             active_page: "Processes".to_string(),
@@ -441,6 +525,10 @@ impl ProcessesView {
             startup: None,
             startup_icons: HashMap::new(),
             path_pending: HashSet::new(),
+            svc_req_tx,
+            svc_rx,
+            services: None,
+            selected_service: None,
             #[cfg(test)]
             render_count: 0,
         }
@@ -614,6 +702,73 @@ impl ProcessesView {
             .filter_map(|r| r.exe_path.clone())
             .collect();
         self.startup_icons.retain(|k, _| live.contains(k));
+    }
+
+    /// Load the Services snapshot (2.6b), fresh on every page activation and after every
+    /// action reply (an action changes the state by definition). SCM enumeration is a few ms.
+    fn load_services(&mut self) {
+        let svcs = list_services();
+        self.services = Some(services_page::build_rows(&svcs));
+    }
+
+    /// Display name of the selected service (falls back to the SCM key when the list hasn't
+    /// loaded or the selection is stale).
+    fn selected_service_display(&self) -> Option<String> {
+        let name = self.selected_service.as_deref()?;
+        Some(
+            self.services
+                .as_ref()
+                .and_then(|rows| rows.iter().find(|r| r.name == name))
+                .map(|r| r.display_name.clone())
+                .unwrap_or_else(|| name.to_string()),
+        )
+    }
+
+    /// Row-selection entry point for the Services page module (services.rs renders the rows
+    /// but the view's fields stay private — mutations live here).
+    pub(crate) fn select_service(&mut self, name: String, cx: &mut gpui::Context<Self>) {
+        self.selected_service = Some(name);
+        cx.notify();
+    }
+
+    /// Queue a Start/Stop action on the service worker and show the optimistic status line
+    /// (SCM calls can take seconds; the reply resolves the line).
+    fn request_svc_action(&mut self, action: SvcAction) {
+        let display = self
+            .selected_service_display()
+            .unwrap_or_else(|| action.key().to_string());
+        let verb = match action {
+            SvcAction::Start(_) => format!("Starting {display}…"),
+            SvcAction::Stop(_) => format!("Stopping {display}…"),
+        };
+        self.status_msg = Some(verb);
+        // Send failure = worker dead: the status line just never resolves (R6 graceful).
+        let _ = self.svc_req_tx.send(action);
+    }
+
+    /// Drain service action replies (2.6b): status-bar result + snapshot refresh. Returns
+    /// true when something arrived (the caller repaints).
+    fn pump_svc_actions(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((action, result)) = self.svc_rx.try_recv() {
+            let display = self
+                .services
+                .as_ref()
+                .and_then(|rows| rows.iter().find(|r| r.name == action.key()))
+                .map(|r| r.display_name.clone())
+                .unwrap_or_else(|| action.key().to_string());
+            self.status_msg = Some(match (&action, result) {
+                (SvcAction::Start(_), Ok(())) => format!("{display} service started"),
+                (SvcAction::Stop(_), Ok(())) => format!("{display} service stopped"),
+                (SvcAction::Start(_), Err(e)) => format!("Failed to start {display}: {e}"),
+                (SvcAction::Stop(_), Err(e)) => format!("Failed to stop {display}: {e}"),
+            });
+            if self.services.is_some() {
+                self.load_services();
+            }
+            changed = true;
+        }
+        changed
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut gpui::Context<Self>) {
@@ -1847,9 +2002,25 @@ impl Render for ProcessesView {
                     .overflow_y_scroll()
                     .child(startup_page::page(theme, rows, &self.startup_icons)),
             );
+        } else if self.active_page == "Services" {
+            // Chunk 2.6b: SCM snapshot (activation + post-action refresh); rows select on
+            // click, Start/Stop live in the toolbar. Same scroll-wrapper pattern.
+            let rows: &[services_page::ServiceRow] = self.services.as_deref().unwrap_or(&[]);
+            content = content.child(
+                div()
+                    .id("services-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(services_page::page(
+                        theme,
+                        rows,
+                        self.selected_service.as_deref(),
+                        cx,
+                    )),
+            );
         } else {
             let when = match self.active_page.as_str() {
-                "Services" => "chunk 2.6",
                 "Details" => "chunk 2.6",
                 "Users" => "chunk 2.7",
                 _ => "a later chunk",
@@ -1891,9 +2062,13 @@ impl Render for ProcessesView {
             let target = label.to_string();
             item = item.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                 this.active_page = target.clone();
-                // 2.6a: the Startup list is a one-shot snapshot — refresh it on activation.
+                // 2.6a/2.6b: Startup + Services lists are one-shot snapshots — refresh them
+                // on activation.
                 if target == "Startup" {
                     this.load_startup();
+                }
+                if target == "Services" {
+                    this.load_services();
                 }
                 cx.notify();
             }));
@@ -1937,7 +2112,21 @@ impl Render for ProcessesView {
             })
             .map(|r| format!("{} ({})", r.name, r.pid))
             .unwrap_or_else(|| "none".to_string());
-        let left = format!("{total} processes · {apps} apps · {bg} background");
+        let left = match self.active_page.as_str() {
+            "Services" => match &self.services {
+                Some(rows) => {
+                    // "Running" is a fixed label from services_page's state mapping.
+                    let running = rows.iter().filter(|r| r.state_label == "Running").count();
+                    format!("{} services · {running} running", rows.len())
+                }
+                None => "services: loading…".to_string(),
+            },
+            "Startup" => match &self.startup {
+                Some(rows) => format!("{} startup apps", rows.len()),
+                None => "startup: loading…".to_string(),
+            },
+            _ => format!("{total} processes · {apps} apps · {bg} background"),
+        };
         let right = match &self.status_msg {
             Some(msg) => msg.clone(),
             None => format!("tick {} ms · selected: {sel_name}", self.tick_ms),
@@ -2018,12 +2207,50 @@ impl Render for ProcessesView {
                 }
             }));
         }
-        let trailing = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(run_btn)
-            .child(end_btn);
+        let trailing = if self.active_page == "Services" {
+            // Services actions (2.6b): Start/Stop gated by the selected service's state —
+            // TM's services toolbar is text-only too. Disabled-look follows the End-task rule.
+            let sel = self
+                .services
+                .as_ref()
+                .and_then(|rows| {
+                    self.selected_service
+                        .as_deref()
+                        .and_then(|n| rows.iter().find(|r| r.name == n))
+                });
+            let (start_on, stop_on) = services_page::action_gating(sel);
+            let mut start_btn =
+                text_toolbar_button(theme, "btn-svc-start", TB_BTN_SVC_W, "Start", start_on);
+            let mut stop_btn =
+                text_toolbar_button(theme, "btn-svc-stop", TB_BTN_SVC_W, "Stop", stop_on);
+            if start_on {
+                start_btn = start_btn.on_mouse_down(MouseButton::Left, cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(name) = this.selected_service.clone() {
+                            this.request_svc_action(SvcAction::Start(name));
+                            cx.notify();
+                        }
+                    },
+                ));
+            }
+            if stop_on {
+                stop_btn = stop_btn.on_mouse_down(MouseButton::Left, cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(name) = this.selected_service.clone() {
+                            this.request_svc_action(SvcAction::Stop(name));
+                            cx.notify();
+                        }
+                    },
+                ));
+            }
+            div().flex().items_center().gap_2().child(start_btn).child(stop_btn)
+        } else if self.active_page == "Processes" {
+            div().flex().items_center().gap_2().child(run_btn).child(end_btn)
+        } else {
+            // Performance/Startup/…: no primary page actions yet — empty trailing slot (the
+            // search pill centers in the freed space).
+            div().flex().items_center()
+        };
 
         let mut root = div()
             .size_full()
@@ -2144,6 +2371,10 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
                 }
                 // Icons (chunk 2.4c): collect finished extractions, request the missing ones.
                 if v.pump_icons() {
+                    changed = true;
+                }
+                // Service actions (2.6b): resolve queued Start/Stop replies.
+                if v.pump_svc_actions() {
                     changed = true;
                 }
                 if changed {
@@ -3709,5 +3940,74 @@ mod startup_page_tests {
                 .count()
         });
         assert_eq!(resolved, paths, "some path icons never resolved");
+    }
+}
+
+/// Services page (2.6b): activation loads the SCM snapshot, rows render with a selection,
+/// and the action worker round-trips (bogus name → mapped Win32 failure in the status bar).
+#[cfg(test)]
+mod services_page_tests {
+    use super::test_harness::open_view;
+
+    #[test]
+    fn activation_loads_and_page_renders() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.load_services();
+            v.active_page = "Services".to_string();
+            cx.notify();
+        });
+        let n = win.read(|v, _| v.services.as_ref().map(|r| r.len()).unwrap_or(0));
+        assert!(n > 0, "SCM enumeration came back empty on a real Windows install");
+        win.draw();
+        // Select the first service (name comes from the machine — selection is by SCM key).
+        let first = win.update(|v, _, cx| {
+            let name = v
+                .services
+                .as_ref()
+                .and_then(|rows| rows.first())
+                .map(|r| r.name.clone());
+            if let Some(n) = name.clone() {
+                v.selected_service = Some(n);
+                cx.notify();
+            }
+            name
+        });
+        assert!(first.is_some(), "no service to select");
+        win.draw(); // selected highlight path must render
+    }
+
+    #[test]
+    fn service_action_round_trip_reports_mapped_failure() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.load_services();
+            v.active_page = "Services".to_string();
+            // Bogus name: the worker's SCM call fails fast with mapped message 1060.
+            v.request_svc_action(super::SvcAction::Stop("__ngtm_nonexistent__".to_string()));
+            cx.notify();
+        });
+        // Optimistic status line first.
+        let msg = win.read(|v, _| v.status_msg.clone().unwrap_or_default());
+        assert!(msg.starts_with("Stopping "), "expected the optimistic line, got: {msg}");
+        // Poll until the worker's reply lands.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let done = win.update(|v, _, _| v.pump_svc_actions());
+            let msg = win.read(|v, _| v.status_msg.clone().unwrap_or_default());
+            if (done && msg.contains("Failed to stop")) || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let msg = win.read(|v, _| v.status_msg.clone().unwrap_or_default());
+        assert!(
+            msg.contains("Failed to stop") && msg.contains("1060"),
+            "expected mapped 1060 failure, got: {msg}"
+        );
+        // The snapshot refreshed after the reply (state changed by definition — even a
+        // failed one leaves the list coherent).
+        assert!(win.read(|v, _| v.services.is_some()));
+        win.draw();
     }
 }
