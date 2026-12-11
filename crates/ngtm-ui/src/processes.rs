@@ -5,7 +5,8 @@
 //! `cx.notify()` repaint. CPU% is differenced against the previous frame (core `cpu_pct`).
 
 use gpui::{
-    div, prelude::*, FocusHandle, InteractiveElement, KeyDownEvent, MouseButton, Window, px, rgb,
+    div, point, prelude::*, FocusHandle, InteractiveElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollHandle, Window, px, rgb,
 };
 use ngtm_core::{cpu_pct, group_processes, ProcCounters};
 use ngtm_platform::{SampleFrame, Sampler};
@@ -44,7 +45,27 @@ pub struct ProcessesView {
     counts: (usize, usize, usize), // total, apps, background
     tick_ms: u64,
     num_cpus: usize,
+    /// Shared with the list's `track_scroll`: read for scrollbar geometry, written for thumb
+    /// drags. gpui's wheel listener and the thumb drag mutate the same offset state.
+    scroll_handle: ScrollHandle,
+    /// Active thumb drag (mouse down on the thumb until mouse up anywhere).
+    thumb_drag: Option<ThumbDrag>,
 }
+
+/// Snapshot of the geometry at thumb-drag start, so the drag math doesn't depend on
+/// mid-drag relayouts.
+#[derive(Clone, Copy)]
+struct ThumbDrag {
+    start_mouse_y: f32,
+    start_offset_y: f32,
+    track_h: f32,
+    content_h: f32,
+    max_y: f32,
+}
+
+/// Scrollbar track width and minimum thumb length (px).
+const SB_W: f32 = 12.0;
+const SB_MIN_THUMB: f32 = 24.0;
 
 impl ProcessesView {
     pub fn new(cx: &mut gpui::Context<Self>) -> Self {
@@ -63,6 +84,8 @@ impl ProcessesView {
             num_cpus: std::thread::available_parallelism()
                 .map(|x| x.get())
                 .unwrap_or(1),
+            scroll_handle: ScrollHandle::new(),
+            thumb_drag: None,
         }
     }
 
@@ -186,21 +209,93 @@ impl ProcessesView {
             .text_color(rgb(t.text_secondary))
             .child(format!("{label} ({count})"))
     }
+
+    /// Vertical scrollbar for the process list: slim track + draggable thumb, geometry read
+    /// from the list's shared [`ScrollHandle`]. Nothing is drawn when the content fits (or on
+    /// the very first frame, before layout has populated the handle).
+    ///
+    /// While a thumb drag is active, window-level mouse listeners (re-registered every frame —
+    /// gpui rebuilds its listener list each paint) track the pointer anywhere on screen and
+    /// write the new offset back through the handle; gpui's own wheel listener mutates the
+    /// same state, so wheel and drag stay consistent.
+    fn scrollbar(
+        &self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::Div {
+        let mut sb = div().w(px(SB_W)).flex().flex_col().bg(rgb(theme.wash));
+        let track_h = self.scroll_handle.bounds().size.height.as_f32();
+        let max_y = self.scroll_handle.max_offset().y.as_f32();
+        if track_h > 0.0 && max_y > 0.0 {
+            let content_h = track_h + max_y;
+            let thumb_h = (track_h * track_h / content_h).clamp(SB_MIN_THUMB, track_h);
+            let progress = ((-self.scroll_handle.offset().y.as_f32()) / max_y).clamp(0.0, 1.0);
+            let spacer_h = progress * (track_h - thumb_h);
+            let thumb = div()
+                .h(px(thumb_h))
+                .mx(px(2.0))
+                .rounded(px(tokens::radii::R4))
+                .bg(rgb(theme.text_tertiary))
+                .hover(|d| d.bg(rgb(theme.text_secondary)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _w, cx| {
+                    let track_h = this.scroll_handle.bounds().size.height.as_f32();
+                    let max_y = this.scroll_handle.max_offset().y.as_f32();
+                    this.thumb_drag = Some(ThumbDrag {
+                        start_mouse_y: event.position.y.as_f32(),
+                        start_offset_y: this.scroll_handle.offset().y.as_f32(),
+                        track_h,
+                        content_h: track_h + max_y,
+                        max_y,
+                    });
+                    cx.notify();
+                }));
+            sb = sb.child(div().h(px(spacer_h))).child(thumb);
+        }
+        if self.thumb_drag.is_some() {
+            let weak = cx.entity().downgrade();
+            let weak_up = weak.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, _phase, _window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(drag) = this.thumb_drag {
+                        let dy = event.position.y.as_f32() - drag.start_mouse_y;
+                        let scale = if drag.track_h > 0.0 {
+                            drag.content_h / drag.track_h
+                        } else {
+                            1.0
+                        };
+                        let new_y = (drag.start_offset_y - dy * scale).clamp(-drag.max_y, 0.0);
+                        this.scroll_handle.set_offset(point(px(0.0), px(new_y)));
+                        cx.notify();
+                    }
+                });
+            });
+            window.on_mouse_event(move |_event: &MouseUpEvent, _phase, _window, cx| {
+                let _ = weak_up.update(cx, |this, cx| {
+                    this.thumb_drag = None;
+                    cx.notify();
+                });
+            });
+        }
+        sb
+    }
 }
 
 impl Render for ProcessesView {
-    fn render(&mut self, _window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let theme = self.theme;
 
         // --- process list ---
         // min_h(0) is load-bearing: gpui's flex items default to `min_size: auto` (CSS
         // min-height:auto), so a flex_1 list would refuse to shrink below its ~200-row content
         // height — the container never overflows, scroll_max stays 0, and the wheel does nothing.
+        // Verified headlessly in tests/scroll_probe.rs.
         let mut list = div()
             .id("proc-list")
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
             .flex()
             .flex_col()
             .bg(rgb(theme.sheet));
@@ -278,10 +373,20 @@ impl Render for ProcessesView {
         // below the list's full height for the scroll container to overflow.
         let mut content = div().flex_1().min_h(px(0.)).flex().flex_col();
         if self.active_page == "Processes" {
+            let scrollbar = self.scrollbar(theme, window, cx);
             content = content
                 .child(widgets::column_header(theme))
                 .child(div().h(px(1.0)).bg(rgb(theme.line)))
-                .child(list);
+                .child(
+                    // Row wrapper: list and scrollbar share the same (shrunk) height — the
+                    // scrollbar's min_h(0) keeps the row from being pushed open by content.
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex()
+                        .child(list)
+                        .child(scrollbar),
+                );
         } else {
             let when = match self.active_page.as_str() {
                 "Performance" => "chunk 2.5",

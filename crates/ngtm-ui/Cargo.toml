@@ -11,3 +11,8 @@ gpui = { workspace = true }
 gpui_platform = { workspace = true }
 ngtm-core = { workspace = true }
 ngtm-platform = { workspace = true }
+
+[dev-dependencies]
+# test-support brings TestAppContext (headless window + input simulation) for the
+# scroll-verification tests. Dev-only: release builds never see it.
+gpui = { workspace = true, features = ["test-support"] }
