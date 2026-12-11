@@ -145,10 +145,12 @@ The tray icon is **drawn in code** — no .ico resource: charcoal rounded tile +
 line (the app's own brand tokens), 32px, pure pixel math (unit-tested) + GDI assembly. The
 main window's HWND comes from gpui's `HasWindowHandle` impl. R6 everywhere: a taken hotkey
 degrades to tray-only, icon failure means no tray icon, shell failure means no shell — the app
-never crashes over it. Honest v1 deltas: the tray icon can linger in the notification area
-until Explorer refreshes after a plain X-close (tray cleanup is quit-path-only in v1); the
-tooltip text is a constant; no single-instance guard yet (a second instance degrades to
-tray-only per R6).
+never crashes over it. **2.7c lifecycle polish:** the window title is set via `SetWindowTextW`
+from the window init (gpui's `WindowOptions` has no title field; one constant — `NGTM`); and
+X-close now retires the tray icon cleanly — gpui runs `on_app_quit` handlers before the process
+exits (verified: last-window-close → `cx.quit()` → observers), and the shutdown is
+bounded-blocking, so NIM_DELETE lands first (no ghost icon). Honest v1 deltas: the tooltip text
+is a constant; no single-instance guard yet (a second instance degrades to tray-only per R6).
 
 ## 4. Iconography
 

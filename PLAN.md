@@ -94,6 +94,11 @@ recorded here before moving on.
   live spawn/shutdown probe, foreign-process hotkey probe fails 1409 against the running app.
   Honest deltas: X-close leaves the tray icon until Explorer refresh; tooltip constant; no
   single-instance guard (second instance degrades tray-only). — lead
+- ✅ **2.7c** Window title + ghost-free tray retirement **LANDED** (`6dc348f`): title was
+  blank (gpui `WindowOptions` has no title field) — now `SetWindowTextW` from init (constant
+  `NGTM`, runtime-verified via MainWindowTitle); X-close retires the tray icon cleanly via
+  `on_app_quit` (gpui awaits quit handlers before exit; shutdown is bounded-blocking so
+  NIM_DELETE lands first). View holds the Subscription (gpui deregisters on drop).
 
 ## Phase 3 — Polish & release
 
