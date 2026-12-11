@@ -27,6 +27,13 @@ pub fn run() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // OS-enforced minimum (WM_GETMINMAXINFO): the window can't be dragged below a
+                // usable size. Render geometry is additionally panic-safe at any size
+                // (owner crash report 2026-12-11: tiny-window resize killed the app).
+                window_min_size: Some(size(
+                    px(tokens::window::MIN_W),
+                    px(tokens::window::MIN_H),
+                )),
                 ..Default::default()
             },
             |window, cx| {

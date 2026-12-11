@@ -651,7 +651,11 @@ impl ProcessesView {
         let max_y = self.scroll_handle.max_offset().y.as_f32();
         if track_h > 0.0 && max_y > 0.0 {
             let content_h = track_h + max_y.abs();
-            let thumb_h = (track_h * track_h / content_h).clamp(SB_MIN_THUMB, track_h);
+            // clamp() panics when min > max — a window shrunk below SB_MIN_THUMB would
+            // otherwise crash the render (owner report 2026-12-11). Cap the floor at the
+            // track so min <= max at every size.
+            let min_thumb = SB_MIN_THUMB.min(track_h);
+            let thumb_h = (track_h * track_h / content_h).clamp(min_thumb, track_h);
             let progress = ((-self.scroll_handle.offset().y.as_f32()) / max_y.abs()).clamp(0.0, 1.0);
             let spacer_h = progress * (track_h - thumb_h);
             let thumb = div()
@@ -688,8 +692,9 @@ impl ProcessesView {
         viewport_w: f32,
     ) -> gpui::Div {
         let mut sb = div().w(px(viewport_w)).h(px(SB_W)).flex().bg(rgb(theme.wash));
-        let thumb_w =
-            (viewport_w * viewport_w / (viewport_w + overflow_x)).clamp(SB_MIN_THUMB, viewport_w);
+        // Same min <= max guard as the vertical thumb (tiny-window crash, owner 2026-12-11).
+        let min_thumb = SB_MIN_THUMB.min(viewport_w.max(0.0));
+        let thumb_w = (viewport_w * viewport_w / (viewport_w + overflow_x)).clamp(min_thumb, viewport_w.max(0.0));
         let progress = (self.scroll_x / overflow_x).clamp(0.0, 1.0);
         let spacer_w = progress * (viewport_w - thumb_w);
         let thumb = div()
@@ -1235,7 +1240,11 @@ impl Render for ProcessesView {
                         // Uniform: every strip resizes the column to its left; columns right
                         // of it shift over (they're pulled along with the boundary).
                         let dx = event.position.x.as_f32() - drag.start_x;
-                        let max_w = this.max_col_w(drag.handle, viewport_w);
+                        // max_w can drop below MIN_COL_W on a tiny viewport — floor it so the
+                        // clamp never sees min > max (same crash class as the scrollbar thumbs).
+                        let max_w = this
+                            .max_col_w(drag.handle, viewport_w)
+                            .max(MIN_COL_W[drag.handle]);
                         this.col_w[drag.handle] =
                             (drag.start_w + dx).clamp(MIN_COL_W[drag.handle], max_w);
                         cx.notify();
@@ -2021,6 +2030,17 @@ mod hover_repaint_tests {
             after > before,
             "wheel scroll did not repaint (control path regressed)"
         );
+    }
+
+    /// Owner report 2026-12-11: shrinking the window too far on EITHER axis crashed the app.
+    /// Reproduce headlessly: resize to extremes and force a full render at each size.
+    #[test]
+    fn resize_to_tiny_does_not_crash() {
+        let (_app, mut win) = open_view();
+        for (w, h) in [(300.0f32, 200.0f32), (100.0, 400.0), (400.0, 100.0), (60.0, 60.0)] {
+            win.simulate_resize(gpui::size(px(w), px(h)));
+            win.draw();
+        }
     }
 
     /// gpui 0.3 contract test: hover invalidation only works for id-bearing elements — an
