@@ -2,6 +2,16 @@
 
 ## Current state (2026-12-11)
 
+- **FINAL SWEEP DONE (owner ask 21:30 UTC: "last opportunities ... be creative").** Verdict: the
+  pipeline is at the floor of this design — nothing left above 0.1 ms except one optional lever.
+  Findings in docs/telemetry-perf-review.md ("Final sweep" section): **S1** cross-tick handle
+  cache for IO counters (~0.22 ms / 13%; probes proved zombie-safety + pid-reuse exactness;
+  recommendation SKIP unless the owner wants the last 13% — handle-lifecycle complexity vs a
+  2x-under-target tick); **S2** name-decode skip on cache hit (~0.02-0.04 ms, needs Arc<str>
+  ripple — skip); **S3** NT headroom shrink (~0.01 ms — skip). Everything else measured
+  negligible (prev clone 0.008, EnumWindows 0.02, grouping 0.032, UI maps trivial, icons
+  already worker-threaded). Awaiting owner steer on S1.
+
 - **PERF CHUNKS P1+P2+P3 ALL LANDED (owner "go" 20:54 UTC).** Tick p50 **2.76 → 1.22 ms
   (−56%)**, p99 3.24 → ~1.65 ms (213 procs; review projected ~1.6 — beat it). Suite 221/0/7.
   - **P1** `3fa4b43`: friendly-name cache keyed (pid, create_time); `ProcCounters.create_time`;

@@ -123,3 +123,67 @@ improves on top of the already-passing benchmark.
 Re-benchmark protocol after each chunk: `--bench 200` (tick p50/p99) + telprof stage numbers +
 the 3.4 cold-start bench for the footprint/idle-CPU story. Keep `--bench` target ≤3 ms as the
 guard; P1–P3 should land ~1.6 ms.
+
+## Implementation results (2026-12-11 evening)
+
+All three recommended chunks landed, plus P4/P5 on owner direction ("go" 20:54 UTC,
+"do p4" 21:15 UTC, "p5 - keep it fast" 21:20 UTC):
+
+| Chunk | Commit | Change | Measured |
+|---|---|---|---|
+| P1 | `3fa4b43` | friendly-name cache keyed (pid, create_time) | snapshot 2.90 -> 1.44 ms |
+| P2 | `33b9739` | private usage -> Details on-demand handle | -> 1.22 ms |
+| P3 | `29f70b1` | core sorts -> sort_by_cached_key | M5 0.106 -> 0.031 ms |
+| P4 | `ace3ec9` | NT buffer warm-start from ret_len + headroom | p99 ~1.65 -> ~1.49 ms |
+| P5 | `57e9eb2` | net parity: GetIfTable2 every 2nd tick, exact-interval rates | sampler tick 1.82 -> 1.60 ms |
+
+Net effect: `--bench` tick p50 2.76 -> 1.19 ms (-57%), p99 3.24 -> ~1.25 ms; sampler
+thread ~1.6 ms/tick at 1 Hz. Suite grew 220 -> 224 (0 failed throughout).
+
+## Final sweep (owner ask 21:30 UTC: "last opportunities ... be creative")
+
+Re-profiled post-P5 with two new probes (telprof M10/Z). Verdict: the pipeline is at
+the floor of this design. One measurable lever remains; everything else is <0.05 ms.
+
+### S1 - cross-tick handle cache for IO counters: ~0.22 ms (13% of tick) - OPTIONAL
+
+The per-tick IO core (open + GetProcessIoCounters + close x ~210) costs 0.384 ms;
+the open/close syscall pair alone is 0.178 ms (M10a) - the query itself is only
+0.167 ms on pre-held handles (M10b). Caching handles across ticks would save the
+pair: payoff 0.216 ms (M4d - M10b).
+
+Safety probes (both decisive):
+- Zombie check: a child exited while NGTM held its handle does NOT reappear in the
+  NT table (no table pollution), and its IO counters still read through the handle.
+- Pid reuse: holding a handle keeps the process object alive, so the kernel cannot
+  reassign that pid while cached - a (pid -> handle) cache is exact by construction.
+  Prune on tick exit (pid gone -> CloseHandle); R6 fallback to per-tick opens if the
+  cache lock fails.
+
+Cost: moderate complexity in windows.rs (handle lifecycle, prune, tests). Given the
+tick is ~1.6 ms against a 3 ms target and the owner's footprint/leak sensitivity
+(held handles = retained process objects), recommendation: SKIP unless the last 13%
+matters more than the added lifecycle surface.
+
+### S2 - skip name decode on (pid, create_time) cache hit: ~0.02-0.04 ms - SKIP
+
+The NT decode allocates a name String per process per tick (~210 from_utf16_lossy +
+allocs). A cache hit could reuse the cached name, but the clone still allocates;
+true savings need Arc<str>/interning - a core-type ripple for pennies.
+
+### S3 - NT headroom 256 -> 64 KiB: ~0.01 ms - SKIP
+
+The warm-start buffer zeroes ~need+256 KiB per tick; shrinking the headroom saves
+~0.01 ms and raises mismatch-probe frequency. Not worth the trade.
+
+### Measured negligible / already settled
+
+- Sampler prev Vec clone: 0.008 ms. EnumWindows: 0.02 ms. group_processes: 0.032 ms
+  (post-P3). Friendly-cache-hit clone: ~0.01 ms. UI apply_frame's three 210-entry
+  HashMaps per frame: trivial at 1 Hz; UI thread cost is dominated by on-demand
+  rendering, not sampling. Icons already run on a dedicated background worker
+  (no main-thread FS cost). history_snapshot: 120 small structs, trivial.
+
+Remaining tick anatomy (~1.6-1.7 ms): NT query+decode ~0.7, IO core ~0.38,
+friendly-cache hits ~0.05, EnumWindows ~0.02, system core ~0.02, net amortized
+~0.27. Nothing left above 0.1 ms except the S1 lever.
