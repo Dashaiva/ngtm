@@ -2,6 +2,27 @@
 
 ## Current state (2026-12-11)
 
+- **3.5 grouping parity + utilization heat gradient (owner spec 2026-12-11 20:34 UTC, TM
+  screenshot reference) CODE COMPLETE — pending owner visual pass.** What landed: (1) child rows
+  visibly indented — INDENT_STEP 16→24, formula (depth-1)→depth, so depth-1 members sit one step
+  right of the root (previously they aligned with it); (2) whole-group hover wash — hovering any
+  row of an app group washes root + members in `theme.wash` via `row_group` (pid→root, rebuilt
+  each frame) + `hover_group` state; rows, section headers and column headers set-or-clear it on
+  `on_mouse_move` (notify only on change); (3) TM-style two-line header strip — HDR_STRIP_H 40 px
+  (was CTRL_XS 24), heat-tinted totals above labels: CPU/Mem = % of machine totals (from
+  `frame.delta` + `frame.sys`), Disk = absolute MiB/s on DISK_FULL_SCALE=100 (machine disk
+  capacity isn't sampled — documented deviation from "% of total"); (4) per-row gradient on
+  CPU/Mem/Disk values via `tokens::util_color` (anchors: 0-5% idle tone = theme.text_secondary —
+  the owner's "black", per-theme for legibility; 25% green 0x3FB950; 50% orange 0xD29922;
+  100%+ red 0xF85149; linear blends fill the open 25-50 range). **Gotchas:** gpui 0.3
+  `InteractiveElement::on_mouse_move` takes `mut self` and returns Self (fluent, by-value) —
+  statement-form calls on Stateful<Div> MOVE the element; always `x = x.on_mouse_move(...)`. The
+  header strip 24→40 px shifted list top 73→89 — test geometry constants updated (ROOT_Y
+  115→131, APPS_HDR_Y 86→102, BG_HDR_Y 144→160; HDR_Y=60 still inside [48,88)). Suite **220/0/7**
+  (+6 tests: row_group map, header totals, indent, row util scales, ramp anchors, whole-group
+  hover). Release build delivered: live instance pid 2280 (schtasks, WS 72.1 MB, 70 threads,
+  responding). Visual verification is the owner's pass (no desktop node here).
+
 - **3.4 benchmark round 1 (owner engaged 20:02 UTC "do it"; run complete 20:23 UTC) DONE —
   methodology agreed, measured, reported.** Protocol: 5 cold-start rounds, alternating launch
   order, kill-verified before each launch; metrics = window-ready time, footprint

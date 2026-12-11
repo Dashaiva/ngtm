@@ -208,6 +208,18 @@ pub struct ProcessesView {
     /// Per-pid CPU% from the latest frame (built in `apply_frame` for the row CPU column;
     /// retained so the Users page can aggregate per session without a second delta pass).
     last_cpu_map: HashMap<u32, f64>,
+    /// pid → app-group root pid (3.5 grouping parity, owner spec 2026-12-11): drives the
+    /// whole-group hover wash — hovering any row highlights its root + every member.
+    row_group: HashMap<u32, u32>,
+    /// App group currently under the cursor (root pid), for the whole-group hover wash.
+    hover_group: Option<u32>,
+    /// Physical memory total in MiB (latest frame) — denominator for the Mem heat gradient.
+    mem_total_mib: f64,
+    /// Header totals (3.5): machine CPU %, memory used %, disk MiB/s — rendered as the
+    /// TM-style two-line header values, heat-tinted by [`tokens::util_color`].
+    hdr_cpu_pct: f64,
+    hdr_mem_pct: f64,
+    hdr_disk_mbps: f64,
     /// Users page (2.7a): activation-time snapshot (sessions + one-shot pid→session map).
     users: Option<Vec<UserRow>>,
     /// Natural (enumeration) order of the Users snapshot (2.9).
@@ -273,7 +285,18 @@ const COL_GAP: f32 = 7.0;
 const LEFT_PAD: f32 = 12.0;
 const CARET_W: f32 = 20.0;
 const RIGHT_PAD: f32 = 12.0;
-const INDENT_STEP: f32 = 16.0;
+/// Per-depth indent for app-member rows (owner ask 2026-12-11: children visibly indented
+/// under their root, Task-Manager style — depth 1 sits INDENT_STEP right of the root icon,
+/// depth 2 twice that).
+const INDENT_STEP: f32 = 24.0;
+/// Column-header strip height (owner spec 2026-12-11: TM-style two-line header — the
+/// utilization total above, the label below). 40px fits a BODY value + CAPTION label.
+const HDR_STRIP_H: f32 = 40.0;
+/// Disk gradient reference (MiB/s): the machine-wide disk *capacity* isn't sampled, so the
+/// Disk column maps absolute throughput onto the heat ramp with this full-scale reference
+/// instead of a share-of-total (100 MiB/s sustained reads red). Owner spec 2026-12-11 asked
+/// for % of total utilization; CPU and Mem use true machine totals.
+const DISK_FULL_SCALE: f64 = 100.0;
 /// App identity icon slot inside the name cell (chunk 2.4c): a fixed reserved footprint so
 /// names never shift when the icon worker delivers — or definitively finds nothing.
 const ICON_SIZE: f32 = 16.0;
@@ -549,7 +572,7 @@ fn col_content(row: &Row, idx: usize, has_icon: bool) -> (String, f32, f32) {
         0 => {
             let label = row_label(row, has_icon);
             let indent = if row.kind == RowKind::AppMember {
-                (row.depth.saturating_sub(1) as f32) * INDENT_STEP
+                (row.depth as f32) * INDENT_STEP
             } else {
                 0.0
             };
@@ -756,6 +779,12 @@ impl ProcessesView {
             svchost_map: None,
             details: None,
             last_cpu_map: HashMap::new(),
+        row_group: HashMap::new(),
+        hover_group: None,
+        mem_total_mib: 0.0,
+        hdr_cpu_pct: 0.0,
+        hdr_mem_pct: 0.0,
+        hdr_disk_mbps: 0.0,
             users: None,
             users_natural: Vec::new(),
             users_cols: users_page::initial_cols(),
@@ -778,6 +807,39 @@ impl ProcessesView {
             self.ensure_svchost_map();
         }
         let g = group_processes(&frame.procs);
+
+        // 3.5 grouping parity (owner spec 2026-12-11): pid → group-root map for the
+        // whole-group hover wash, plus the system totals behind the heat gradient.
+        self.row_group.clear();
+        for group in &g.apps {
+            let root_pid = group.root.pid;
+            self.row_group.insert(root_pid, root_pid);
+            for m in &group.members {
+                self.row_group.insert(m.proc.pid, root_pid);
+            }
+        }
+        self.mem_total_mib = if frame.sys.mem_total_bytes > 0 {
+            frame.sys.mem_total_bytes as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        };
+        let (mt, ma) = (frame.sys.mem_total_bytes, frame.sys.mem_avail_bytes);
+        self.hdr_mem_pct = if mt > 0 {
+            (mt.saturating_sub(ma)) as f64 / mt as f64 * 100.0
+        } else {
+            0.0
+        };
+        match &frame.delta {
+            Some(d) => {
+                self.hdr_cpu_pct = d.cpu_pct;
+                self.hdr_disk_mbps = d.disk_mbps;
+            }
+            None => {
+                // First frame: no interval delta yet — neutral totals until the next tick.
+                self.hdr_cpu_pct = 0.0;
+                self.hdr_disk_mbps = 0.0;
+            }
+        }
 
         // CPU% against the previous frame (pid-matched; first frame shows 0). Computed once
         // per pid — sorting and row building share the map.
@@ -1524,6 +1586,13 @@ impl ProcessesView {
                     cx.notify();
                 }),
             )
+            // 3.5: moving onto a section header clears the whole-group hover wash (gpui 0.3
+            // has no Div-level mouse-leave; rows and headers all drive the shared state).
+            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
+                if this.hover_group.take().is_some() {
+                    cx.notify();
+                }
+            }))
     }
 
     /// Widest column `idx` may grow to: the viewport minus fixed chrome (pads, caret zone,
@@ -1613,8 +1682,19 @@ impl ProcessesView {
     }
 
     /// Sortable/resizable column header row (design-language.md §5). Fixed-width cells with
-    /// 3px boundary strips; the whole strip shifts with `scroll_x` and clips at the viewport.
+    /// boundary strips; the whole strip shifts with `scroll_x` and clips at the viewport.
+    /// 3.5 (owner spec 2026-12-11): TM-style two-line header — the utilization total above
+    /// the label, heat-tinted by the same ramp as the rows. CPU/Mem are % of machine totals;
+    /// Disk is absolute MiB/s on the documented [`DISK_FULL_SCALE`] reference.
     fn column_headers(&self, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let cpu_val = format!("{:.0}%", self.hdr_cpu_pct);
+        let mem_val = format!("{:.0}%", self.hdr_mem_pct);
+        let disk_val = if self.hdr_disk_mbps >= 100.0 {
+            format!("{:.0} MB/s", self.hdr_disk_mbps)
+        } else {
+            format!("{:.1} MB/s", self.hdr_disk_mbps)
+        };
         let mut inner = div()
             .flex()
             .items_center()
@@ -1622,27 +1702,50 @@ impl ProcessesView {
             .ml(px(-self.scroll_x));
         inner = inner.child(div().w(px(LEFT_PAD)).flex_shrink_0());
         inner = inner.child(div().w(px(CARET_W)).flex_shrink_0()); // aligns under the row caret zone
-        inner = inner.child(self.header_cell("Name", self.col_w[0], SortColumn::Name, cx));
+        inner = inner.child(self.header_cell("Name", self.col_w[0], SortColumn::Name, None, cx));
         inner = inner.child(self.col_handle(0, cx));
-        inner = inner.child(self.header_cell("PID", self.col_w[1], SortColumn::Pid, cx));
+        inner = inner.child(self.header_cell("PID", self.col_w[1], SortColumn::Pid, None, cx));
         inner = inner.child(self.col_handle(1, cx));
-        inner = inner.child(self.header_cell("CPU", self.col_w[2], SortColumn::Cpu, cx));
+        inner = inner.child(self.header_cell(
+            "CPU",
+            self.col_w[2],
+            SortColumn::Cpu,
+            Some((cpu_val, tokens::util_color(&theme, self.hdr_cpu_pct))),
+            cx,
+        ));
         inner = inner.child(self.col_handle(2, cx));
-        inner = inner.child(self.header_cell("Mem", self.col_w[3], SortColumn::Mem, cx));
+        inner = inner.child(self.header_cell(
+            "Mem",
+            self.col_w[3],
+            SortColumn::Mem,
+            Some((mem_val, tokens::util_color(&theme, self.hdr_mem_pct))),
+            cx,
+        ));
         inner = inner.child(self.col_handle(3, cx));
-        inner = inner.child(self.header_cell("Disk", self.col_w[4], SortColumn::Disk, cx));
+        inner = inner.child(self.header_cell(
+            "Disk",
+            self.col_w[4],
+            SortColumn::Disk,
+            Some((
+                disk_val,
+                tokens::util_color(&theme, self.hdr_disk_mbps / DISK_FULL_SCALE * 100.0),
+            )),
+            cx,
+        ));
         inner = inner.child(self.col_handle(4, cx));
         inner = inner.child(div().w(px(RIGHT_PAD)).flex_shrink_0());
         div().w_full().overflow_hidden().flex().child(inner)
     }
 
-    /// One header cell: label + sort caret when active; clicking cycles the sort
-    /// (up → down → default).
+    /// One header cell: TM-style two-line layout (owner spec 2026-12-11) — the heat-tinted
+    /// utilization total above the label for numeric columns, label alone otherwise; the
+    /// sort caret follows the label. Clicking cycles the sort (up → down → default).
     fn header_cell(
         &self,
         label: &str,
         w: f32,
         col: SortColumn,
+        value: Option<(String, tokens::Color)>,
         cx: &mut gpui::Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = self.theme;
@@ -1655,28 +1758,45 @@ impl ProcessesView {
             Some(_) => " ▲",
             None => "",
         };
+        let label_color = if active.is_some() {
+            theme.text_secondary
+        } else {
+            theme.text_tertiary
+        };
         let mut cell = div()
             .id(("col-header", col as usize))
             .w(px(w))
             .flex_shrink_0()
-            .h(px(tokens::heights::CTRL_XS))
+            .h(px(HDR_STRIP_H))
             .flex()
-            .items_center()
+            .flex_col()
+            .items_end()
+            .justify_center()
             .cursor_pointer()
             .text_size(px(tokens::type_scale::CAPTION))
-            .text_color(rgb(if active.is_some() {
-                theme.text_secondary
-            } else {
-                theme.text_tertiary
-            }))
-            .hover(|d| d.bg(rgb(theme.wash)))
-            .child(format!("{label}{caret}"));
-        cell = cell.text_right();
-        cell.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+            .text_color(rgb(label_color))
+            .hover(|d| d.bg(rgb(theme.wash)));
+        if let Some((vtext, vcolor)) = value {
+            cell = cell.child(
+                div()
+                    .text_size(px(tokens::type_scale::BODY))
+                    .text_color(rgb(vcolor))
+                    .child(vtext),
+            );
+        }
+        cell = cell.child(div().child(format!("{label}{caret}")));
+        // 3.5: moving onto the header strip clears the whole-group hover wash.
+        cell = cell.on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
+            if this.hover_group.take().is_some() {
+                cx.notify();
+            }
+        }));
+        cell = cell.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
             this.sort = toggle_sort(this.sort, col);
             this.resort_rows();
             cx.notify();
-        }))
+        }));
+        cell
     }
 
     /// 3px column-boundary drag strip (cursor: col-resize). Dragging a strip resizes the
@@ -1688,7 +1808,7 @@ impl ProcessesView {
         div()
             .w(px(COL_GAP))
             .flex_shrink_0()
-            .h(px(tokens::heights::CTRL_XS))
+            .h(px(HDR_STRIP_H))
             .cursor_col_resize()
             .on_mouse_down(
                 MouseButton::Left,
@@ -1820,6 +1940,21 @@ impl ProcessesView {
         sb
     }
 
+    /// Per-column utilization percentages (0-100; the ramp clamps) driving the row heat
+    /// gradient (owner spec 2026-12-11). CPU is already normalized to machine capacity by
+    /// the core `cpu_pct`; Mem is the process share of the physical total; Disk has no
+    /// machine-capacity counter, so it maps onto the documented absolute [`DISK_FULL_SCALE`].
+    fn row_util_pcts(&self, row: &Row) -> (f64, f64, f64) {
+        let cpu = row.cpu.max(0.0);
+        let mem = if self.mem_total_mib > 0.0 {
+            row.mem_mib / self.mem_total_mib * 100.0
+        } else {
+            0.0
+        };
+        let disk = row.disk / DISK_FULL_SCALE * 100.0;
+        (cpu, mem, disk)
+    }
+
     /// One process row: full-width wash background (hover/selection spans the whole list, as
     /// the owner expects) with the fixed-width column strip inside, shifted by `scroll_x`.
     /// Horizontal overflow is clipped by the list's own scroll mask (gpui wraps descendants
@@ -1836,13 +1971,19 @@ impl ProcessesView {
         let caret = row.kind == RowKind::AppRoot && row.count > 1;
         let expanded = self.expanded.contains(&pid);
         let indent_extra = if row.kind == RowKind::AppMember {
-            (row.depth.saturating_sub(1) as f32) * INDENT_STEP
+            (row.depth as f32) * INDENT_STEP
         } else {
             0.0
         };
 
         // `.id(("row", pid))`: hover invalidation requires element state, which gpui 0.3 only
         // creates for id-bearing elements; pid keeps sibling row ids distinct.
+        // 3.5 grouping parity (owner spec 2026-12-11): hovering ANY row of an app group
+        // washes the whole group (root + members) in the hover shade. gpui 0.3 `.hover()`
+        // only styles the hovered element, so the cursor's group is tracked in state and
+        // every member row renders the wash from it.
+        let group = self.row_group.get(&pid).copied();
+        let group_hl = group.is_some() && self.hover_group == group;
         let mut outer = div()
             .id(("row", pid))
             .w_full()
@@ -1854,8 +1995,22 @@ impl ProcessesView {
             .hover(|d| d.bg(rgb(theme.wash)));
         if selected {
             outer = outer.bg(rgb(theme.accent_wash));
+        } else if group_hl {
+            outer = outer.bg(rgb(theme.wash));
         }
+        // Moving along rows re-targets the group (None for background rows / headers clears
+        // it). Notify only on change — the listener fires on every pixel of movement.
+        outer = outer.on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+            let target = this.row_group.get(&pid).copied();
+            if this.hover_group != target {
+                this.hover_group = target;
+                cx.notify();
+            }
+        }));
 
+        // 3.5 heat gradient (owner spec 2026-12-11): per-column utilization tints the row's
+        // numeric values — CPU/Mem as % of machine totals, Disk on the absolute scale.
+        let (u_cpu, u_mem, u_disk) = self.row_util_pcts(row);
         let mut inner = div()
             .flex()
             .items_center()
@@ -1955,7 +2110,7 @@ impl ProcessesView {
                 .flex_shrink_0()
                 .text_right()
                 .text_size(px(tokens::type_scale::SECONDARY))
-                .text_color(rgb(theme.text))
+                .text_color(rgb(tokens::util_color(&theme, u_cpu)))
                 .child(format!("{:.1}%", row.cpu)),
         );
         inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
@@ -1965,7 +2120,7 @@ impl ProcessesView {
                 .flex_shrink_0()
                 .text_right()
                 .text_size(px(tokens::type_scale::SECONDARY))
-                .text_color(rgb(theme.text))
+                .text_color(rgb(tokens::util_color(&theme, u_mem)))
                 .child(fmt_mem(row.mem_mib)),
         );
         inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
@@ -1975,7 +2130,7 @@ impl ProcessesView {
                 .flex_shrink_0()
                 .text_right()
                 .text_size(px(tokens::type_scale::SECONDARY))
-                .text_color(rgb(theme.text))
+                .text_color(rgb(tokens::util_color(&theme, u_disk)))
                 .child(fmt_disk(row.disk)),
         );
         inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
@@ -4102,7 +4257,7 @@ mod run_dialog_tests {
 /// [200, 888] (688 px; 12 px vertical scrollbar). Name initializes to viewport − fixed
 /// columns − chrome = 688 − 367 = 321 (chrome 79 = pads+caret+5 gaps; fixed columns
 /// 64+64+80+80 = 288 — the Disk column carries the "MB/s" unit, owner ask 2026-12-11).
-/// Header row y [48, 72] (top bar 48 + CTRL_XS 24). At scroll_x = 0: Name [232, 553] |
+/// Header row y [48, 88] (top bar 48 + HDR_STRIP_H 40). At scroll_x = 0: Name [232, 553] |
 /// h0 [553, 560] | PID [560, 624] | h1 [624, 631] | CPU [631, 695] | h2 [695, 702] |
 /// Mem [702, 782] | h3 [782, 789] | Disk [789, 869] | h4 [869, 876].
 #[cfg(test)]
@@ -4252,7 +4407,7 @@ mod column_tests {
     fn horizontal_thumb_drags_scroll_x() {
         let (_app, mut win) = open_view();
         // Widen PID by 100 → overflow of 100px → horizontal scrollbar appears below the
-        // list. List area: [73, 562] (600 − topbar 48 − header 24 − line 1 − hsb 12 −
+        // list. List area: [89, 562] (600 - topbar 48 - header 40 - line 1 - hsb 12 -
         // status 26); the hsb row is [562, 574].
         win.simulate_mouse_down(point(px(H1_X), px(HDR_Y)), MouseButton::Left);
         win.simulate_mouse_move(point(px(H1_X + 100.0), px(HDR_Y)));
@@ -4705,11 +4860,11 @@ mod autofit_tests {
     }
 
     /// The member indent must be included in the Name auto-fit width (a depth-2 member sits
-    /// INDENT_STEP right, so its label needs that much extra room).
+    /// 2×INDENT_STEP right, so its label needs that much extra room).
     #[test]
     fn auto_fit_width_includes_member_indent() {
         let (_app, mut win) = open_view();
-        // root.exe (root) -> mid.exe (depth 1) -> grandchild.exe (depth 2, indent 16).
+        // root.exe (root) -> mid.exe (depth 1, indent 24) -> grandchild.exe (depth 2, indent 48).
         win.update(|v, _, cx| {
             v.apply_frame(synthetic_frame(vec![
                 sproc(100, 1, "root.exe", true),
@@ -4720,9 +4875,10 @@ mod autofit_tests {
         });
         let fake = |text: &str, _size: f32| (text.len() as f32) * 10.0;
         let name_w = win.update(|v, _, _| v.auto_fit_width(0, &fake));
-        // "grandchild.exe" (14 chars) at depth 2: 140 + indent 16 + icon slot + buffer = 182
-        // (beats root "root.exe (3)" at 136 and mid.exe at 96, and clears the 120 min).
-        let expected = 14.0 * 10.0 + INDENT_STEP + ICON_SIZE + ICON_GAP + AUTOFIT_BUFFER;
+        // "grandchild.exe" (14 chars) at depth 2: 140 + 2×24 indent + icon slot + buffer = 214
+        // (beats root "root.exe (3)" and mid.exe, and clears the 120 min).
+        let expected =
+            14.0 * 10.0 + 2.0 * INDENT_STEP + ICON_SIZE + ICON_GAP + AUTOFIT_BUFFER;
         assert_eq!(name_w, expected, "indent must widen the auto-fit");
     }
 
@@ -4879,9 +5035,9 @@ mod grouping_tests {
     use super::test_harness::{open_view, sproc, sproc_friendly, synthetic_frame};
     use super::*;
 
-    // Geometry: list top = 73 (top bar 48 + header 24 + line 1). Apps header (COMPACT 26)
-    // occupies [73, 99]; the first root row [99, 131]. Caret zone x [212, 232].
-    const ROOT_Y: f32 = 115.0;
+    // Geometry: list top = 89 (top bar 48 + header strip 40 + line 1). Apps header (26)
+    // occupies [89, 115]; the first root row [115, 147]. Caret zone x [212, 232].
+    const ROOT_Y: f32 = 131.0;
     const CARET_X: f32 = 222.0;
 
     fn apply_fixture(win: &mut gpui::TestAppWindow<ProcessesView>) {
@@ -4973,10 +5129,10 @@ mod grouping_tests {
             ]));
             cx.notify();
         });
-        // Layout (list top 73): Apps hdr [73,99] · shell root [99,131] · Bg hdr [131,157] ·
-        // bg proc [157,189].
-        const APPS_HDR_Y: f32 = 86.0;
-        const BG_HDR_Y: f32 = 144.0;
+        // Layout (list top 89): Apps hdr [89,115] · shell root [115,147] · Bg hdr [147,173] ·
+        // bg proc [173,205].
+        const APPS_HDR_Y: f32 = 102.0;
+        const BG_HDR_Y: f32 = 160.0;
 
         // Baseline: both headers + root + background proc.
         assert_eq!(
@@ -6524,5 +6680,162 @@ mod tab_column_tests {
             (off + 200.0).abs() < 0.5,
             "processes thumb drag: {off} (expected -200, clamped at max_off)"
         );
+    }
+}
+
+/// 3.5 grouping-parity + heat-gradient tests (owner spec 2026-12-11): pid→group map, header
+/// totals, member indentation, per-column utilization scales, the heat ramp anchors, and the
+/// whole-group hover wash — synthetic frames and simulated input only (never live-process reads).
+#[cfg(test)]
+mod group_gradient_tests {
+    use super::test_harness::{open_view, sproc};
+    use super::*;
+    use ngtm_core::{HistorySample, SystemCounters};
+
+    const MEM_TOTAL: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
+    const MEM_AVAIL: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB available → 75% used
+
+    /// Deterministic fixture: visible root `alpha.exe` (pid 10) with one child `beta.exe`
+    /// (pid 11) and a background process `gamma.exe` (pid 12, no visible ancestor).
+    fn fixture() -> SampleFrame {
+        SampleFrame {
+            at: std::time::Instant::now(),
+            wall_ns: 1_000_000_000,
+            procs: vec![
+                sproc(10, 0, "alpha.exe", true),
+                sproc(11, 10, "beta.exe", false),
+                sproc(12, 0, "gamma.exe", false),
+            ],
+            sys: SystemCounters {
+                mem_total_bytes: MEM_TOTAL,
+                mem_avail_bytes: MEM_AVAIL,
+                ..Default::default()
+            },
+            delta: Some(HistorySample {
+                cpu_pct: 42.0,
+                mem_used_bytes: MEM_TOTAL - MEM_AVAIL,
+                mem_total_bytes: MEM_TOTAL,
+                disk_mbps: 25.0,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn row_group_maps_members_to_the_root() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| v.apply_frame(fixture()));
+        let map = win.read(|v, _| v.row_group.clone());
+        assert_eq!(map.get(&10), Some(&10), "root maps to itself");
+        assert_eq!(map.get(&11), Some(&10), "child maps to its root");
+        assert!(map.get(&12).is_none(), "background procs carry no group");
+    }
+
+    #[test]
+    fn header_totals_come_from_the_frame() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| v.apply_frame(fixture()));
+        let (cpu, mem, disk, total) = win.read(|v, _| {
+            (v.hdr_cpu_pct, v.hdr_mem_pct, v.hdr_disk_mbps, v.mem_total_mib)
+        });
+        assert!((cpu - 42.0).abs() < 0.01, "cpu total, got {cpu}");
+        assert!((mem - 75.0).abs() < 0.01, "used/total = 12/16 GiB = 75%, got {mem}");
+        assert!((disk - 25.0).abs() < 0.01, "disk total, got {disk}");
+        assert!((total - 16384.0).abs() < 0.01, "mem total MiB, got {total}");
+    }
+
+    #[test]
+    fn members_indent_one_step_per_depth() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| v.apply_frame(fixture()));
+        // beta.exe (pid 11) is a depth-1 member: exactly one INDENT_STEP under the root.
+        let indent = win.read(|v, _| {
+            let row = v.rows.iter().find(|r| r.pid == 11).expect("child row present");
+            col_content(row, 0, false).2
+        });
+        assert!((indent - INDENT_STEP).abs() < 0.01, "depth-1 indent = {indent}");
+    }
+
+    #[test]
+    fn row_util_pcts_scale_per_column() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| v.apply_frame(fixture()));
+        // Drive known values through the background row (pid 12 — a plain Proc row, so its
+        // mem is the raw 100 MiB, not a group aggregate), then check each column's scale.
+        win.update(|v, _, _| {
+            for r in v.rows.iter_mut() {
+                if r.pid == 12 {
+                    r.cpu = 60.0;
+                    r.disk = 50.0; // half of the DISK_FULL_SCALE reference
+                }
+            }
+        });
+        let pcts = win.read(|v, _| {
+            let row = v.rows.iter().find(|r| r.pid == 12).expect("bg row present");
+            v.row_util_pcts(row)
+        });
+        assert!((pcts.0 - 60.0).abs() < 0.01, "cpu passes through, got {}", pcts.0);
+        // sproc working set = 100 MiB of a 16 GiB total.
+        assert!(
+            (pcts.1 - 100.0 / 16384.0 * 100.0).abs() < 0.001,
+            "mem share of total, got {}",
+            pcts.1
+        );
+        assert!((pcts.2 - 50.0).abs() < 0.01, "disk = mbps / full-scale * 100");
+    }
+
+    #[test]
+    fn util_color_hits_the_spec_anchors() {
+        const GREEN: u32 = 0x3FB950;
+        const ORANGE: u32 = 0xD29922;
+        const RED: u32 = 0xF85149;
+        let t = Theme::dark();
+        let idle = t.text_secondary;
+        assert_eq!(tokens::util_color(&t, 0.0), idle, "0% reads idle");
+        assert_eq!(tokens::util_color(&t, 5.0), idle, "5% still idle");
+        assert_eq!(tokens::util_color(&t, 25.0), GREEN, "25% = green");
+        assert_eq!(tokens::util_color(&t, 50.0), ORANGE, "50% = orange");
+        assert_eq!(tokens::util_color(&t, 100.0), RED, "100% = red");
+        assert_eq!(tokens::util_color(&t, 250.0), RED, "clamped past 100");
+        // Mid-blends: halfway between anchors (the open 25-50 range blends green→orange).
+        assert_eq!(tokens::util_color(&t, 15.0), tokens::mix(idle, GREEN, 0.5));
+        assert_eq!(tokens::util_color(&t, 37.5), tokens::mix(GREEN, ORANGE, 0.5));
+        assert_eq!(tokens::util_color(&t, 75.0), tokens::mix(ORANGE, RED, 0.5));
+    }
+
+    /// Whole-group hover wash (owner spec 2026-12-11): the cursor's app group is tracked in
+    /// state so every member row can render the hover shade. Geometry (Base density: row 32,
+    /// section header 26): list top 89 (topbar 48 + header strip 40 + line 1); AppsHeader
+    /// [89, 115), AppRoot [115, 147), AppMember [147, 179), BackgroundHeader [179, 205),
+    /// Proc [205, 237).
+    #[test]
+    fn hover_follows_the_whole_app_group() {
+        let (_app, mut win) = open_view();
+        // Freeze the sampler: no real frame may interleave with the fixture phases.
+        win.update(|v, _, _| {
+            v.sampler.shutdown();
+            while v.sampler.try_recv().is_some() {}
+        });
+        // Each phase re-applies the fixture and redraws before the move (hitboxes + row_group
+        // must describe the fixture when the listener runs). The group is expanded so the
+        // member row is actually displayed (groups collapse by default).
+        let phase = |win: &mut gpui::TestAppWindow<ProcessesView>, y: f32| {
+            win.update(|v, _, _| {
+                v.apply_frame(fixture());
+                v.expanded.insert(10);
+            });
+            win.draw();
+            win.simulate_mouse_move(point(px(400.0), px(y)));
+        };
+        phase(&mut win, 130.0); // AppRoot row
+        assert_eq!(win.read(|v, _| v.hover_group), Some(10), "root hover arms the group");
+        phase(&mut win, 160.0); // AppMember row — same group
+        assert_eq!(win.read(|v, _| v.hover_group), Some(10), "member hover keeps the group");
+        phase(&mut win, 220.0); // background row — clears
+        assert_eq!(win.read(|v, _| v.hover_group), None, "background hover clears the group");
+        phase(&mut win, 130.0); // root again
+        assert_eq!(win.read(|v, _| v.hover_group), Some(10));
+        phase(&mut win, 100.0); // Apps section header — clears
+        assert_eq!(win.read(|v, _| v.hover_group), None, "header hover clears the group");
     }
 }

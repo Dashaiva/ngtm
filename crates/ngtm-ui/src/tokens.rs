@@ -207,6 +207,33 @@ fn on_accent_for(accent: Color) -> Color {
 }
 
 // ---------------------------------------------------------------------------
+// Utilization heat ramp (owner spec 2026-12-11): text tint for process-row values and
+// header totals, keyed to % of total utilization. Anchors: 0-5% = idle (the theme's
+// muted text tone — the owner's "black", rendered per-theme so it stays legible in dark
+// mode), 25% = green, 50% = orange, 100%+ = red; linear blends between anchors (the
+// 25-50 range the spec left open is a green→orange blend). Values clamp to [0, 100].
+// ---------------------------------------------------------------------------
+
+const HEAT_GREEN: Color = 0x3FB950;
+const HEAT_ORANGE: Color = 0xD29922;
+const HEAT_RED: Color = 0xF85149;
+
+/// Heat-ramp text color for a utilization percentage (clamped; >100 reads solid red).
+pub fn util_color(t: &Theme, pct: f64) -> Color {
+    let pct = (pct as f32).clamp(0.0, 100.0);
+    let idle = t.text_secondary;
+    if pct <= 5.0 {
+        idle
+    } else if pct <= 25.0 {
+        mix(idle, HEAT_GREEN, (pct - 5.0) / 20.0)
+    } else if pct <= 50.0 {
+        mix(HEAT_GREEN, HEAT_ORANGE, (pct - 25.0) / 25.0)
+    } else {
+        mix(HEAT_ORANGE, HEAT_RED, (pct - 50.0) / 50.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Sizes (f32 — gpui px() and egui both use f32 natively)
 // ---------------------------------------------------------------------------
 

@@ -201,9 +201,20 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   TM 71.7 MB (3.1x smaller — the <=40 MB internal target is MET on footprint), window-ready
   0.21 s vs 0.38 s, idle CPU 0.09% vs 0.17% of machine, tick p50 2.76 / p99 3.24 ms
   (`--bench 200`).** Process Explorer not installed → scripted Windows counters (identical
-  treatment both apps). Remaining: grouping-parity decision (TM folds child processes into app
-  groups), ARM64, crash-isolation. Log: `.git\bench_results.txt` (invalid run 1 kept as `.run1`).
-  Full table reported to owner 20:25 UTC.
+  treatment both apps). Remaining: ARM64, crash-isolation. Grouping-parity decision LANDED as
+  3.5 (owner chose option (a) 20:34 UTC + visual spec). Log: `.git\bench_results.txt` (invalid
+  run 1 kept as `.run1`). Full table reported to owner 20:25 UTC.
+- 🟡 **3.5** Grouping parity + utilization heat gradient (owner spec 2026-12-11 20:34 UTC, TM
+  screenshot reference) — **code complete, suite 220/0/7, pending owner visual pass:** child rows
+  visibly indented (INDENT_STEP 24, depth-based); hovering any app-group row washes the whole
+  group (root + members) in the hover shade (`row_group` pid→root map + `hover_group` state;
+  gpui 0.3 `InteractiveElement::on_mouse_move` is by-value/fluent — `x = x.on_mouse_move(...)`);
+  TM-style two-line header strip (40 px) with heat-tinted totals (CPU/Mem % of machine totals,
+  Disk absolute MiB/s on a documented 100 MiB/s full-scale); per-row gradient on CPU/Mem/Disk
+  values (`tokens::util_color`: 0-5% idle tone, 25% green, 50% orange, 100%+ red, linear blends).
+  Geometry shifts: header strip 24→40 px (list top 73→89; test constants ROOT_Y/APPS_HDR_Y/
+  BG_HDR_Y updated). New tests: row_group map, header totals, indent, row scales, ramp anchors,
+  whole-group hover. Delivered pid 2280. — lead
 
 ## Phase 4 — Later (deferred)
 
@@ -237,6 +248,10 @@ was reported — gates cleared (methodology agreed, TM baseline re-measured same
 N/A → scripted counters). See the 3.4 board line + HANDOFF. Owner feedback round
 (16:18 UTC) landed as `03f28f4` (Disk "MB/s" unit, generic icon for icon-less rows, no DOS
 window on launch — direct-exe schtasks pattern); live instance pid 15308 on `03f28f4`.
+**Update 2026-12-11 (20:34 UTC round):** owner picked grouping parity (option a) plus a visual
+spec — indented children, group-wide hover wash in the mouse-over shade, per-column utilization
+heat gradient incl. header totals (TM screenshot reference). Implemented + tested (220/0/7),
+release delivered as pid 2280. See the 3.5 board line + HANDOFF.
 
 ## Worker log (running)
 
