@@ -3168,17 +3168,8 @@ impl Render for ProcessesView {
             .flex_col()
             .p(px(tokens::spacing::S12))
             .gap(px(tokens::spacing::S12))
-            .child(
-                div()
-                    .px(px(tokens::spacing::S12))
-                    .pt(px(tokens::spacing::S8))
-                    .pb(px(tokens::spacing::S4))
-                    .text_size(px(tokens::type_scale::WINDOW_TITLE))
-                    .text_color(rgb(theme.text))
-                    // Collapsed rail is too narrow for the wordmark; the toggle glyph in the
-                    // top bar carries the identity there.
-                    .when(!nav_collapsed, |d| d.child("NGTM")),
-            )
+            // The NGTM wordmark lives in the full-width top bar now (owner 2026-12-11), so the
+            // rail itself is nav items only — icon-only when collapsed, labelled when expanded.
             .child(nav)
             .when(!nav_collapsed, |d| {
                 d.child(
@@ -3353,6 +3344,22 @@ impl Render for ProcessesView {
                 this.apply_settings(cx);
             },
         ));
+        // The NGTM wordmark rides beside the toggle in the full-width top bar so the brand
+        // stays visible in BOTH rail states (owner 2026-12-11, TM parity: the brand lives at
+        // the top, not inside the collapsible rail).
+        let nav_brand = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .child(nav_toggle)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pl(px(tokens::spacing::S8))
+                    .text_size(px(tokens::type_scale::WINDOW_TITLE))
+                    .text_color(rgb(theme.text))
+                    .child("NGTM"),
+            );
 
         let trailing = if self.active_page == "Services" {
             // Services actions (2.6b): Start/Stop gated by the selected service's state —
@@ -3427,26 +3434,37 @@ impl Render for ProcessesView {
         let mut root = div()
             .size_full()
             .flex()
+            .flex_col()
             // Positioning context for the absolutely-positioned context menu.
             .relative()
             .bg(rgb(theme.sheet))
             .track_focus(&self.focus_handle)
-            .child(sidebar)
+            // Full-width top bar (owner ask 2026-12-11, TM parity): the nav toggle + NGTM
+            // wordmark lead at the top-left corner, the search pill centers, page actions +
+            // gear trail. The rail sits BELOW this bar, so the toggle no longer shifts when
+            // the rail collapses.
+            .child(widgets::top_bar(
+                theme,
+                &self.query,
+                !self.query.is_empty(),
+                Some(nav_brand),
+                Some(trailing),
+            ))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.)) // shrink below content width: the strip overflows + clips inside
+                    .min_h(px(0.))
                     .flex()
-                    .flex_col()
-                    .child(widgets::top_bar(
-                        theme,
-                        &self.query,
-                        !self.query.is_empty(),
-                        Some(nav_toggle),
-                        Some(trailing),
-                    ))
-                    .child(content)
-                    .child(widgets::status_bar(theme, &left, &right)),
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.)) // shrink below content width: the strip overflows + clips inside
+                            .flex()
+                            .flex_col()
+                            .child(content)
+                            .child(widgets::status_bar(theme, &left, &right)),
+                    ),
             );
         // Drag catcher: while a column-resize, vertical-thumb, or horizontal-thumb drag is
         // active, a full-window transparent overlay keeps receiving mouse move/up wherever the
@@ -4470,10 +4488,9 @@ mod settings_tests {
 
     const GEAR_X: f32 = 870.0;
     const TB_Y: f32 = 24.0;
-    const NAV_TOGGLE_X: f32 = 226.0;
-    // The toggle LEADS the top bar, so collapsing the rail (200px -> 56px) shifts it left:
-    // left edge 56 + pl S8 = 64, center = 64 + 18 = 82.
-    const NAV_TOGGLE_X_COLLAPSED: f32 = 82.0;
+    // The toggle LEADS a full-width top bar (owner ask 2026-12-11, TM parity), so it sits at
+    // the top-left corner and does NOT move when the rail collapses: pl S8 = 8, center = 8+18.
+    const NAV_TOGGLE_X: f32 = 26.0;
     const SEG_LIGHT_X: f32 = 450.0;
     const SEG_Y: f32 = 215.0;
     const SW_BLUE_X: f32 = 314.0;
@@ -4591,9 +4608,9 @@ mod settings_tests {
         // (clicks outside the panel close it), so a toggle click would only dismiss.
         win.simulate_keystroke("escape");
         assert!(!win.read(|v, _| v.settings_open), "setup: dialog must be closed");
-        // The collapsed rail is 56px wide, so the toggle (which LEADS the top bar) moved
-        // left of the expanded 226 position. Click its collapsed center to re-expand.
-        win.simulate_mouse_down(point(px(NAV_TOGGLE_X_COLLAPSED), px(TB_Y)), MouseButton::Left);
+        // The toggle leads a FULL-WIDTH top bar, so it stays at the top-left corner in both
+        // rail states. Click it to re-expand.
+        win.simulate_mouse_down(point(px(NAV_TOGGLE_X), px(TB_Y)), MouseButton::Left);
         assert_eq!(win.read(|v, _| v.settings.nav), NavStyle::Expanded);
         win.update(|_, _, cx| cx.notify());
         win.draw();
@@ -4605,12 +4622,13 @@ mod settings_tests {
     }
 
     /// The top-bar toggle collapses the expanded rail (owner ask 2026-12-11): clicking the
-    /// leading toggle at its expanded position narrows the sidebar 200 -> 56 and widens the
-    /// list viewport; clicking again at the collapsed position re-expands it.
+    /// leading toggle at the top-left corner narrows the sidebar 200 -> 56 and widens the
+    /// list viewport; clicking it again re-expands. The toggle lives in the full-width top
+    /// bar, so its position does NOT shift between rail states.
     #[test]
     fn nav_toggle_collapses_the_expanded_rail() {
         let (_app, mut win) = open_view();
-        // Expanded baseline: the toggle LEADS the top bar at x=226.
+        // The toggle LEADS the full-width top bar at the top-left corner.
         win.simulate_mouse_down(point(px(NAV_TOGGLE_X), px(TB_Y)), MouseButton::Left);
         assert_eq!(win.read(|v, _| v.settings.nav), NavStyle::Collapsed);
         win.update(|_, _, cx| cx.notify());
@@ -4621,8 +4639,8 @@ mod settings_tests {
             (vp - 832.0).abs() < 1.0,
             "viewport must widen when collapsed: {vp}"
         );
-        // Toggle again at the collapsed position (x=82) to re-expand.
-        win.simulate_mouse_down(point(px(NAV_TOGGLE_X_COLLAPSED), px(TB_Y)), MouseButton::Left);
+        // The toggle does not move (full-width top bar), so click it again to re-expand.
+        win.simulate_mouse_down(point(px(NAV_TOGGLE_X), px(TB_Y)), MouseButton::Left);
         assert_eq!(win.read(|v, _| v.settings.nav), NavStyle::Expanded);
         win.update(|_, _, cx| cx.notify());
         win.draw();
