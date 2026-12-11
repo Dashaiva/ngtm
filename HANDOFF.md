@@ -16,8 +16,8 @@
   (hover repaint immediate — id fix) · `29b1b5d` (docs) · `f072a14`
   (tiny-window resize crash fixed) · `e9efb4b` (docs) · `6232d52`
   (friendly process names) · `9b3707b` (truncate long labels) · `7efdd80` (docs) ·
-  `d22fb7c` (double-click column auto-fit) · **`6061cd7`** (columns refit to window width on
-  resize; current).
+  `d22fb7c` (double-click column auto-fit) · `6061cd7` (columns refit to window width on
+  resize) · **`37f0e19`** (wider 7px column-resize grab target; current).
 - **Builds/tests:** `cargo test --workspace` → **77 passed, 2 ignored** (19 core, 23 platform,
   32 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
   EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session lookups are on-demand
@@ -167,7 +167,7 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the refit build** (relaunched 2026-12-11 ~06:20 UTC): hover fix +
+1. **Owner test pass on the grab-target build** (relaunched 2026-12-11 ~06:35 UTC): hover fix +
    tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
    names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
    friendly AND raw exe name; `9b3707b` truncates long labels), **double-click column
@@ -176,7 +176,9 @@
    compresses columns to fit instead of overflowing behind the horizontal scrollbar; Name is the
    flexible column, numeric columns squeeze by headroom-share only when Name bottoms out).
    Ask him to (a) eyeball names vs TM, (b) try double-click column autofit, (c) resize the window
-   horizontally and confirm columns compress to fit + re-expand makes room. **App icons**
+   horizontally and confirm columns compress to fit + re-expand makes room, (d) feel the wider
+   7px resize grab target (`37f0e19`; owner asked for +2px/side, open to more — one-constant
+   tweak if he wants). **App icons**
    (companion ask) are the separate 2.4c platform chunk — queued to worker `f88dde48`, not yet
    wired. Nav labels + section collapse still await confirmation.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
