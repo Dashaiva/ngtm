@@ -133,6 +133,22 @@ recorded here before moving on.
   paint clamps it to `[-scroll_max, 0]` — fitting pages eat external offsets (headless thumb
   tests must inject overflow). Suite 180/7 green (+2 render tests). — lead
 
+### Phase 2c — polish deltas (owner queue, 2026-12-11)
+
+Small documented deltas inside Phase 2, worked in the owner's order. Each lands as its own
+chunk (code + tests + docs). Queue: Details live-refresh → Services context menu → svchost→
+service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) up to the 3.4 start.
+
+- ✅ **2.c1** Details **live-refresh** **LANDED** (`2662f23`): closes the 2.6c "activation-time
+  snapshot" delta. While the Details page is active and a process is selected, `apply_frame`
+  re-snapshots the sheet every sampler frame (CPU time / mem / threads / parent tick live);
+  cost is two single-pid platform reads at sampler rate (~1 Hz visible), inside the idle budget.
+  Vanished-selection still degrades gracefully (R6). +2 render tests, suite 182/0/7. — lead
+- ⬜ **2.c2** Services context menu (name-keyed variant of the pid-keyed `MenuState`). — lead
+- ⬜ **2.c3** svchost → hosted-service name (pid→service join; first service for pid wins). — lead
+- ⬜ **2.c4** On-demand UAC for service control (access-denied → elevated retry). — lead
+- ⬜ **2.c5** Per-process Disk column (IO counters already in `ProcCounters`; UI never built). — lead
+
 ## Phase 3 — Polish & release
 
 - ⬜ **3.1** Themes: light/dark/system + accent colors; density variants. — lead
@@ -163,8 +179,11 @@ autonomy granted): done tonight — 2.4b, 2.4c pass 1, 2.5, app identity icons, 
 exactly like the Processes list: sort cycle, drag resize, autofit, refit), **2.9b visible
 scrollbars on every page + scroll-extent fix** (`3ca9d8e` — owner reported the four non-
 Processes tabs had no scrollbars; fixed the missing bar AND the dead wheel-scroll extent).
-**Phase 2 UI pages complete + summonable** — next: owner feedback on the scrollbar build
-(`3ca9d8e`, instance pid 15080), then Phase 3 polish (themes, keyboard-first, installer).
+**Owner visual pass CLOSED 2026-12-11 ("Looks good").** Owner directive (15:48 UTC): **"Keep going
+until you're ready to start 3.4"** — working the Phase 2c polish queue (Details live-refresh ✅
+`2662f23` → Services context menu → svchost service name → on-demand UAC → Disk column), then
+3.1 themes, stopping at 3.4's starting line to report (3.4 needs owner input: benchmark
+methodology, TM baseline confirmation, Process Explorer availability).
 
 ## Worker log (running)
 

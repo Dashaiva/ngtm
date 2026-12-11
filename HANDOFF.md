@@ -2,6 +2,15 @@
 
 ## Current state (2026-12-11)
 
+- **Session 2026-12-11 (afternoon, owner awake):** owner visual pass on the scrollbar build
+  closed with "Looks good" (15:46 UTC). Owner directive (15:48 UTC): **"Keep going until
+  you're ready to start 3.4"** — working the Phase 2c polish queue (Details live-refresh ✅
+  `2662f23` → Services context menu → svchost service name → on-demand UAC → Disk column),
+  then 3.1 themes, stopping at 3.4's starting line to report (3.4 needs owner input:
+  benchmark methodology, TM baseline confirmation, Process Explorer availability). Release
+  rebuild + schtasks relaunch + smoke at the end of the polish queue and after 3.1 (natural
+  checkpoints); owner instance stays on the current build between them.
+
 - **Overnight session (owner asleep ~06:50 UTC, autonomy granted, ~6h window):** building
   toward the final vision solo; defer-not-block on anything owner-input; per-chunk commits.
   Landed: **2.4b Run new task** (`1beb3d1`) + **2.4c pass 1 glyph icons** (`3da6035`) +
@@ -46,9 +55,10 @@
   `f1b2246` (docs 2.7c) · `049870c` (2.8 Services Restart) · `1c0be82` (hide-to-tray fix) ·
   `ee16ffa` (docs hide-to-tray) · `c18a863` (2.9 column machinery on all tabs) · `8094971`
   (test: render-level 2.9 coverage) · `4329bc5` (docs suite counts) · **`3ca9d8e`** (visible
-  scrollbars on every page + scroll-extent fix — current).
-- **Builds/tests:** `cargo test --workspace` → **180 passed, 7 ignored** (19 core, 47 platform,
-  118 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
+  scrollbars on every page + scroll-extent fix) · `991d1da` (docs scrollbar state) ·
+  `6795046` (docs plan-board hygiene) · **`2662f23`** (2.c1 Details live-refresh — current).
+- **Builds/tests:** `cargo test --workspace` → **182 passed, 7 ignored** (19 core, 47 platform,
+  120 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), `nt_matches_toolhelp_baseline` (AV-crashes on
   this harness — known), the real-launch smoke (`launch_smoke_direct_creates_process`;
   verified once at 2.4b), the live explorer icon check (verified once at `ce75e80`), the
@@ -75,8 +85,9 @@
   Name/Status/Command columns) + Services page (SCM snapshot, click selection, text-only
   Start/Stop toolbar gated by selected state, dedicated SCM worker thread, optimistic status
   line with mapped Win32 errors) + Details page (selected-process sheet: command line via
-  NtQueryInformationProcess class 60, CPU time, handles, threads; activation-time snapshot,
-  vanished-selection graceful) + Users page (per-session rows with aggregated CPU/Mem) +
+  NtQueryInformationProcess class 60, CPU time, handles, threads; **live per-frame refresh
+  while open** (`2662f23`), vanished-selection graceful) + Users page (per-session rows with
+  aggregated CPU/Mem) +
   **all four list tabs share the chunk-2.9 column machinery** (`cols.rs`: three-state sort
   cycle, boundary drag resize + shift, double-click autofit, viewport refit, h-scrollbar
   fallback; Processes keeps its inline copy — its caret zone/tree indent are special — and
