@@ -122,8 +122,129 @@ impl NavStyle {
     }
 }
 
+/// A remappable action in the main window (3.2). The set is fixed so bindings,
+/// dispatch, and the settings UI stay in sync. Dialog/menu editing keys are fixed
+/// and never remapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Action {
+    /// End the selected task (tree-aware for apps). Default: Delete.
+    EndTask,
+    /// Open the "Run new task" dialog. Default: unassigned.
+    RunNewTask,
+    /// Focus and clear the search query. Default: Ctrl+F.
+    FocusSearch,
+    /// Toggle efficiency mode on the selection. Default: unassigned.
+    Efficiency,
+}
+
+impl Action {
+    pub const COUNT: usize = 4;
+    pub const ALL: [Action; Self::COUNT] = [
+        Action::EndTask,
+        Action::RunNewTask,
+        Action::FocusSearch,
+        Action::Efficiency,
+    ];
+
+    /// Persistence token — the ini key is `key_<id>`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::EndTask => "end_task",
+            Self::RunNewTask => "run_new_task",
+            Self::FocusSearch => "focus_search",
+            Self::Efficiency => "efficiency",
+        }
+    }
+
+    /// Human-readable label (settings UI).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EndTask => "End task",
+            Self::RunNewTask => "Run new task",
+            Self::FocusSearch => "Focus search",
+            Self::Efficiency => "Efficiency mode",
+        }
+    }
+
+    /// The default binding as a chord string; `None` = unassigned.
+    pub fn default_binding(self) -> Option<&'static str> {
+        match self {
+            Self::EndTask => Some("delete"),
+            Self::FocusSearch => Some("ctrl+f"),
+            Self::RunNewTask => None,
+            Self::Efficiency => None,
+        }
+    }
+}
+
+/// A serialized keystroke: modifier flags + a key token. The key is gpui's
+/// lowercase key name for special keys (`delete`, `f3`, `enter`, `up`, ...) or the
+/// character for printable keys (`a`, `1`). Round-trips through [`KeyChord::parse`]
+/// / [`KeyChord::format`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyChord {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub key: String,
+}
+
+impl KeyChord {
+    /// Parse `ctrl+alt+shift+<key>` (modifiers optional, in any order; the key is
+    /// the first non-modifier token). Empty/invalid input -> `None` (unassigned).
+    pub fn parse(s: &str) -> Option<KeyChord> {
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+        let mut key: Option<String> = None;
+        for tok in s.split('+') {
+            let t = tok.trim().to_ascii_lowercase();
+            if t.is_empty() {
+                continue;
+            }
+            match t.as_str() {
+                "ctrl" | "control" => ctrl = true,
+                "alt" => alt = true,
+                "shift" => shift = true,
+                _ => {
+                    if key.is_none() {
+                        key = Some(t);
+                    }
+                }
+            }
+        }
+        let key = key?;
+        if key.is_empty() {
+            return None;
+        }
+        Some(KeyChord { ctrl, alt, shift, key })
+    }
+
+    /// The serialized form (parse round-trips it).
+    pub fn format(&self) -> String {
+        let mut out = String::new();
+        if self.ctrl {
+            out.push_str("ctrl+");
+        }
+        if self.alt {
+            out.push_str("alt+");
+        }
+        if self.shift {
+            out.push_str("shift+");
+        }
+        out.push_str(&self.key);
+        out
+    }
+
+    /// Match against a normalized incoming keystroke (gpui `key` lowercased + the
+    /// three modifier flags). `platform`/`function` are not bound.
+    pub fn matches(&self, key: &str, ctrl: bool, alt: bool, shift: bool) -> bool {
+        self.key == key.to_ascii_lowercase() && self.ctrl == ctrl && self.alt == alt && self.shift == shift
+    }
+}
+
 /// The user's persisted preferences.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub theme_mode: ThemeMode,
     /// One of [`tokens::accents::ALL`]; anything else persists as the default.
@@ -132,15 +253,22 @@ pub struct Settings {
     pub density: Density,
     /// Left nav rail style (3.2: owner ask 2026-12-11).
     pub nav: NavStyle,
+    /// Remappable shortcuts (3.2), indexed by [`Action`] as usize; `None` = unassigned.
+    pub bindings: [Option<KeyChord>; Action::COUNT],
 }
 
 impl Default for Settings {
     fn default() -> Settings {
+        let mut bindings: [Option<KeyChord>; Action::COUNT] = std::array::from_fn(|_| None);
+        for action in Action::ALL {
+            bindings[action as usize] = Action::default_binding(action).and_then(KeyChord::parse);
+        }
         Settings {
             theme_mode: ThemeMode::Dark,
             accent: tokens::accents::DEFAULT,
             density: Density::Base,
             nav: NavStyle::Expanded,
+            bindings,
         }
     }
 }
@@ -168,7 +296,14 @@ impl Settings {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            match key.trim().to_ascii_lowercase().as_str() {
+            let k = key.trim().to_ascii_lowercase();
+            if let Some(action_id) = k.strip_prefix("key_") {
+                if let Some(action) = Action::ALL.iter().find(|a| a.id() == action_id) {
+                    s.bindings[*action as usize] = KeyChord::parse(value);
+                }
+                continue;
+            }
+            match k.as_str() {
                 "theme_mode" => s.theme_mode = ThemeMode::parse(value),
                 "density" => s.density = Density::parse(value),
                 "nav" => s.nav = NavStyle::parse(value),
@@ -187,13 +322,21 @@ impl Settings {
 
     /// The serialized form (round-trips through [`Settings::parse`]).
     pub fn to_string_form(&self) -> String {
-        format!(
+        let mut out = format!(
             "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\n",
             self.theme_mode.as_str(),
             self.accent,
             self.density.as_str(),
             self.nav.as_str()
-        )
+        );
+        for action in Action::ALL {
+            let chord = self.bindings[action as usize]
+                .as_ref()
+                .map(|c| c.format())
+                .unwrap_or_default();
+            out.push_str(&format!("key_{}={}\n", action.id(), chord));
+        }
+        out
     }
 }
 
@@ -276,7 +419,7 @@ mod tests {
             for accent in tokens::accents::ALL {
                 for density in [Density::Compact, Density::Base, Density::Comfortable] {
                     for nav in [NavStyle::Expanded, NavStyle::Collapsed] {
-                        let s = Settings { theme_mode: mode, accent, density, nav };
+                        let s = Settings { theme_mode: mode, accent, density, nav, ..Settings::default() };
                         let parsed = Settings::parse(&s.to_string_form());
                         assert_eq!(parsed, s, "round trip {mode:?}/{accent:#X}/{density:?}/{nav:?}");
                     }
@@ -331,6 +474,7 @@ mod tests {
             accent: tokens::accents::VIOLET,
             density: Density::Compact,
             nav: NavStyle::Collapsed,
+            ..Settings::default()
         };
         save(&path, &s).expect("save");
         assert_eq!(load(&path), s);
@@ -340,9 +484,9 @@ mod tests {
     #[test]
     fn resolve_theme_covers_every_combination() {
         // Default accent: the resolved theme is the tuned base theme, byte-for-byte.
-        let dark = Settings { theme_mode: ThemeMode::Dark, accent: tokens::accents::ORANGE, density: Density::Base, nav: NavStyle::Expanded }.resolve_theme();
+        let dark = Settings { theme_mode: ThemeMode::Dark, accent: tokens::accents::ORANGE, density: Density::Base, nav: NavStyle::Expanded, ..Settings::default() }.resolve_theme();
         assert_eq!(dark, Theme::dark());
-        let light = Settings { theme_mode: ThemeMode::Light, accent: tokens::accents::ORANGE, density: Density::Base, nav: NavStyle::Expanded }.resolve_theme();
+        let light = Settings { theme_mode: ThemeMode::Light, accent: tokens::accents::ORANGE, density: Density::Base, nav: NavStyle::Expanded, ..Settings::default() }.resolve_theme();
         assert_eq!(light, Theme::light());
         // Non-default accents: derived families stay valid and separable from the wash.
         for accent in tokens::accents::ALL {
@@ -350,13 +494,59 @@ mod tests {
                 continue;
             }
             for mode in [ThemeMode::Dark, ThemeMode::Light] {
-                let t = Settings { theme_mode: mode, accent, density: Density::Base, nav: NavStyle::Expanded }.resolve_theme();
+                let t = Settings { theme_mode: mode, accent, density: Density::Base, nav: NavStyle::Expanded, ..Settings::default() }.resolve_theme();
                 assert_ne!(t.accent, t.accent_wash, "accent/wash separable {mode:?}/{accent:#X}");
                 assert_ne!(t.accent, t.accent_hover, "accent/hover separable {mode:?}/{accent:#X}");
             }
         }
         // System mode resolves to SOME valid theme (the registry value is machine state).
-        let t = Settings { theme_mode: ThemeMode::System, accent: tokens::accents::BLUE, density: Density::Base, nav: NavStyle::Expanded }.resolve_theme();
+        let t = Settings { theme_mode: ThemeMode::System, accent: tokens::accents::BLUE, density: Density::Base, nav: NavStyle::Expanded, ..Settings::default() }.resolve_theme();
         assert!(t.window <= 0x00FF_FFFF);
+    }
+
+    #[test]
+    fn defaults_bind_end_task_and_search_only() {
+        let s = Settings::default();
+        assert_eq!(s.bindings[Action::EndTask as usize], KeyChord::parse("delete"));
+        assert_eq!(s.bindings[Action::FocusSearch as usize], KeyChord::parse("ctrl+f"));
+        assert_eq!(s.bindings[Action::RunNewTask as usize], None);
+        assert_eq!(s.bindings[Action::Efficiency as usize], None);
+    }
+
+    #[test]
+    fn chord_parse_format_round_trip_and_match() {
+        // Plain special key.
+        let c = KeyChord::parse("delete").unwrap();
+        assert_eq!(c.format(), "delete");
+        assert!(c.matches("delete", false, false, false));
+        assert!(!c.matches("delete", true, false, false), "ctrl+delete != delete");
+        // Modifier chord, case-insensitive key, "control" alias.
+        let c = KeyChord::parse("CTRL+Shift+F").unwrap();
+        assert_eq!(c.format(), "ctrl+shift+f");
+        assert!(c.matches("f", true, false, true));
+        assert!(c.matches("F", true, false, true), "incoming key is lowercased to match");
+        // Empty / modifier-only -> None (unassigned).
+        assert_eq!(KeyChord::parse(""), None);
+        assert_eq!(KeyChord::parse("ctrl+"), None);
+        // "control" alias normalizes to ctrl.
+        assert!(KeyChord::parse("control+a").unwrap().ctrl);
+    }
+
+    #[test]
+    fn bindings_round_trip_through_the_ini() {
+        let mut s = Settings::default();
+        s.bindings[Action::EndTask as usize] = KeyChord::parse("ctrl+delete");
+        s.bindings[Action::RunNewTask as usize] = KeyChord::parse("f2");
+        s.bindings[Action::FocusSearch as usize] = None; // explicitly unassigned
+        let parsed = Settings::parse(&s.to_string_form());
+        assert_eq!(parsed, s);
+        // An explicit empty value unassigns; a MISSING line keeps the default.
+        let unassigned = Settings::parse("key_end_task=\n");
+        assert_eq!(unassigned.bindings[Action::EndTask as usize], None);
+        let missing = Settings::parse("theme_mode=light\n");
+        assert_eq!(missing.bindings[Action::EndTask as usize], KeyChord::parse("delete"), "missing line keeps default");
+        // Unknown action ids are ignored (lenient).
+        let junk = Settings::parse("key_nope=delete\n");
+        assert_eq!(junk.bindings, Settings::default().bindings);
     }
 }

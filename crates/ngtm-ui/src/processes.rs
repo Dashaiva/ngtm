@@ -1386,6 +1386,12 @@ impl ProcessesView {
             }
             return;
         }
+        // 3.2: remappable shortcuts dispatch FIRST (before search typing), so a rebinding
+        // always wins over the type-anywhere default. Navigation keys are fixed and are
+        // handled below (keyboard-first basics, not remappable).
+        if self.dispatch_binding(event, cx) {
+            return;
+        }
         // Printable characters go into the search box unless a modifier combo is held.
         if let Some(ch) = &ks.key_char {
             if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
@@ -1405,23 +1411,112 @@ impl ProcessesView {
                     cx.notify();
                 }
             }
-            // TM parity: Delete ends the selected task (tree-aware for apps). Page-guarded:
-            // the pid selection belongs to the Processes list — on other pages Delete is
-            // inert (the Services selection is name-keyed and has no delete action).
-            "delete" => {
-                if self.active_page == "Processes" {
-                    if let Some(pid) = self.selected {
-                        let is_app = self
-                            .rows
-                            .iter()
-                            .any(|r| r.pid == pid && r.kind.is_app());
-                        self.request_terminate(pid, is_app);
-                        cx.notify();
-                    }
-                }
+            // Keyboard-first navigation (3.2): arrows move the selection through the process
+            // list (section headers skipped). Fixed keys — not remappable. End task rides the
+            // remappable EndTask binding (default Delete) via dispatch_binding above.
+            "up" => {
+                self.move_selection(-1);
+                cx.notify();
+            }
+            "down" => {
+                self.move_selection(1);
+                cx.notify();
             }
             _ => {}
         }
+    }
+
+    /// 3.2: match the keystroke against the remappable bindings and run the first match.
+    /// Returns true when a binding fired (the caller then stops processing the key).
+    fn dispatch_binding(&mut self, event: &KeyDownEvent, cx: &mut gpui::Context<Self>) -> bool {
+        let ks = &event.keystroke;
+        for action in settings::Action::ALL {
+            if let Some(chord) = self.settings.bindings[action as usize].as_ref() {
+                if chord.matches(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.alt,
+                    ks.modifiers.shift,
+                ) {
+                    self.run_action(action, cx);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 3.2: run a remappable action. Each mirrors the existing UI path it shortcuts.
+    fn run_action(&mut self, action: settings::Action, cx: &mut gpui::Context<Self>) {
+        match action {
+            settings::Action::EndTask => {
+                // Page-guarded like the Delete key always was: the pid selection belongs to
+                // the Processes list.
+                if self.active_page == "Processes" {
+                    if let Some(pid) = self.selected {
+                        let is_app = self.rows.iter().any(|r| r.pid == pid && r.kind.is_app());
+                        self.request_terminate(pid, is_app);
+                    }
+                }
+            }
+            settings::Action::RunNewTask => {
+                self.menu = None;
+                self.run_dialog = Some(RunDialog::default());
+            }
+            settings::Action::FocusSearch => {
+                // Search is type-anywhere and this view already holds focus when it receives
+                // the key, so "focus search" clears the query (Ctrl+F semantics).
+                self.query.clear();
+            }
+            settings::Action::Efficiency => {
+                if self.active_page == "Processes" {
+                    if let Some(pid) = self.selected {
+                        // Best-effort toggle, same rule as the context menu: the EcoQoS
+                        // readback is broken on build 26100 (2.4a), so an unknown state means
+                        // "turn on".
+                        let eco = efficiency_mode(pid).ok().flatten();
+                        self.request_efficiency(pid, eco != Some(true));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 3.2 keyboard-first navigation: move the selection by `delta` rows through the process
+    /// list, skipping section headers. Clamps at the ends; with nothing selected, `delta > 0`
+    /// selects the first navigable row and `delta < 0` the last. Processes-page only.
+    fn move_selection(&mut self, delta: isize) {
+        if self.active_page != "Processes" {
+            return;
+        }
+        let nav: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !matches!(r.kind, RowKind::AppsHeader | RowKind::BackgroundHeader))
+            .map(|(i, _)| i)
+            .collect();
+        if nav.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .and_then(|pid| nav.iter().position(|&i| self.rows[i].pid == pid));
+        let next = match current {
+            Some(c) => {
+                let t = (c as isize + delta).clamp(0, nav.len() as isize - 1);
+                nav[t as usize]
+            }
+            None => {
+                if delta >= 0 {
+                    nav[0]
+                } else {
+                    nav[nav.len() - 1]
+                }
+            }
+        };
+        self.selected = Some(self.rows[next].pid);
     }
 
     /// End task: app rows end the whole tree (TM semantics), others end just the process.
@@ -4072,6 +4167,95 @@ mod menu_tests {
             win.read(|v, _| v.menu.is_none()),
             "outside click did not close the menu"
         );
+    }
+}
+
+/// Keyboard-first navigation + remappable shortcut dispatch (3.2): real view, simulated
+/// keystrokes. Determinism follows the owner-machine rule — left-click focuses the root (so
+/// keys reach `on_key`), the live sampler is shut down, and a synthetic frame drives the REAL
+/// row pipeline, so navigation sees a fixed table.
+#[cfg(test)]
+mod keyboard_tests {
+    use super::test_harness::{open_view, sproc, synthetic_frame};
+    use super::*;
+    use crate::settings::{Action, KeyChord};
+
+    /// Focus the root so simulated keystrokes reach `on_key` (same pattern as menu_tests).
+    fn focus(win: &mut gpui::TestAppWindow<ProcessesView>) {
+        win.simulate_mouse_down(point(px(400.0), px(150.0)), MouseButton::Left);
+    }
+
+    #[test]
+    fn arrow_keys_move_the_selection_through_the_rows() {
+        let (_app, mut win) = open_view();
+        focus(&mut win);
+        win.update(|v, _, _| v.sampler.shutdown());
+        win.update(|v, _, _| {
+            v.apply_frame(synthetic_frame(vec![
+                sproc(900_001, 4, "nav-app.exe", true),
+                sproc(900_002, 900_001, "nav-child.exe", false),
+                sproc(900_003, 1, "nav-bg.exe", false),
+            ]));
+            v.selected = None;
+        });
+        // Navigable sequence = non-header rows in display order. Grouping decides the order;
+        // the test follows whatever it produced rather than hard-coding it.
+        let nav: Vec<u32> = win.read(|v, _| {
+            v.rows
+                .iter()
+                .filter(|r| !matches!(r.kind, RowKind::AppsHeader | RowKind::BackgroundHeader))
+                .map(|r| r.pid)
+                .collect()
+        });
+        assert!(nav.len() >= 2, "fixture needs >=2 navigable rows, got {nav:?}");
+        // Down from nothing selects the first navigable row.
+        win.simulate_keystroke("down");
+        assert_eq!(win.read(|v, _| v.selected), Some(nav[0]));
+        for &expect in nav.iter().skip(1) {
+            win.simulate_keystroke("down");
+            assert_eq!(win.read(|v, _| v.selected), Some(expect));
+        }
+        // Clamps at the last row.
+        win.simulate_keystroke("down");
+        assert_eq!(win.read(|v, _| v.selected), Some(*nav.last().unwrap()));
+        // Up steps back, then clamps at the first.
+        win.simulate_keystroke("up");
+        assert_eq!(win.read(|v, _| v.selected), Some(nav[nav.len() - 2]));
+        win.simulate_keystroke("up");
+        win.simulate_keystroke("up");
+        assert_eq!(win.read(|v, _| v.selected), Some(nav[0]));
+    }
+
+    #[test]
+    fn a_bound_shortcut_fires_and_unbound_keys_are_inert() {
+        let (_app, mut win) = open_view();
+        focus(&mut win);
+        // Bind RunNewTask (unassigned by default) to F2 — exactly what the editor writes.
+        win.update(|v, _, _| {
+            v.settings.bindings[Action::RunNewTask as usize] = KeyChord::parse("f2");
+        });
+        win.simulate_keystroke("f3");
+        assert!(
+            win.read(|v, _| v.run_dialog.is_none()),
+            "an unbound key must not open the run dialog"
+        );
+        win.simulate_keystroke("f2");
+        assert!(
+            win.read(|v, _| v.run_dialog.is_some()),
+            "F2 (bound to Run new task) must open the dialog"
+        );
+    }
+
+    #[test]
+    fn focus_search_binding_clears_the_query() {
+        let (_app, mut win) = open_view();
+        focus(&mut win);
+        win.update(|v, _, _| {
+            v.query = "leftover".to_string();
+            v.settings.bindings[Action::FocusSearch as usize] = KeyChord::parse("ctrl+f");
+        });
+        win.simulate_keystroke("ctrl-f");
+        assert_eq!(win.read(|v, _| v.query.clone()), String::new());
     }
 }
 
