@@ -18,15 +18,18 @@
   (friendly process names) · `9b3707b` (truncate long labels) · `7efdd80` (docs) ·
   `d22fb7c` (double-click column auto-fit) · `6061cd7` (columns refit to window width on
   resize) · `37f0e19` (wider 7px column-resize grab target) · `ec26633` (Mem one-decimal
-  below 10 MiB) · **`b69ff89`** (adaptive Mem precision — no false 0; current).
-- **Builds/tests:** `cargo test --workspace` → **79 passed, 2 ignored** (19 core, 23 platform,
-  34 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
-  EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session lookups are on-demand
-  (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in 1.5c review). The NT bulk path
-  (1.1b) that would cut this is **blocked** on a build-26100-verified struct (R3); Toolhelp is
-  primary.
-- **What exists:** workspace (`ngtm-core/platform/ui/app`); `snapshot_processes()` (Toolhelp32 +
-  per-process CPU/IO/memory counters + EnumWindows visibility); `sample_system()` (CPU/mem/network);
+  below 10 MiB) · `b69ff89` (adaptive Mem precision — no false 0) · **`29834ad`**
+  (NT bulk path primary — protected processes show real memory/CPU; current).
+- **Builds/tests:** `cargo test --workspace` → **81 passed, 2 ignored** (19 core, 25 platform,
+  34 ui lib, 3 scroll_probe), zero warnings. Release bench (212 procs, NT bulk +
+  EnumWindows): **tick p50 ~3.4 ms / p99 ~3.9 ms** (Toolhelp era was ~3.5–3.8 / ~3.9–4.2).
+  Session lookups are on-demand (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in
+  1.5c review). The NT bulk path (1.1b) is now **primary and verified** (`29834ad`): record
+  layout decoded empirically for build 26100, guarded by a startup self-check that falls back
+  to Toolhelp on any mismatch (R3).
+- **What exists:** workspace (`ngtm-core/platform/ui/app`); `snapshot_processes()` (NT bulk
+  record decode + per-process IO/friendly-name extras + EnumWindows visibility; Toolhelp
+  fallback); `sample_system()` (CPU/mem/network);
   `list_services()`/start/stop; `list_startup_apps()`; `list_sessions()` + `session_of_pid()`;
   `Sampler` (adaptive tick + ring-buffer history); `ngtm-core` delta math + process tree/grouping;
   `ngtm-ui::run()` GPUI window (dark charcoal, bootstrap view); `ngtm.exe` CLI (`--list`, `--watch`,
@@ -168,7 +171,8 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the adaptive-Mem build** (relaunched 2026-12-11 ~07:05 UTC): hover fix +
+1. **Owner test pass on the current build** (NT bulk path `29834ad`, running as pid 2336):
+   hover fix +
    tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
    names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
    friendly AND raw exe name; `9b3707b` truncates long labels), **double-click column
@@ -181,7 +185,12 @@
    7px resize grab target (`37f0e19`; owner asked for +2px/side, open to more — one-constant
    tweak if he wants), (e) check the Mem column's adaptive precision (`ec26633` then
    `b69ff89`: KiB under 0.1 MiB, 2 decimals under 1, 1 decimal under 10, whole above —
-   no working set rounds to a false 0 anymore). **App icons**
+   no working set rounds to a false 0 anymore), and (f) **the "0M" data fix (`29834ad`):**
+   protected/SYSTEM rows (lsass, dwm, MsMpEng, Memory Compression, csrss, Winlogon-class
+   services) must now show real memory AND CPU instead of zeros — that was the NT bulk path
+   landing. Also ask whether he closed an NGTM window around 00:24 host time 2026-12-11: an
+   early relaunch of the NT build died ~10 s in with no crash record, and the current
+   instance is stable (likely owner-closed, but confirm). **App icons**
    (companion ask) are the separate 2.4c platform chunk — queued to worker `f88dde48`, not yet
    wired. Nav labels + section collapse still await confirmation.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
@@ -202,8 +211,11 @@
    repaint fix `29f2fec`.
 4. **2.4b Run new task** (lead): dialog + ShellExecuteEx/runas (on-demand UAC).
 5. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`.
-6. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
-   (commit `272356a`, tests `#[ignore]`d). Do NOT hand-lay-out blind (R3).
+6. **1.1b — NT bulk enumeration: LANDED `29834ad`.** Build-26100 layout decoded empirically
+   (`nt_offset_discovery`, ignored test), struct offsets guarded in code
+   (`nt_struct_offsets_match_verified_layout`), startup self-check falls back to Toolhelp on
+   mismatch. If a Windows update shifts the layout: re-run the discovery test, update the
+   struct, re-run `nt_matches_toolhelp_baseline`. Do NOT hand-lay-out blind (R3).
 7. No worker chunks queued; Phase 1 data is complete.
 
 ## Gotchas (learned this session)
@@ -224,10 +236,17 @@
   MORE_DATA call, reset the resume handle to 0 and grow the buffer. Read `GetLastError` immediately
   after the call — any intervening Win32 call (even an `eprintln!`) clobbers it. Running kernel
   drivers legitimately report `dwProcessId == 0`.
-- **NT `SYSTEM_PROCESS_INFORMATION` layout is INVALID on build 26100** (Win11 24H2): the canonical
-  offsets do not produce a sane record chain (implausible `NextEntryOffset` strides, e.g. 0x1170 then
-  0x7a80). The NT bulk path is gated off (`272356a`); Toolhelp is primary. Do NOT re-enable NT
-  without a build-26100-verified struct layout.
+- **NT `SYSTEM_PROCESS_INFORMATION` layout on build 26100 — DECODED (`29834ad`).** The canonical
+  DDK field list is wrong: it omits `hard_fault_count`/`number_of_threads_high64` (0x10/0x14),
+  shifting every later field by 8 bytes, and guesses a u32 working-set tail. Real layout
+  (verified 210/210 vs Toolhelp, 99/99 working set): name UNICODE_STRING @0x38 (buffer ptr
+  @0x40), pid @0x50, ppid @0x58, handle_count/session_id @0x60/0x64, opaque region @0x68–0x90,
+  **working_set u64 @0x90**, user/kernel time @0x28/0x30. Method that worked: walk the chain
+  via `next_entry_offset`, value-match candidate fields against Toolhelp ground truth
+  (`nt_offset_discovery`, ignored). Class 5 feeds protected-process memory to non-elevated
+  callers — the record itself is the fix for the "0M" rows. **Never bulk-edit repo files via
+  PowerShell text pipelines** (it mangled an em-dash header line mid-session — restore from
+  git + edit tool only).
 - **PowerShell reports a bogus exit-1 on cargo stderr** — judge by output text, not `$LASTEXITCODE`.
 - **Clean-room is a hard rule.** Never paste Arke source. Tokens re-derived from observation.
 - **Single-instance gate gotcha (2.1):** `claim_single_instance` originally returned

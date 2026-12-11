@@ -19,10 +19,11 @@ recorded here before moving on.
 - ✅ **1.2** Memory column: working set + private bytes via `GetProcessMemoryInfo`
   (`PROCESS_MEMORY_COUNTERS_EX`). **10 tests green.** Tick cost rose to **p50 3.76 ms / p99 4.46 ms**
   (one more syscall per process) — over the ≤3 ms target; **1.1b recovers it.** (`e34b173`) — lead
-- ⛔ **1.1b** NT bulk enumeration (`NtQuerySystemInformation`) — **blocked/deferred**: the canonical
-  `SYSTEM_PROCESS_INFORMATION` layout does not verify on Win11 24H2 (build 26100); the chain-walk
-  probe shows implausible strides. Code kept in `windows.rs` (tests `#[ignore]`d, commit `272356a`)
-  pending a verified 26100 layout. Toolhelp stays primary (~3.6 ms/tick). — lead
+- ✅ **1.1b** NT bulk enumeration (`NtQuerySystemInformation`) — **LANDED** (`29834ad`):
+  build-26100 record layout decoded empirically + verified against Toolhelp (210/210
+  pid/ppid/name/threads, 99/99 working set); NT is now primary and protected processes show
+  real memory/CPU. Startup self-check falls back to Toolhelp on any mismatch (R3 downgraded
+  🟡). Bench: p50 ~3.4 ms / p99 ~3.9 ms (212 procs). — lead
 - ✅ **1.3** System-wide counters: total CPU (`GetSystemTimes`), memory (`GlobalMemoryStatusEx`),
   network (`GetIfTable2` octets). **17 tests green**; live: CPU 10%, MEM 89%, NET rx/tx working.
   System disk deferred to the sampler (sums per-process IO). (`1ddf8b1`) — lead
@@ -83,7 +84,7 @@ recorded here before moving on.
 
 ## Current focus
 
-Phase 1 complete (1.1–1.5c; NT bulk 1.1b **blocked**, R3; Toolhelp primary). **2.1–2.3 done** —
+Phase 1 complete (1.1–1.5c; NT bulk 1.1b **LANDED** `29834ad` — NT primary, Toolhelp fallback). **2.1–2.3 done** —
 the app window now shows a live process list. Owner decision 2026-12-10: **keep GPUI, leave
 egui-fallback scaffolding** (core/platform/tokens are toolkit-agnostic). Since: **friendly process
 names** (`6232d52`, TM-style FileDescription display) + **double-click column auto-fit**
