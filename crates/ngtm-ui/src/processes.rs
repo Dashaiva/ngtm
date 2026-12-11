@@ -16,8 +16,8 @@
 //! - Apps group per visible-window root (caret + count, aggregated CPU/Mem); Background is flat.
 
 use gpui::{
-    div, point, prelude::*, App, FocusHandle, InteractiveElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ScrollHandle, Window, px, rgb,
+    div, point, prelude::*, App, FocusHandle, Font, InteractiveElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ScrollHandle, TextRun, Window, px, rgb,
 };
 use ngtm_core::{cpu_pct, group_processes, ProcCounters};
 use ngtm_platform::{
@@ -174,10 +174,58 @@ const LEFT_PAD: f32 = 12.0;
 const CARET_W: f32 = 20.0;
 const RIGHT_PAD: f32 = 12.0;
 const INDENT_STEP: f32 = 16.0;
+/// Breathing room added to the widest content when double-click auto-fits a column, so the
+/// longest label doesn't sit flush against the boundary strip.
+const AUTOFIT_BUFFER: f32 = 4.0;
 
 /// Total horizontal width of the column strip (header and rows share it exactly).
 fn content_w(col_w: &[f32; 4]) -> f32 {
     col_w.iter().sum::<f32>() + LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 4.0
+}
+
+/// The text a data row renders in column `idx`, the font size it uses, and any left indent
+/// (Name column, app-member rows). Kept in lockstep with [`ProcessesView::proc_row`] so the
+/// double-click auto-fit measures exactly what gets painted.
+fn col_content(row: &Row, idx: usize) -> (String, f32, f32) {
+    match idx {
+        0 => {
+            let label = if row.count > 1 {
+                format!("{} ({})", row.display(), row.count)
+            } else {
+                row.display().to_string()
+            };
+            let indent = if row.kind == RowKind::AppMember {
+                (row.depth.saturating_sub(1) as f32) * INDENT_STEP
+            } else {
+                0.0
+            };
+            (label, tokens::type_scale::BODY, indent)
+        }
+        1 => (row.pid.to_string(), tokens::type_scale::SECONDARY, 0.0),
+        2 => (format!("{:.1}%", row.cpu), tokens::type_scale::SECONDARY, 0.0),
+        _ => (format!("{:.0}M", row.mem_mib), tokens::type_scale::SECONDARY, 0.0),
+    }
+}
+
+/// Shaped width of `text` at `font_size` using the window's real text system (the font the
+/// rows render with: [`Font::default`] = `.SystemUIFont`). Color/decoration are irrelevant to
+/// width, so a neutral run is used. Only called from the production measure path — the headless
+/// test platform's `NoopTextSystem` returns 0, which is why the fit math takes an injected
+/// measure fn instead of calling this directly.
+fn measure_text(window: &Window, text: &str, font_size: f32) -> f32 {
+    let run = TextRun {
+        len: text.len(),
+        font: Font::default(),
+        color: rgb(0x000000).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .layout_line(text, px(font_size), &[run], None)
+        .width
+        .as_f32()
 }
 
 /// Context-menu state: the target row + where to anchor the panel.
@@ -569,6 +617,35 @@ impl ProcessesView {
             .max(MIN_COL_W[idx])
     }
 
+    /// Smallest width at which column `idx` shows every row's content in full: the widest
+    /// content (indent + measured text + [`AUTOFIT_BUFFER`]), floored at [`MIN_COL_W`]. The
+    /// measure fn is injected so the fit math is unit-testable headlessly — the test platform's
+    /// `NoopTextSystem` can't shape text, so production passes [`measure_text`] and tests pass a
+    /// deterministic fake.
+    fn auto_fit_width<F: Fn(&str, f32) -> f32>(&self, idx: usize, measure: F) -> f32 {
+        let mut widest = MIN_COL_W[idx];
+        for row in &self.rows {
+            if matches!(row.kind, RowKind::AppsHeader | RowKind::BackgroundHeader) {
+                continue;
+            }
+            let (text, font_size, indent) = col_content(row, idx);
+            let w = indent + measure(&text, font_size) + AUTOFIT_BUFFER;
+            if w > widest {
+                widest = w;
+            }
+        }
+        widest
+    }
+
+    /// Double-click auto-fit (owner UX request 2026-12-11): resize column `idx` to the smallest
+    /// width that keeps all rows' content visible.
+    fn auto_fit_column(&mut self, idx: usize, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        let win_ref: &Window = window;
+        let w = self.auto_fit_width(idx, |text, size| measure_text(win_ref, text, size));
+        self.col_w[idx] = w;
+        cx.notify();
+    }
+
     /// Sortable/resizable column header row (design-language.md §5). Fixed-width cells with
     /// 3px boundary strips; the whole strip shifts with `scroll_x` and clips at the viewport.
     fn column_headers(&self, cx: &mut gpui::Context<Self>) -> gpui::Div {
@@ -637,20 +714,32 @@ impl ProcessesView {
     /// 3px column-boundary drag strip (cursor: col-resize). Dragging a strip resizes the
     /// column to its **left**; the columns right of it shift over (Task-Manager semantics —
     /// owner spec 2026-12-11). Overflow past the viewport engages the horizontal scrollbar.
+    /// Double-clicking the strip auto-fits that column to its widest content (owner UX
+    /// request 2026-12-11).
     fn col_handle(&self, idx: usize, cx: &mut gpui::Context<Self>) -> gpui::Div {
         div()
             .w(px(COL_GAP))
             .flex_shrink_0()
             .h(px(tokens::heights::CTRL_XS))
             .cursor_col_resize()
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                this.col_drag = Some(ColDrag {
-                    handle: idx,
-                    start_x: event.position.x.as_f32(),
-                    start_w: this.col_w[idx],
-                });
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if event.click_count >= 2 {
+                        // Double-click: auto-fit this column; don't arm a drag (and clear any
+                        // stale one so a held mouse can't immediately override the fit).
+                        this.col_drag = None;
+                        this.auto_fit_column(idx, window, cx);
+                        return;
+                    }
+                    this.col_drag = Some(ColDrag {
+                        handle: idx,
+                        start_x: event.position.x.as_f32(),
+                        start_w: this.col_w[idx],
+                    });
+                    cx.notify();
+                }),
+            )
     }
 
     /// Vertical scrollbar for the process list: slim track + draggable thumb, geometry read
@@ -1734,6 +1823,95 @@ mod column_tests {
         assert!(
             (max_y - expected).abs() < 2.0,
             "scroll extent wrong: max_y={max_y}, expected {expected}"
+        );
+    }
+}
+
+/// Double-click column auto-fit (owner UX request 2026-12-11): the fit math is pure (an
+/// injected measure fn keeps it deterministic despite the noop headless text system), and the
+/// boundary double-click wiring is verified with a simulated `click_count: 2` event.
+#[cfg(test)]
+mod autofit_tests {
+    use super::test_harness::{open_view, sproc, sproc_friendly, synthetic_frame};
+    use super::*;
+
+    // 900×600 window geometry (see column_tests notes): boundary h0 — the strip that resizes
+    // Name (col 0) — is centered at x=657.5, header row y=60.
+    const HDR_Y: f32 = 60.0;
+    const H0_X: f32 = 657.5;
+
+    /// The fit math: widest content (indent + measured text + buffer), floored at MIN_COL_W.
+    #[test]
+    fn auto_fit_width_matches_widest_content_and_clamps_to_min() {
+        let (_app, mut win) = open_view();
+        // Deterministic fixture: one visible root (friendly "Google Chrome", 13 chars; count=1
+        // so no "(n)" suffix) + one background proc.
+        win.update(|v, _, cx| {
+            v.apply_frame(synthetic_frame(vec![
+                sproc_friendly(100, 1, "chrome.exe", "Google Chrome", true),
+                sproc(200, 2, "x.exe", false),
+            ]));
+            cx.notify();
+        });
+        // Fake measure: 10px per char.
+        let fake = |text: &str, _size: f32| (text.len() as f32) * 10.0;
+
+        // Name: widest = "Google Chrome" (13 chars) -> 130 + buffer, above the 120 min.
+        let name_w = win.update(|v, _, _| v.auto_fit_width(0, &fake));
+        assert_eq!(name_w, 13.0 * 10.0 + AUTOFIT_BUFFER);
+
+        // PID: widest pid "100"/"200" (3 chars) -> 30 + buffer = 34 < 40 min -> clamps to MIN.
+        let pid_w = win.update(|v, _, _| v.auto_fit_width(1, &fake));
+        assert_eq!(pid_w, MIN_COL_W[1], "narrow content must clamp to the column minimum");
+    }
+
+    /// The member indent must be included in the Name auto-fit width (a depth-2 member sits
+    /// INDENT_STEP right, so its label needs that much extra room).
+    #[test]
+    fn auto_fit_width_includes_member_indent() {
+        let (_app, mut win) = open_view();
+        // root.exe (root) -> mid.exe (depth 1) -> grandchild.exe (depth 2, indent 16).
+        win.update(|v, _, cx| {
+            v.apply_frame(synthetic_frame(vec![
+                sproc(100, 1, "root.exe", true),
+                sproc(101, 100, "mid.exe", false),
+                sproc(102, 101, "grandchild.exe", false),
+            ]));
+            cx.notify();
+        });
+        let fake = |text: &str, _size: f32| (text.len() as f32) * 10.0;
+        let name_w = win.update(|v, _, _| v.auto_fit_width(0, &fake));
+        // "grandchild.exe" (14 chars) at depth 2: 140 + indent 16 + buffer = 160 (beats root
+        // "root.exe (3)" at 114 and mid.exe at 74, and clears the 120 min).
+        let expected = 14.0 * 10.0 + INDENT_STEP + AUTOFIT_BUFFER;
+        assert_eq!(name_w, expected, "indent must widen the auto-fit");
+    }
+
+    /// Boundary double-click wiring: a `click_count: 2` mouse-down on the Name|PID boundary
+    /// auto-fits the Name column. The headless text system is a noop, so we assert col_w becomes
+    /// exactly what `auto_fit_width` yields with the window's measure (computed in-test through
+    /// the same production path) and that the column actually resized.
+    #[test]
+    fn double_click_boundary_auto_fits_name_column() {
+        let (_app, mut win) = open_view();
+        assert!(!win.read(|v, _| v.rows.is_empty()), "fixture rows expected");
+        let before = win.read(|v, _| v.col_w[0]);
+        let expected = win.update(|v, window, _| {
+            let w: &Window = window;
+            v.auto_fit_width(0, |text, size| measure_text(w, text, size))
+        });
+        win.simulate_event(MouseDownEvent {
+            position: point(px(H0_X), px(HDR_Y)),
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        let after = win.read(|v, _| v.col_w[0]);
+        assert_eq!(after, expected, "double-click must set the column to the auto-fit width");
+        assert!(
+            (after - before).abs() > 1.0,
+            "double-click must resize the column (before={before}, after={after})"
         );
     }
 }
