@@ -192,8 +192,12 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   expanded). Persisted as `nav=expanded|collapsed` in settings.ini; the settings dialog has a
   Navigation section (With labels / Icons only). Viewport/columns refit on toggle (688↔832 at
   900w). Suite 214/0/7. — lead
-- ⬜ **3.2** Keyboard-first + remappable shortcuts; layout editor (hide toolbar buttons). — lead/worker
-- ⬜ **3.3** Installer + Scoop bucket + portable exe + signed updates (mirror Arke model). — worker
+- 🟡 **3.2** Keyboard-first + remappable shortcuts; layout editor (hide toolbar buttons). — lead
+  **IN PROGRESS (owner 22:32 UTC "finish p3").**
+- 🟡 **3.3** Installer + Scoop bucket + portable exe + signed updates (mirror Arke model). — worker
+  **IN PROGRESS (owner 22:32 UTC "finish p3").** Buildable now: portable exe verify, installer
+  script, Scoop manifest. Blocked on owner resources: code-signing cert, update infra, Scoop
+  bucket repo — will surface, not guess.
 - ✅ **3.4** Benchmarks vs TM / Process Explorer; ARM64 build; crash-isolation review. — lead.
   **Benchmark round 1 DONE (2026-12-11 20:23 UTC):** 5-round cold-start protocol (alternating
   launch order, kill-verified, new-pid guards; footprint/WS/private bytes + idle/startup CPU +
@@ -247,34 +251,25 @@ Review: `docs/telemetry-perf-review.md` (`c3cd9e4`). Chunked P1→P2→P3, re-be
   Net graph updates at 0.5 Hz (honest averages); CPU/mem/disk per-tick unchanged.
   **PERF ARC COMPLETE: tick ~3.4 → ~1.6 ms; --bench p50 2.76 → 1.19 ms.**
 
-## TM feature parity (gaps recorded 2026-12-11 22:30 UTC — UNSCHEDULED, owner decision pending)
-
-Owner visual-passed 3.5 and asked when old-TM feature parity lands (e.g. Processes has no Net
-column; the Performance tab is far from TM's). Honest map — most of it is NOT currently on the
-board:
-
-- **Per-process Net column (Processes)** — ETW Kernel-Network. **Phase 4 (deferred)** —
-  genuinely hard (ETW session + per-flow aggregation; some providers need admin).
-- **GPU (machine-wide tile + detail pane)** — Phase 4 lists only per-process GPU counters; the
-  machine-wide tile (util %, dedicated/shared VRAM via DXGI, driver/DirectX info) is adjacent
-  but unscheduled. The detail pane (3D/Copy/Encode/Decode graphs) needs ETW/PDH GPU counters —
-  heavy. Temperature is vendor/WMI-dependent and the least reliable.
-- **Per-disk tiles (media type HDD/SSD + NVMe/SATA, per-disk %)** — not on the board. Per-disk
-  IO is queryable; media type via storage property/registry. New scope, medium.
-- **Per-adapter Net tiles (friendly name + S/R Kbps)** — not on the board. **Cheapest:**
-  `GetIfTable2` already returns per-interface octets every 2nd tick — keep per-interface rows +
-  names and the tiles become display work.
-- **CPU current clock (GHz next to %)** — not on the board. New small data source (ACPI/NT clock
-  query).
-- Memory tile is already at parity (used/total + %).
-
-Recommended parity order (cost/value): per-adapter Net tiles → per-disk tiles → CPU GHz →
-machine-wide GPU → GPU detail pane (ETW) → per-process Net (ETW, Phase 4).
-
 ## Phase 4 — Later (deferred)
 
-- ⬜ Per-process network via ETW (Kernel-Network provider).
+TM feature-parity gaps folded in here (owner 22:32 UTC: "add to p4"). Recommended internal
+order (cost/value): per-adapter Net tiles → per-disk tiles → CPU GHz → machine-wide GPU →
+GPU detail pane → per-process Net.
+
+- ⬜ Per-adapter Net tiles (friendly name + S/R Kbps). **Cheapest** — `GetIfTable2` already
+  returns per-interface octets every 2nd tick; keep per-interface rows + names, tiles are
+  display work.
+- ⬜ Per-disk tiles (media type HDD/SSD + NVMe/SATA, per-disk %). Per-disk IO queryable; media
+  type via storage property/registry. Medium.
+- ⬜ CPU current clock (GHz next to %). New small data source (ACPI/NT clock query).
+- ⬜ Machine-wide GPU tile (util %, dedicated/shared VRAM via DXGI, driver/DirectX info).
+- ⬜ GPU detail pane (3D/Copy/Encode/Decode graphs) — ETW/PDH GPU counters, heavy; temperature
+  vendor/WMI-dependent (least reliable).
+- ⬜ Per-process network via ETW (Kernel-Network provider) — genuinely hard (ETW session +
+  per-flow aggregation; some providers need admin).
 - ⬜ Per-process GPU counters. ⬜ App history. ⬜ Auto-update hardening.
+- Memory tile already at parity (used/total + %).
 
 ## Current focus
 
