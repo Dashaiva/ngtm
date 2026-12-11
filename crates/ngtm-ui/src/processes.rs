@@ -795,6 +795,12 @@ impl ProcessesView {
         self.shell = Some(shell);
     }
 
+    /// UI visibility drives the sampler tick rate (2.9 hide-to-tray): visible → fast tick
+    /// (1 Hz), hidden in the tray → slow tick (5 s). Called when the window is re-summoned.
+    pub(crate) fn set_ui_visible(&mut self, v: bool) {
+        self.sampler.set_visible(v);
+    }
+
     /// Hold the app-quit subscription (2.7c): dropping a gpui Subscription deregisters
     /// its callback, so the view keeps it alive until the app exits.
     pub(crate) fn keep_quit_subscription(&mut self, sub: gpui::Subscription) {
@@ -2527,9 +2533,11 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
                     while let Ok(ev) = shell.try_recv() {
                         match ev {
                             ShellEvent::Hotkey => {
+                                v.sampler.set_visible(true);
                                 v.status_msg = Some("Summoned with Ctrl+Alt+T".to_string());
                             }
                             ShellEvent::TrayActivate => {
+                                v.sampler.set_visible(true);
                                 v.status_msg = Some("Summoned from the tray".to_string());
                             }
                             ShellEvent::Quit => {

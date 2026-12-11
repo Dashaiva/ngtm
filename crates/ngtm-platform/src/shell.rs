@@ -38,9 +38,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetMessageW, GetCursorPos, GetWindowLongPtrW,
-    IsIconic, IsWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
-    HICON, ICONINFO, MF_STRING, MSG, SW_RESTORE, SW_SHOW, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+    HICON, ICONINFO, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_RIGHTBUTTON, WM_APP,
+    WM_COMMAND,
     WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP,
 };
 
@@ -227,6 +229,14 @@ unsafe extern "system" fn wndproc(
             match (wp as u32 & 0xFFFF) as usize {
                 MENU_SHOW => show_and_raise(state.main_hwnd),
                 MENU_EXIT => {
+                    // X now hides to tray instead of quitting, so the main window may be
+                    // hidden and gpui's frame pump idle. Re-show it so the quit event is
+                    // processed (show_and_raise wakes the event loop). Already visible =
+                    // the pump is running; no-op (no flash).
+                    let main = state.main_hwnd;
+                    if !main.is_null() && IsWindow(main) != 0 && IsWindowVisible(main) == 0 {
+                        show_and_raise(main);
+                    }
                     let _ = state.tx.send(ShellEvent::Quit);
                 }
                 _ => {}
@@ -255,6 +265,19 @@ fn show_and_raise(hwnd: HWND) {
             ShowWindow(hwnd, SW_SHOW);
         }
         SetForegroundWindow(hwnd);
+    }
+}
+
+/// Hide the main window without closing it (X = hide to tray, chunk 2.9). The app keeps
+/// running; Ctrl+Alt+T / tray double-click re-summon it via [`show_and_raise`]. Null/invalid
+/// hwnd = harmless no-op (R6).
+pub fn hide_main_window(hwnd: isize) {
+    // SAFETY: documented Win32 calls; a null/invalid hwnd fails the calls and returns.
+    unsafe {
+        let h = hwnd as HWND;
+        if !h.is_null() && IsWindow(h) != 0 {
+            ShowWindow(h, SW_HIDE);
+        }
     }
 }
 

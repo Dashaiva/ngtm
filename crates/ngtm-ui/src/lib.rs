@@ -46,7 +46,7 @@ pub fn run() {
             |window, cx| {
                 let view = cx.new(|cx| processes::ProcessesView::new(cx));
                 let weak = view.downgrade();
-                processes::schedule_frame_pump(window, weak);
+                processes::schedule_frame_pump(window, weak.clone());
                 // 2.7b: global hotkey + tray shell. gpui owns the main window's message
                 // loop and gpui 0.3 has no raw message hook, so the shell runs as its own
                 // hidden Win32 window on its own thread (ngtm_platform::shell). The HWND
@@ -65,6 +65,17 @@ pub fn run() {
                                     hwnd,
                                     ngtm_platform::shell::WINDOW_TITLE,
                                 );
+                                // 2.9: X-close hides to the tray instead of quitting — the app
+                                // is tray-resident, so Ctrl+Alt+T / tray must always be able to
+                                // bring it back. Veto the close, hide the window, and slow the
+                                // sampler tick. gpui's shutdown destroys the window directly
+                                // (windows.clear -> Drop -> DestroyWindow, no WM_CLOSE), so the
+                                // tray-Exit quit path is unaffected by this veto.
+                                window.on_window_should_close(cx, move |_window, cx| {
+                                    ngtm_platform::shell::hide_main_window(hwnd);
+                                    let _ = weak.update(cx, |v, _| v.set_ui_visible(false));
+                                    false
+                                });
                                 if let Some(shell) = ngtm_platform::shell::spawn_shell(hwnd) {
                                     let shell_hwnd = shell.shell_hwnd();
                                     view.update(cx, |v, _| v.install_shell(shell));
