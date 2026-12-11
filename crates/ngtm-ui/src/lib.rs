@@ -9,6 +9,7 @@
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod cols;
 pub mod icons;
 pub mod performance;
 pub mod processes;

@@ -42,6 +42,7 @@ use crate::run_dialog::RunDialog;
 use crate::services as services_page;
 use crate::startup::{self as startup_page, StartupRow};
 use crate::users::{self as users_page, UserRow};
+use crate::cols::{self, ColDrag};
 use crate::tokens::{self, Theme};
 use crate::widgets;
 
@@ -127,8 +128,10 @@ pub struct ProcessesView {
     col_w: [f32; 4],
     /// Viewport width the column widths were last refit against (drives the resize hook).
     last_viewport: f32,
-    /// Active column-resize drag, if any.
-    col_drag: Option<ColDrag>,
+    /// Active column-resize drag, if any. Shared by every tabular page (2.9): the handle
+    /// strips arm it, the full-window catcher in `render` applies it to the active page's
+    /// column state.
+    pub(crate) col_drag: Option<ColDrag>,
     /// Expanded app groups (root pids). Collapsed by default, like Task Manager.
     expanded: HashSet<u32>,
     /// Section-level collapse (owner request 2026-12-11): clicking a section header hides its
@@ -149,6 +152,12 @@ pub struct ProcessesView {
     icons: HashMap<u32, Option<Arc<Image>>>,
     /// Startup page (2.6a): the one-shot snapshot, re-fetched on every page activation.
     startup: Option<Vec<StartupRow>>,
+    /// Natural (enumeration) order of the Startup snapshot — resorts reset from it (2.9),
+    /// same contract as the Processes `natural` field.
+    startup_natural: Vec<StartupRow>,
+    /// Startup column widths / sort state (chunk 2.9: shared column machinery).
+    pub(crate) startup_cols: cols::TabCols<3>,
+    startup_sort: Option<(startup_page::SortCol, bool)>,
     /// exe path (lowercased) → icon, fed by the same worker via [`IconKey::Path`].
     startup_icons: HashMap<String, Option<Arc<Image>>>,
     /// exe paths with a request in flight (dedupe).
@@ -160,6 +169,11 @@ pub struct ProcessesView {
     /// Services page (2.6b): snapshot (re-fetched on activation + after every action reply)
     /// and the selection (SCM key name).
     services: Option<Vec<services_page::ServiceRow>>,
+    /// Natural (SCM enumeration) order of the Services snapshot (2.9).
+    services_natural: Vec<services_page::ServiceRow>,
+    /// Services column widths / sort state (chunk 2.9).
+    pub(crate) services_cols: cols::TabCols<4>,
+    services_sort: Option<(services_page::SortCol, bool)>,
     selected_service: Option<String>,
     /// Details page (2.6c): activation-time snapshot of the selected process (row +
     /// on-demand extras). None = no selection (caption path).
@@ -169,6 +183,11 @@ pub struct ProcessesView {
     last_cpu_map: HashMap<u32, f64>,
     /// Users page (2.7a): activation-time snapshot (sessions + one-shot pid→session map).
     users: Option<Vec<UserRow>>,
+    /// Natural (enumeration) order of the Users snapshot (2.9).
+    users_natural: Vec<UserRow>,
+    /// Users column widths / sort state (chunk 2.9).
+    pub(crate) users_cols: cols::TabCols<6>,
+    users_sort: Option<(users_page::SortCol, bool)>,
     /// Global hotkey + tray shell (2.7b): installed by the window init (lib.rs) once the
     /// shell thread is up; polled by the frame pump.
     shell: Option<ShellHandle>,
@@ -204,27 +223,14 @@ pub struct SortSpec {
 /// First click on a column sorts ascending; re-click flips to descending; a third click
 /// returns to the natural (unsorted) order. Clicking a different column starts it at up.
 fn toggle_sort(current: Option<SortSpec>, col: SortColumn) -> Option<SortSpec> {
-    match current {
-        None => Some(SortSpec { column: col, desc: false }),
-        Some(s) if s.column == col => {
-            if s.desc {
-                None
-            } else {
-                Some(SortSpec { column: col, desc: true })
-            }
-        }
-        Some(_) => Some(SortSpec { column: col, desc: false }),
-    }
+    // The shared three-state cycle lives in `crate::cols` (2.9): every tabular page uses
+    // the same up → down → default rule.
+    cols::cycle(current.map(|s| (s.column, s.desc)), col)
+        .map(|(column, desc)| SortSpec { column, desc })
 }
 
-/// Active column-resize drag (boundary strip down until mouse up anywhere). `handle` is the
-/// index of the column being resized (the one to the strip's left).
-#[derive(Clone, Copy)]
-struct ColDrag {
-    handle: usize,
-    start_x: f32,
-    start_w: f32,
-}
+// Column-resize drag state ([`ColDrag`]) lives in `crate::cols` since chunk 2.9: the
+// tabular pages share the drag type with this page.
 
 /// Column width minimums (px), design-language.md §5. The max is dynamic: see
 /// [`ProcessesView::max_col_w`] — a fixed cap would contradict the viewport-driven Name
@@ -545,15 +551,24 @@ impl ProcessesView {
             icon_pending: HashSet::new(),
             icons: HashMap::new(),
             startup: None,
+            startup_natural: Vec::new(),
+            startup_cols: startup_page::initial_cols(),
+            startup_sort: None,
             startup_icons: HashMap::new(),
             path_pending: HashSet::new(),
             svc_req_tx,
             svc_rx,
             services: None,
+            services_natural: Vec::new(),
+            services_cols: services_page::initial_cols(),
+            services_sort: None,
             selected_service: None,
             details: None,
             last_cpu_map: HashMap::new(),
             users: None,
+            users_natural: Vec::new(),
+            users_cols: users_page::initial_cols(),
+            users_sort: None,
             shell: None,
             quit_sub: None,
             #[cfg(test)]
@@ -672,6 +687,115 @@ impl ProcessesView {
         }
     }
 
+    // --- chunk 2.9: tab column state (Startup / Services / Users) ---
+    // The pages live in their own modules; these methods are the view-side half of the
+    // shared machinery (`crate::cols`): sort toggles, resorts from the natural snapshot,
+    // and double-click auto-fits.
+
+    pub(crate) fn toggle_startup_sort(&mut self, col: startup_page::SortCol) {
+        self.startup_sort = cols::cycle(self.startup_sort, col);
+        self.resort_startup();
+    }
+
+    pub(crate) fn toggle_services_sort(&mut self, col: services_page::SortCol) {
+        self.services_sort = cols::cycle(self.services_sort, col);
+        self.resort_services();
+    }
+
+    pub(crate) fn toggle_users_sort(&mut self, col: users_page::SortCol) {
+        self.users_sort = cols::cycle(self.users_sort, col);
+        self.resort_users();
+    }
+
+    pub(crate) fn resort_startup(&mut self) {
+        if let Some(rows) = self.startup.as_mut() {
+            *rows = self.startup_natural.clone();
+            startup_page::resort(rows, self.startup_sort);
+        }
+    }
+
+    pub(crate) fn resort_services(&mut self) {
+        if let Some(rows) = self.services.as_mut() {
+            *rows = self.services_natural.clone();
+            services_page::resort(rows, self.services_sort);
+        }
+    }
+
+    pub(crate) fn resort_users(&mut self) {
+        if let Some(rows) = self.users.as_mut() {
+            *rows = self.users_natural.clone();
+            users_page::resort(rows, self.users_sort);
+        }
+    }
+
+    /// Double-click auto-fit for a Startup column: widest content (real text system) clamped
+    /// into [min, viewport max] — same contract as the Processes auto-fit.
+    pub(crate) fn auto_fit_startup(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let idx = idx.min(2);
+        let rows: &[StartupRow] = self.startup.as_deref().unwrap_or(&[]);
+        let win_ref: &Window = window;
+        let w = startup_page::auto_fit_width(rows, idx, |text, size| {
+            measure_text(win_ref, text, size)
+        });
+        let viewport_w =
+            (window.bounds().size.width.as_f32() - widgets::SIDEBAR_W - SB_W).max(0.0);
+        let max_w = self
+            .startup_cols
+            .max_col_w(idx, startup_page::chrome(), viewport_w)
+            .max(self.startup_cols.min[idx]);
+        self.startup_cols.w[idx] = w.clamp(self.startup_cols.min[idx], max_w);
+        cx.notify();
+    }
+
+    pub(crate) fn auto_fit_services(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let idx = idx.min(3);
+        let rows: &[services_page::ServiceRow] = self.services.as_deref().unwrap_or(&[]);
+        let win_ref: &Window = window;
+        let w = services_page::auto_fit_width(rows, idx, |text, size| {
+            measure_text(win_ref, text, size)
+        });
+        let viewport_w =
+            (window.bounds().size.width.as_f32() - widgets::SIDEBAR_W - SB_W).max(0.0);
+        let max_w = self
+            .services_cols
+            .max_col_w(idx, services_page::chrome(), viewport_w)
+            .max(self.services_cols.min[idx]);
+        self.services_cols.w[idx] = w.clamp(self.services_cols.min[idx], max_w);
+        cx.notify();
+    }
+
+    pub(crate) fn auto_fit_users(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let idx = idx.min(5);
+        let rows: &[UserRow] = self.users.as_deref().unwrap_or(&[]);
+        let win_ref: &Window = window;
+        let w = users_page::auto_fit_width(rows, idx, |text, size| {
+            measure_text(win_ref, text, size)
+        });
+        let viewport_w =
+            (window.bounds().size.width.as_f32() - widgets::SIDEBAR_W - SB_W).max(0.0);
+        let max_w = self
+            .users_cols
+            .max_col_w(idx, users_page::chrome(), viewport_w)
+            .max(self.users_cols.min[idx]);
+        self.users_cols.w[idx] = w.clamp(self.users_cols.min[idx], max_w);
+        cx.notify();
+    }
+
     /// Pump the app identity icon pipeline (chunk 2.4c + 2.6a): collect finished
     /// extractions, then request the missing ones — process rows (pid keys) and, while the
     /// Startup list is loaded, its rows (exe-path keys). Returns true when at least one icon
@@ -723,7 +847,11 @@ impl ProcessesView {
     /// listings. Icon-cache entries no row references are dropped on reload.
     fn load_startup(&mut self) {
         let apps = list_startup_apps();
-        self.startup = Some(startup_page::build_rows(&apps));
+        let rows = startup_page::build_rows(&apps);
+        self.startup_natural = rows.clone();
+        self.startup = Some(rows);
+        // Keep the active sort across reloads (2.9) — same contract as the frame path.
+        self.resort_startup();
         let live: HashSet<String> = self
             .startup
             .as_ref()
@@ -738,7 +866,10 @@ impl ProcessesView {
     /// action reply (an action changes the state by definition). SCM enumeration is a few ms.
     fn load_services(&mut self) {
         let svcs = list_services();
-        self.services = Some(services_page::build_rows(&svcs));
+        let rows = services_page::build_rows(&svcs);
+        self.services_natural = rows.clone();
+        self.services = Some(rows);
+        self.resort_services();
     }
 
     /// Load the Details snapshot (2.6c): the selected process's latest per-tick row merged
@@ -780,12 +911,11 @@ impl ProcessesView {
         for p in procs.iter() {
             sid_map.insert(p.pid, session_of_pid(p.pid));
         }
-        self.users = Some(users_page::build_rows(
-            &sessions,
-            procs,
-            &self.last_cpu_map,
-            &sid_map,
-        ));
+        let rows =
+            users_page::build_rows(&sessions, procs, &self.last_cpu_map, &sid_map);
+        self.users_natural = rows.clone();
+        self.users = Some(rows);
+        self.resort_users();
     }
 
     /// Install the global-hotkey/tray shell (2.7b) — called from the window init (lib.rs)
@@ -1379,6 +1509,7 @@ impl ProcessesView {
         &self,
         theme: Theme,
         cx: &mut gpui::Context<Self>,
+        scroll_x: f32,
         overflow_x: f32,
         viewport_w: f32,
     ) -> gpui::Div {
@@ -1386,7 +1517,7 @@ impl ProcessesView {
         // Same min <= max guard as the vertical thumb (tiny-window crash, owner 2026-12-11).
         let min_thumb = SB_MIN_THUMB.min(viewport_w.max(0.0));
         let thumb_w = (viewport_w * viewport_w / (viewport_w + overflow_x)).clamp(min_thumb, viewport_w.max(0.0));
-        let progress = (self.scroll_x / overflow_x).clamp(0.0, 1.0);
+        let progress = (scroll_x / overflow_x).clamp(0.0, 1.0);
         let spacer_w = progress * (viewport_w - thumb_w);
         let thumb = div()
             .id("scroll-thumb-h")
@@ -1398,7 +1529,7 @@ impl ProcessesView {
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
                 this.h_thumb_drag = Some(ThumbDrag {
                     start_mouse: event.position.x.as_f32(),
-                    start_offset: this.scroll_x,
+                    start_offset: scroll_x,
                     track_len: viewport_w,
                     content_len: viewport_w + overflow_x,
                     max_off: overflow_x,
@@ -2072,7 +2203,7 @@ impl Render for ProcessesView {
                     // children, squashing the 12px scrollbar.
                 );
             if overflow_x > 0.5 {
-                content = content.child(self.h_scrollbar(theme, cx, overflow_x, viewport_w));
+                content = content.child(self.h_scrollbar(theme, cx, self.scroll_x, overflow_x, viewport_w));
             }
         } else if self.active_page == "Performance" {
             // Chunk 2.5: sparkline cards fed by the sampler's ring buffer. The snapshot takes
@@ -2090,34 +2221,90 @@ impl Render for ProcessesView {
                     .child(performance::page(theme, &history, self.num_cpus)),
             );
         } else if self.active_page == "Startup" {
-            // Chunk 2.6a: precomputed rows from the activation-time snapshot; icons render
-            // from the shared worker cache. Same scroll-wrapper pattern as Performance.
+            // Chunk 2.9: full column machinery on every tabular tab — sortable headers
+            // (three-state cycle), boundary drag strips (double-click = auto-fit), viewport
+            // refit, and the horizontal-scrollbar fallback when all minimums overflow.
+            let chrome = startup_page::chrome();
+            if self.startup_cols.needs_refit(viewport_w) {
+                self.startup_cols.refit_to(chrome, viewport_w);
+            }
+            self.startup_cols.clamp_scroll_x(chrome, viewport_w);
+            let overflow = self.startup_cols.overflow_x(chrome, viewport_w);
+            // Chunk 2.6a rows: activation-time snapshot; icons from the shared worker cache.
             let rows: &[StartupRow] = self.startup.as_deref().unwrap_or(&[]);
-            content = content.child(
-                div()
-                    .id("startup-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(startup_page::page(theme, rows, &self.startup_icons)),
-            );
+            let mut page_col = div()
+                .flex()
+                .flex_col()
+                .child(startup_page::header(theme, &self.startup_cols, self.startup_sort, cx))
+                .child(div().h(px(1.0)).bg(rgb(theme.line)))
+                .child(
+                    // Rows scroll vertically inside the wrapper; the header stays fixed
+                    // (same split as the Processes page).
+                    div()
+                        .id("startup-scroll")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .min_w(px(0.))
+                        .overflow_y_scroll()
+                        .child(startup_page::rows(
+                            theme,
+                            rows,
+                            &self.startup_icons,
+                            &self.startup_cols,
+                            cx,
+                        )),
+                );
+            if overflow > 0.5 {
+                page_col = page_col.child(self.h_scrollbar(
+                    theme,
+                    cx,
+                    self.startup_cols.scroll_x,
+                    overflow,
+                    viewport_w,
+                ));
+            }
+            content = content.child(page_col);
         } else if self.active_page == "Services" {
-            // Chunk 2.6b: SCM snapshot (activation + post-action refresh); rows select on
-            // click, Start/Stop live in the toolbar. Same scroll-wrapper pattern.
-            let rows: &[services_page::ServiceRow] = self.services.as_deref().unwrap_or(&[]);
-            content = content.child(
-                div()
-                    .id("services-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(services_page::page(
-                        theme,
-                        rows,
-                        self.selected_service.as_deref(),
-                        cx,
-                    )),
-            );
+            // Chunk 2.9 column machinery + 2.6b data: SCM snapshot (activation + post-action
+            // refresh); rows select on click, Start/Stop live in the toolbar.
+            let chrome = services_page::chrome();
+            if self.services_cols.needs_refit(viewport_w) {
+                self.services_cols.refit_to(chrome, viewport_w);
+            }
+            self.services_cols.clamp_scroll_x(chrome, viewport_w);
+            let overflow = self.services_cols.overflow_x(chrome, viewport_w);
+            let rows: &[services_page::ServiceRow] =
+                self.services.as_deref().unwrap_or(&[]);
+            let mut page_col = div()
+                .flex()
+                .flex_col()
+                .child(services_page::header(theme, &self.services_cols, self.services_sort, cx))
+                .child(div().h(px(1.0)).bg(rgb(theme.line)))
+                .child(
+                    div()
+                        .id("services-scroll")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .min_w(px(0.))
+                        .overflow_y_scroll()
+                        .child(services_page::rows(
+                            theme,
+                            rows,
+                            self.selected_service.as_deref(),
+                            &self.services_cols,
+                            cx,
+                        )),
+                );
+            if overflow > 0.5 {
+                page_col = page_col.child(self.h_scrollbar(
+                    theme,
+                    cx,
+                    self.services_cols.scroll_x,
+                    overflow,
+                    viewport_w,
+                ));
+            }
+            content = content.child(page_col);
         } else if self.active_page == "Details" {
             // Chunk 2.6c: activation-time snapshot of the selected process's details.
             content = content.child(
@@ -2129,16 +2316,39 @@ impl Render for ProcessesView {
                     .child(details_page::page(theme, self.details.as_ref())),
             );
         } else if self.active_page == "Users" {
-            // Chunk 2.7a: activation-time session snapshot; rows aggregate per session.
+            // Chunk 2.9 column machinery + 2.7a data: activation-time session snapshot;
+            // rows aggregate per session.
+            let chrome = users_page::chrome();
+            if self.users_cols.needs_refit(viewport_w) {
+                self.users_cols.refit_to(chrome, viewport_w);
+            }
+            self.users_cols.clamp_scroll_x(chrome, viewport_w);
+            let overflow = self.users_cols.overflow_x(chrome, viewport_w);
             let rows: &[UserRow] = self.users.as_deref().unwrap_or(&[]);
-            content = content.child(
-                div()
-                    .id("users-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(users_page::page(theme, rows)),
-            );
+            let mut page_col = div()
+                .flex()
+                .flex_col()
+                .child(users_page::header(theme, &self.users_cols, self.users_sort, cx))
+                .child(div().h(px(1.0)).bg(rgb(theme.line)))
+                .child(
+                    div()
+                        .id("users-scroll")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .min_w(px(0.))
+                        .overflow_y_scroll()
+                        .child(users_page::rows(theme, rows, &self.users_cols, cx)),
+                );
+            if overflow > 0.5 {
+                page_col = page_col.child(self.h_scrollbar(
+                    theme,
+                    cx,
+                    self.users_cols.scroll_x,
+                    overflow,
+                    viewport_w,
+                ));
+            }
+            content = content.child(page_col);
         } else {
             let when = match self.active_page.as_str() {
                 _ => "a later chunk",
@@ -2438,15 +2648,56 @@ impl Render for ProcessesView {
                 .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                     if let Some(drag) = this.col_drag {
                         // Uniform: every strip resizes the column to its left; columns right
-                        // of it shift over (they're pulled along with the boundary).
+                        // of it shift over (they're pulled along with the boundary). Applied
+                        // to the active page's column state (2.9: all tabular tabs share the
+                        // drag; only the visible page's handles can arm it).
                         let dx = event.position.x.as_f32() - drag.start_x;
-                        // max_w can drop below MIN_COL_W on a tiny viewport — floor it so the
-                        // clamp never sees min > max (same crash class as the scrollbar thumbs).
-                        let max_w = this
-                            .max_col_w(drag.handle, viewport_w)
-                            .max(MIN_COL_W[drag.handle]);
-                        this.col_w[drag.handle] =
-                            (drag.start_w + dx).clamp(MIN_COL_W[drag.handle], max_w);
+                        match this.active_page.as_str() {
+                            "Processes" => {
+                                // max_w can drop below MIN_COL_W on a tiny viewport — floor
+                                // it so the clamp never sees min > max (same crash class as
+                                // the scrollbar thumbs).
+                                let max_w = this
+                                    .max_col_w(drag.handle, viewport_w)
+                                    .max(MIN_COL_W[drag.handle]);
+                                this.col_w[drag.handle] =
+                                    (drag.start_w + dx).clamp(MIN_COL_W[drag.handle], max_w);
+                            }
+                            "Startup" => {
+                                if drag.handle < this.startup_cols.w.len() {
+                                    let chrome = startup_page::chrome();
+                                    let max_w = this
+                                        .startup_cols
+                                        .max_col_w(drag.handle, chrome, viewport_w)
+                                        .max(this.startup_cols.min[drag.handle]);
+                                    this.startup_cols.w[drag.handle] = (drag.start_w + dx)
+                                        .clamp(this.startup_cols.min[drag.handle], max_w);
+                                }
+                            }
+                            "Services" => {
+                                if drag.handle < this.services_cols.w.len() {
+                                    let chrome = services_page::chrome();
+                                    let max_w = this
+                                        .services_cols
+                                        .max_col_w(drag.handle, chrome, viewport_w)
+                                        .max(this.services_cols.min[drag.handle]);
+                                    this.services_cols.w[drag.handle] = (drag.start_w + dx)
+                                        .clamp(this.services_cols.min[drag.handle], max_w);
+                                }
+                            }
+                            "Users" => {
+                                if drag.handle < this.users_cols.w.len() {
+                                    let chrome = users_page::chrome();
+                                    let max_w = this
+                                        .users_cols
+                                        .max_col_w(drag.handle, chrome, viewport_w)
+                                        .max(this.users_cols.min[drag.handle]);
+                                    this.users_cols.w[drag.handle] = (drag.start_w + dx)
+                                        .clamp(this.users_cols.min[drag.handle], max_w);
+                                }
+                            }
+                            _ => {}
+                        }
                         cx.notify();
                         return;
                     }
@@ -2469,7 +2720,16 @@ impl Render for ProcessesView {
                         } else {
                             1.0
                         };
-                        this.scroll_x = (drag.start_offset + dx * scale).clamp(0.0, drag.max_off);
+                        let new_off = (drag.start_offset + dx * scale).clamp(0.0, drag.max_off);
+                        // The horizontal scrollbar is shared by every tabular page (2.9) —
+                        // the drag moves the active page's offset.
+                        match this.active_page.as_str() {
+                            "Processes" => this.scroll_x = new_off,
+                            "Startup" => this.startup_cols.scroll_x = new_off,
+                            "Services" => this.services_cols.scroll_x = new_off,
+                            "Users" => this.users_cols.scroll_x = new_off,
+                            _ => {}
+                        }
                         cx.notify();
                     }
                 }))

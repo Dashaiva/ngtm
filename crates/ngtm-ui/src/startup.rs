@@ -17,26 +17,39 @@
 //!
 //! Icons: the view's icon worker handles `IconKey::Path` requests; this module only renders
 //! whatever the cache holds (reserved slot when absent — same no-jump rule as Processes).
-//! v1 is source-ordered with fixed columns (no sort/resize yet — the list is short; TM
-//! parity first, interaction parity later).
+//!
+//! Chunk 2.9: full column machinery — sortable headers (three-state cycle), boundary drag
+//! strips (double-click = auto-fit), viewport refit, horizontal scrollbar fallback. The
+//! shared rules live in [`crate::cols`]; the sort state and resort live on the view.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
     div, img, prelude::*, px, rgb, AnyElement, Image, ImageSource, IntoElement,
+    MouseButton, MouseDownEvent,
 };
 
+use crate::cols::{self, TabCols};
+use crate::processes::ProcessesView;
 use crate::tokens::{self, Theme};
 
-/// Fixed column widths (v1: no sort/resize). The icon slot mirrors the Processes row slot
-/// (16px glyph + 6px gap) so the two pages feel like one app.
+/// Initial column widths (px). Command is the flexible column (its `TabCols` entry starts
+/// at the 0 sentinel and is derived from the viewport on the first refit). The icon slot
+/// mirrors the Processes row slot (16px glyph + 6px gap) so the two pages feel like one app.
 pub const NAME_W: f32 = 260.0;
 pub const STATUS_W: f32 = 90.0;
 pub const ICON_SIZE: f32 = 16.0;
 pub const ICON_GAP: f32 = 6.0;
+/// Minimum column widths (px) — drag/auto-fit clamps never go below these.
+pub const MIN_NAME: f32 = 120.0;
+pub const MIN_STATUS: f32 = 70.0;
+pub const MIN_COMMAND: f32 = 140.0;
 
 /// One rendered startup row, precomputed at load (the render stays side-effect free).
+/// `Clone` backs the natural-order snapshot (2.9 resorts); `PartialEq`/`Debug` back the
+/// unit tests.
+#[derive(Clone, PartialEq, Debug)]
 pub struct StartupRow {
     /// Display name: FileDescription when known, else the source name (value name / stem).
     pub name: String,
@@ -95,51 +108,182 @@ pub fn icon_key(row: &StartupRow) -> Option<String> {
     row.exe_path.clone()
 }
 
-/// The Startup page: header row + one row per entry. Empty list renders a caption, never a
-/// blank mystery. Icons come from the shared worker cache (`None` = reserved empty slot).
-pub fn page(
+// ---------------------------------------------------------------------------
+// Chunk 2.9: column machinery (shared rules in `crate::cols`).
+// ---------------------------------------------------------------------------
+
+/// Sortable columns of the startup list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortCol {
+    Name,
+    Status,
+    Command,
+}
+
+/// Strip chrome: side pads + one boundary strip per column (including after the last,
+/// matching the header's handle-per-column layout) + the reserved icon slot.
+pub fn chrome() -> f32 {
+    cols::LEFT_PAD + cols::RIGHT_PAD + cols::COL_GAP * 3.0 + ICON_SIZE + ICON_GAP
+}
+
+/// Initial column state: designed widths, Command flexible.
+pub fn initial_cols() -> TabCols<3> {
+    TabCols::new(
+        [NAME_W, STATUS_W, 0.0],
+        [MIN_NAME, MIN_STATUS, MIN_COMMAND],
+        2,
+    )
+}
+
+/// Re-order rows in place by the spec (`None` = natural order, no change — the view resets
+/// from the natural snapshot before calling). Stable sort: ties keep the platform's
+/// enumeration order, so repeated sorts are deterministic.
+pub fn resort(rows: &mut [StartupRow], spec: Option<(SortCol, bool)>) {
+    let Some((col, desc)) = spec else { return };
+    rows.sort_by(|a, b| {
+        let o = match col {
+            SortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortCol::Status => a.status.cmp(b.status),
+            SortCol::Command => a.command.to_lowercase().cmp(&b.command.to_lowercase()),
+        };
+        if desc {
+            o.reverse()
+        } else {
+            o
+        }
+    });
+}
+
+/// Smallest width at which column `idx` shows every row's content in full: the widest
+/// content (measured text + [`cols::AUTOFIT_BUFFER`]), floored at the column minimum. The
+/// measure fn is injected so the fit math is unit-testable headlessly — the test platform's
+/// `NoopTextSystem` can't shape text.
+pub fn auto_fit_width<F: Fn(&str, f32) -> f32>(
+    rows: &[StartupRow],
+    idx: usize,
+    measure: F,
+) -> f32 {
+    let mins = [MIN_NAME, MIN_STATUS, MIN_COMMAND];
+    let mut widest = mins[idx.min(2)];
+    for row in rows {
+        let (text, size) = match idx {
+            0 => (row.name.as_str(), tokens::type_scale::BODY),
+            1 => (row.status, tokens::type_scale::SECONDARY),
+            _ => (row.command.as_str(), tokens::type_scale::SECONDARY),
+        };
+        let w = measure(text, size) + cols::AUTOFIT_BUFFER;
+        if w > widest {
+            widest = w;
+        }
+    }
+    widest
+}
+
+/// The sortable header strip: cells sized from `cols`, boundary drag strips between them,
+/// shifted by `scroll_x` and clipped at the viewport (same strip pattern as Processes).
+pub fn header(
+    theme: Theme,
+    cols: &TabCols<3>,
+    sort: Option<(SortCol, bool)>,
+    cx: &mut gpui::Context<ProcessesView>,
+) -> gpui::Div {
+    let act = |col: SortCol| -> Option<bool> {
+        match sort {
+            Some((c, desc)) if c == col => Some(desc),
+            _ => None,
+        }
+    };
+    let mut inner = div()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .ml(px(-cols.scroll_x));
+    inner = inner.child(div().w(px(cols::LEFT_PAD)).flex_shrink_0());
+    // Icon-slot spacer: aligns the Name column under the rows' reserved icon slot.
+    inner = inner
+        .child(div().w(px(ICON_SIZE)).mr(px(ICON_GAP)).flex_shrink_0());
+    inner = inner.child(
+        cols::header_cell(
+            "startup-hdr-name",
+            "Name",
+            cols.w[0],
+            act(SortCol::Name),
+            false,
+            theme,
+        )
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+            this.toggle_startup_sort(SortCol::Name);
+            cx.notify();
+        })),
+    );
+    inner = inner.child(col_handle(0, cx));
+    inner = inner.child(
+        cols::header_cell(
+            "startup-hdr-status",
+            "Status",
+            cols.w[1],
+            act(SortCol::Status),
+            false,
+            theme,
+        )
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+            this.toggle_startup_sort(SortCol::Status);
+            cx.notify();
+        })),
+    );
+    inner = inner.child(col_handle(1, cx));
+    inner = inner.child(
+        cols::header_cell(
+            "startup-hdr-command",
+            "Command",
+            cols.w[2],
+            act(SortCol::Command),
+            false,
+            theme,
+        )
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+            this.toggle_startup_sort(SortCol::Command);
+            cx.notify();
+        })),
+    );
+    inner = inner.child(col_handle(2, cx));
+    inner = inner.child(div().w(px(cols::RIGHT_PAD)).flex_shrink_0());
+    div().w_full().overflow_hidden().flex().child(inner)
+}
+
+/// Boundary drag strip for a Startup column: single-click arms the resize drag (the
+/// full-window catcher in `render` applies it), double-click auto-fits the column.
+fn col_handle(idx: usize, cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
+    cols::col_handle().on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+            if event.click_count >= 2 {
+                // Double-click: auto-fit this column; don't arm a drag (and clear any stale
+                // one so a held mouse can't immediately override the fit).
+                this.col_drag = None;
+                this.auto_fit_startup(idx, window, cx);
+                return;
+            }
+            this.col_drag = Some(cols::ColDrag {
+                handle: idx,
+                start_x: event.position.x.as_f32(),
+                start_w: this.startup_cols.w[idx],
+            });
+            cx.notify();
+        }),
+    )
+}
+
+/// One row per startup entry: full-width hover wash with the fixed-width column strip
+/// inside, shifted by `scroll_x` (chunk 2.9 — same strip pattern as the Processes rows).
+pub fn rows(
     theme: Theme,
     rows: &[StartupRow],
     icons: &HashMap<String, Option<Arc<Image>>>,
-) -> impl IntoElement {
-    let mut col = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        // Header row: caption labels aligned with the row columns (icon slot spacer first).
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .px(px(tokens::spacing::S16))
-                .pb(px(tokens::spacing::S8))
-                .child(div().w(px(ICON_SIZE)).mr(px(ICON_GAP)).flex_shrink_0())
-                .child(
-                    div()
-                        .w(px(NAME_W))
-                        .flex_shrink_0()
-                        .text_size(px(tokens::type_scale::CAPTION))
-                        .text_color(rgb(theme.text_tertiary))
-                        .child("Name"),
-                )
-                .child(
-                    div()
-                        .w(px(STATUS_W))
-                        .flex_shrink_0()
-                        .text_size(px(tokens::type_scale::CAPTION))
-                        .text_color(rgb(theme.text_tertiary))
-                        .child("Status"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(tokens::type_scale::CAPTION))
-                        .text_color(rgb(theme.text_tertiary))
-                        .child("Command"),
-                ),
-        )
-        .child(div().w_full().h(px(1.0)).bg(rgb(theme.line)));
+    cols: &TabCols<3>,
+    _cx: &mut gpui::Context<ProcessesView>,
+) -> gpui::Div {
+    let mut col = div().w_full().flex().flex_col();
 
     if rows.is_empty() {
         return col.child(
@@ -171,6 +315,55 @@ pub fn page(
         } else {
             theme.text
         };
+        let mut inner = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .ml(px(-cols.scroll_x));
+        inner = inner.child(div().w(px(cols::LEFT_PAD)).flex_shrink_0());
+        inner = inner.child(
+            div()
+                .w(px(ICON_SIZE))
+                .h(px(ICON_SIZE))
+                .mr(px(ICON_GAP))
+                .flex_shrink_0()
+                .child(icon_slot),
+        );
+        inner = inner.child(
+            div()
+                .w(px(cols.w[0]))
+                .flex_shrink_0()
+                .truncate()
+                .text_size(px(tokens::type_scale::BODY))
+                .text_color(rgb(name_color))
+                .child(row.name.clone()),
+        );
+        inner = inner.child(div().w(px(cols::COL_GAP)).flex_shrink_0());
+        inner = inner.child(
+            div()
+                .w(px(cols.w[1]))
+                .flex_shrink_0()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(if row.disabled {
+                    theme.text_disabled
+                } else {
+                    theme.text_secondary
+                }))
+                .child(row.status),
+        );
+        inner = inner.child(div().w(px(cols::COL_GAP)).flex_shrink_0());
+        inner = inner.child(
+            div()
+                .w(px(cols.w[2]))
+                .flex_shrink_0()
+                .truncate()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(theme.text_secondary))
+                .child(row.command.clone()),
+        );
+        inner = inner.child(div().w(px(cols::COL_GAP)).flex_shrink_0());
+        inner = inner.child(div().w(px(cols::RIGHT_PAD)).flex_shrink_0());
+
         col = col.child(
             div()
                 .id(("startup-row", idx))
@@ -179,46 +372,8 @@ pub fn page(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .px(px(tokens::spacing::S16))
                 .hover(|d| d.bg(rgb(theme.wash)))
-                .child(
-                    div()
-                        .w(px(ICON_SIZE))
-                        .h(px(ICON_SIZE))
-                        .mr(px(ICON_GAP))
-                        .flex_shrink_0()
-                        .child(icon_slot),
-                )
-                .child(
-                    div()
-                        .w(px(NAME_W))
-                        .flex_shrink_0()
-                        .truncate()
-                        .text_size(px(tokens::type_scale::BODY))
-                        .text_color(rgb(name_color))
-                        .child(row.name.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(STATUS_W))
-                        .flex_shrink_0()
-                        .text_size(px(tokens::type_scale::SECONDARY))
-                        .text_color(rgb(if row.disabled {
-                            theme.text_disabled
-                        } else {
-                            theme.text_secondary
-                        }))
-                        .child(row.status),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(tokens::type_scale::SECONDARY))
-                        .text_color(rgb(theme.text_secondary))
-                        .child(row.command.clone()),
-                ),
+                .child(inner),
         );
     }
     col
@@ -296,5 +451,88 @@ mod tests {
         let apps = vec![app("X", r"C:\Windows\does-not-exist\x.exe", Some(true))];
         let rows = build_rows(&apps);
         assert_eq!(icon_key(&rows[0]), None);
+    }
+
+    // --- chunk 2.9: column machinery ---
+
+    fn row(name: &str, command: &str, disabled: bool) -> StartupRow {
+        StartupRow {
+            name: name.to_string(),
+            command: command.to_string(),
+            status: if disabled { "Disabled" } else { "Enabled" },
+            disabled,
+            exe_path: None,
+        }
+    }
+
+    fn sample() -> Vec<StartupRow> {
+        vec![
+            row("Zedo", r"C:\z\zedo.exe", false),
+            row("Adobe Acrobat Reader DC", r"C:\a\adobe.exe", true),
+            row("Mid", r"C:\m\mid.exe", false),
+        ]
+    }
+
+    #[test]
+    fn resort_name_ascending_and_descending() {
+        let mut rows = sample();
+        resort(&mut rows, Some((SortCol::Name, false)));
+        assert_eq!(rows[0].name, "Adobe Acrobat Reader DC", "case-insensitive ascending");
+        assert_eq!(rows[2].name, "Zedo");
+        resort(&mut rows, Some((SortCol::Name, true)));
+        assert_eq!(rows[0].name, "Zedo", "descending flips");
+        assert_eq!(rows[2].name, "Adobe Acrobat Reader DC");
+    }
+
+    #[test]
+    fn resort_status_and_command_and_none() {
+        let mut rows = sample();
+        resort(&mut rows, Some((SortCol::Status, false)));
+        // "Disabled" sorts before "Enabled" (alphabetical), stable within ties.
+        assert_eq!(rows[0].status, "Disabled");
+        assert_eq!(rows[1].name, "Zedo", "stable: enabled ties keep source order");
+        assert_eq!(rows[2].name, "Mid");
+        resort(&mut rows, Some((SortCol::Command, true)));
+        // Descending by lowercased command: z > m > a.
+        assert_eq!(rows[0].name, "Zedo");
+        assert_eq!(rows[2].name, "Adobe Acrobat Reader DC");
+        // None leaves the order untouched (the view resets from natural first).
+        let before = rows.clone();
+        resort(&mut rows, None);
+        assert_eq!(rows, before);
+    }
+
+    #[test]
+    fn auto_fit_width_tracks_widest_content() {
+        let rows = sample();
+        // Deterministic fake measure: 10px per character.
+        let measure = |text: &str, _size: f32| -> f32 { text.len() as f32 * 10.0 };
+        // Name column: widest is "Adobe Acrobat Reader DC" (23 chars = 230) + buffer —
+        // above the 120px minimum, so the content wins.
+        let w = auto_fit_width(&rows, 0, measure);
+        assert_eq!(w, 23.0 * 10.0 + cols::AUTOFIT_BUFFER);
+        // Status column: "Disabled" (8 chars = 80) beats the 70px minimum.
+        let w = auto_fit_width(&rows, 1, measure);
+        assert_eq!(w, 8.0 * 10.0 + cols::AUTOFIT_BUFFER);
+        // Command column: the longest command wins (over the 140px minimum).
+        let longest = rows.iter().map(|r| r.command.len()).max().unwrap();
+        let w = auto_fit_width(&rows, 2, measure);
+        assert_eq!(w, longest as f32 * 10.0 + cols::AUTOFIT_BUFFER);
+        // Empty list: the minimum stands.
+        let w = auto_fit_width(&[], 0, measure);
+        assert_eq!(w, MIN_NAME);
+        // Short content: the minimum floors the fit (never below).
+        let tiny = vec![row("Ok", "c:\\ok.exe", false)];
+        let w = auto_fit_width(&tiny, 0, measure);
+        assert_eq!(w, MIN_NAME);
+    }
+
+    #[test]
+    fn initial_cols_and_chrome() {
+        let cols = initial_cols();
+        assert_eq!(cols.flex, 2, "Command is the flexible column");
+        assert_eq!(cols.w[2], 0.0, "flex sentinel until the first refit");
+        // chrome = 16 + 16 + 3*7 + 16 + 6 = 75
+        assert_eq!(chrome(), 75.0);
     }
 }
