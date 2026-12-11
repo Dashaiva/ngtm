@@ -26,6 +26,7 @@ use ngtm_platform::{
 use std::collections::{HashMap, HashSet};
 
 use crate::icons::{self, IconName};
+use crate::performance;
 use crate::run_dialog::RunDialog;
 use crate::tokens::{self, Theme};
 use crate::widgets;
@@ -1644,9 +1645,23 @@ impl Render for ProcessesView {
             if overflow_x > 0.5 {
                 content = content.child(self.h_scrollbar(theme, cx, overflow_x, viewport_w));
             }
+        } else if self.active_page == "Performance" {
+            // Chunk 2.5: sparkline cards fed by the sampler's ring buffer. The snapshot takes
+            // a brief lock on the shared buffer (same pattern as the frame pump); empty
+            // history renders em-dash headlines, never a panic. Scroll wrapper mirrors the
+            // Processes page: flex_1 + min_h(0) so the column can overflow at small sizes.
+            let history = self.sampler.history_snapshot();
+            content = content.child(
+                div()
+                    .id("perf-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .p(px(tokens::spacing::S16))
+                    .child(performance::page(theme, &history, self.num_cpus)),
+            );
         } else {
             let when = match self.active_page.as_str() {
-                "Performance" => "chunk 2.5",
                 "Startup" => "chunk 2.6",
                 "Services" => "chunk 2.6",
                 "Details" => "chunk 2.6",
@@ -3233,5 +3248,63 @@ mod hover_repaint_tests {
         });
         let after = win.read(|v, _| v.render_count);
         assert!(after > before, "data tick did not repaint the view");
+    }
+}
+
+#[cfg(test)]
+mod performance_tests {
+    use super::test_harness::open_view;
+    use super::*;
+
+    /// The Performance page must render both with empty history (em-dash headlines, flat
+    /// graphs) and with populated history — and the nav switch itself must not panic. The
+    /// sampler thread fills its ring buffer on its own schedule, so history accumulates even
+    /// though the test harness never pumps frames into the view.
+    #[test]
+    fn performance_page_renders_empty_then_populated() {
+        let (_app, mut win) = open_view();
+        assert!(
+            win.read(|v, _| !v.rows.is_empty()),
+            "sampler produced no rows within 4s"
+        );
+        assert!(win.read(|v, _| v.num_cpus) > 0, "num_cpus resolved to zero");
+
+        // Switch to Performance via state (headless nav-click geometry is unreliable under
+        // the NoopTextSystem — text metrics differ from production).
+        win.update(|v, _, cx| {
+            v.active_page = "Performance".to_string();
+            cx.notify();
+        });
+        // First render: history may well be empty (first frame carries no delta).
+        win.draw();
+
+        // Wait for the sampler's 1 Hz tick to deposit at least one history point, then render
+        // again with real data.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            let n = win.read(|v, _| v.sampler.history_snapshot().len());
+            if n > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        let n = win.read(|v, _| v.sampler.history_snapshot().len());
+        assert!(n > 0, "sampler ring buffer stayed empty for 4s");
+        win.draw();
+    }
+
+    /// Small-window resilience (owner crash report pattern): the card stack must survive a
+    /// forced tiny render without panicking.
+    #[test]
+    fn performance_page_survives_tiny_window() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Performance".to_string();
+            cx.notify();
+        });
+        for (w, h) in [(400.0f32, 300.0), (200.0, 150.0), (120.0, 100.0)] {
+            win.simulate_resize(gpui::size(px(w), px(h)));
+            win.draw();
+        }
     }
 }

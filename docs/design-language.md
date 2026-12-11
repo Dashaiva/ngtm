@@ -71,6 +71,18 @@ the keyboard while open (§6). Primary button: accent surface + `accent_hover` u
 disabled-look (card surface, disabled text) when the command line is blank. Failed submits keep
 the dialog open with a danger-colored error line (fix-in-place, TM behavior).
 
+**Performance page (landed 2.5):** stacked fixed-height metric cards (CPU / Memory / Disk /
+Network) — caption title + big current value on one row, sub-caption under it, then a 48px
+sparkline from the sampler ring buffer (≤120 samples ≈ 2 minutes at the 1 Hz visible tick). Line
+language: CPU accent + wash fill, Memory blue + wash fill, Disk violet + wash, Network **two
+unfilled lines** (Rx accent / Tx blue — overlapping area fills would muddy). The scaling math is
+pure and unit-tested (`performance::spark_points`): x spans the full width, y auto-scales with
+10% headroom (CPU pinned to 0–100, Memory to total), overflow clamps to the top edge, and empty
+or all-zero history flattens to a bottom line. Units follow the data layer: disk **MiB/s**, net
+**Mb/s** (bits-based), memory banded MiB/GiB. Empty history renders em-dash headlines — never a
+panic (R6). The scroll wrapper reuses the Processes-page pattern (flex_1 + min_h(0) + id-bearing
+`overflow_y_scroll` — gpui 0.3 only exposes the scroll overflow methods on `Stateful<Div>`).
+
 ## 4. Iconography
 
 - **Chrome/nav/toolbar glyphs:** hand-drawn SVG geometry via `gpui::svg()` — clean-room by
