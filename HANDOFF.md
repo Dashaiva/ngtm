@@ -17,8 +17,8 @@
   (tiny-window resize crash fixed) · `e9efb4b` (docs) · `6232d52`
   (friendly process names) · `9b3707b` (truncate long labels) · `7efdd80` (docs) ·
   `d22fb7c` (double-click column auto-fit) · `6061cd7` (columns refit to window width on
-  resize) · `37f0e19` (wider 7px column-resize grab target) · **`ec26633`** (Mem column
-  one-decimal below 10 MiB; current).
+  resize) · `37f0e19` (wider 7px column-resize grab target) · `ec26633` (Mem one-decimal
+  below 10 MiB) · **`b69ff89`** (adaptive Mem precision — no false 0; current).
 - **Builds/tests:** `cargo test --workspace` → **79 passed, 2 ignored** (19 core, 23 platform,
   34 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
   EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session lookups are on-demand
@@ -168,7 +168,7 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the mem-decimal build** (relaunched 2026-12-11 ~06:50 UTC): hover fix +
+1. **Owner test pass on the adaptive-Mem build** (relaunched 2026-12-11 ~07:05 UTC): hover fix +
    tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
    names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
    friendly AND raw exe name; `9b3707b` truncates long labels), **double-click column
@@ -179,9 +179,9 @@
    Ask him to (a) eyeball names vs TM, (b) try double-click column autofit, (c) resize the window
    horizontally and confirm columns compress to fit + re-expand makes room, (d) feel the wider
    7px resize grab target (`37f0e19`; owner asked for +2px/side, open to more — one-constant
-   tweak if he wants), (e) check the Mem column's new 0.1-level precision below 10 MiB
-   (`ec26633`; if he'd rather have one decimal at *every* size, it's a one-line threshold
-   change). **App icons**
+   tweak if he wants), (e) check the Mem column's adaptive precision (`ec26633` then
+   `b69ff89`: KiB under 0.1 MiB, 2 decimals under 1, 1 decimal under 10, whole above —
+   no working set rounds to a false 0 anymore). **App icons**
    (companion ask) are the separate 2.4c platform chunk — queued to worker `f88dde48`, not yet
    wired. Nav labels + section collapse still await confirmation.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
