@@ -6,11 +6,13 @@
   toward the final vision solo; defer-not-block on anything owner-input; per-chunk commits.
   Landed: **2.4b Run new task** (`1beb3d1`) + **2.4c pass 1 glyph icons** (`3da6035`) +
   **2.5 Performance page** (`3a84429`) + **app identity icons** (`ce75e80`) + **2.6a Startup
-  page** (`d75b29a`). Suite 130/4 green. Next: 2.6b Services, then 2.6c/2.7. Clean-exit
+  page** (`d75b29a`) + **2.6b Services page** (`754d6c2`). Suite 136/4 green. Next: 2.6c
+  Details (platform data chunk first), then 2.7. Clean-exit
   mystery CLOSED by owner ("don't hunt") — operational note: owner-delivered instances must be
   launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
   reaped when the session ends (verified: detached instance survives, session children vanish
-  clean — no crash artifacts either way).
+  clean — no crash artifacts either way). **Current instance: pid 14080** (2.6b build,
+  detached schtasks launch, WS 73.0 MB, 69 threads, 0 stderr bytes).
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -32,9 +34,10 @@
   (NT bulk path primary — protected processes show real memory/CPU) · `0beb065` (docs) ·
   **`1beb3d1`** (2.4b Run new task — dialog + persistent toolbar) · `3da6035` (2.4c pass 1
   glyph icons) · `d97e02f` (docs) · `3a84429` (2.5 Performance page) · `ce75e80` (app
-  identity icons) · **`d75b29a`** (2.6a Startup page — current).
-- **Builds/tests:** `cargo test --workspace` → **130 passed, 4 ignored** (19 core, 34 platform,
-  74 ui lib, 3 scroll_probe), zero warnings. The 4 ignored: the NT offset-discovery probe
+  identity icons) · **`d75b29a`** (2.6a Startup page) · **`754d6c2`** (2.6b Services page —
+  current).
+- **Builds/tests:** `cargo test --workspace` → **136 passed, 4 ignored** (19 core, 34 platform,
+  80 ui lib, 3 scroll_probe), zero warnings. The 4 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), the real-launch smoke (`launch_smoke_direct_
   creates_process`; verified once at 2.4b), and the live explorer icon check (verified once at
   `ce75e80`). Release bench (212 procs, NT bulk +
@@ -54,7 +57,9 @@
   virtualization, context menu, search) + persistent toolbar (Run new task dialog / End task) +
   Performance page (sparkline cards from the ring buffer) + app identity icons (worker thread,
   reserved row slot, extension-drop naming rule) + Startup page (activation-time snapshot,
-  Name/Status/Command columns);
+  Name/Status/Command columns) + Services page (SCM snapshot, click selection, text-only
+  Start/Stop toolbar gated by selected state, dedicated SCM worker thread, optimistic status
+  line with mapped Win32 errors);
   `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`, `--hist`, `--ui`).
 - **2.1 footprint gate (R9 — flagged to owner):** release exe **9.7 MB** (≤20 target ✅). Idle GUI:
   **WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles** — bare gpui spike identical →
@@ -193,9 +198,9 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the current build** (overnight build: `ce75e80` — NT bulk path plus
-   2.4b toolbar/dialog, nav/toolbar glyph icons, 2.5 Performance page, and app identity icons;
-   a live instance is left running for the owner): hover fix +
+1. **Owner test pass on the current build** (overnight build: `754d6c2` — NT bulk path plus
+   2.4b toolbar/dialog, nav/toolbar glyph icons, 2.5 Performance page, app identity icons,
+   2.6a Startup page, 2.6b Services page; a live instance is left running for the owner): hover fix +
    tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
    names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
    friendly AND raw exe name; `9b3707b` truncates long labels), **double-click column
@@ -231,12 +236,23 @@
    has no friendly name show the name WITHOUT the .exe extension ("cmd", not "cmd.exe") once
    the icon arrives; protected/system rows without an extractable icon keep an empty slot;
    (k) **Startup page** — sidebar "Startup": the sign-in list (Name/Status/Command), icons on
-   rows that have an exe, disabled entries dimmed, empty list shows a caption.
+   rows that have an exe, disabled entries dimmed, empty list shows a caption; (l) **Services
+   page** — sidebar "Services": Name/PID/Status/Startup-type list; click a row to select it;
+   Start/Stop buttons in the top-right toolbar light up per the selected service's state
+   (Running → Stop only, Stopped → Start only, pending → both dim); a started/stopped service
+   flips its Status after the action and the status bar reports the result (error services show
+   a mapped Win32 message, e.g. code 1060 for a nonexistent service).
+   ⚠ Actions on a REAL service will actually start/stop it — try something harmless
+   (e.g. the MapsBroker-class demo services are usually Stopped/Manual).
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
    Rust 1.100. Owner data-refresh principle (2026-12-11): a refresh may only affect where its
    data is visible — the hover fix restores that separation for repaints.
+   **2.6b Services follow-ups (documented deltas, deliberately not half-built):** Restart
+   action (needs stop→start state machine + state polling), Services context menu (the existing
+   menu is pid-keyed; services need a name-keyed variant), on-demand UAC for service control
+   (currently access-denied surfaces as a mapped Win32 message — the app runs non-elevated).
 3. **2.4c UI-basics remaining** (lead, per owner UX review + docs/design-language.md):
    **LANDED pass 1 (`3da6035`):** hand-drawn 16px glyph icons (`icons.rs`: canvas +
    `paint_path` — gpui 0.3 has no `svg()`), nav glyphs (accent when active), toolbar

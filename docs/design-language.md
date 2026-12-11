@@ -94,6 +94,21 @@ unresolved until environment expansion lands). Icons reuse the Processes worker 
 `IconKey::Path` (same reserved-slot, no-jump rule). v1 is source-ordered with no sort/resize —
 the list is short; interaction parity is a follow-up.
 
+**Services page (landed 2.6b):** one-shot SCM snapshot (`list_services`), re-fetched on **every
+nav activation and after every action reply** (an action changes the state by definition).
+TM-style columns **[Name | PID | Status | Startup type]**: Name = localized display name (the SCM
+key name stays internal — it's what actions take), PID shows an em-dash when the service has no
+process, Status is bright for Running / secondary for Stopped / tertiary for pending + unknown,
+Startup type dims when Disabled. Selection uses the same accent-wash highlight as Processes rows.
+Actions are **text-only Start/Stop toolbar buttons** gated by the selected service's state
+(Running → Stop only, Stopped → Start only, pending/unknown offer nothing — the End-task
+disabled-look rule applies). Every SCM call runs on a dedicated worker thread (`StartService` /
+`ControlService` can block for seconds); the status bar shows an optimistic line ("Starting X…")
+that the reply resolves, and failures surface mapped Win32 messages (e.g. 1060). Honest v1
+deltas: **Restart deferred** (needs a stop→start state machine with polling), context menu
+deferred (the existing menu is pid-keyed), on-demand UAC deferred (the app runs non-elevated —
+access-denied surfaces as a mapped error).
+
 ## 4. Iconography
 
 - **Chrome/nav/toolbar glyphs:** hand-drawn SVG geometry via `gpui::svg()` — clean-room by
