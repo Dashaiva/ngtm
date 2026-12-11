@@ -109,6 +109,18 @@ deltas: **Restart deferred** (needs a stop→start state machine with polling), 
 deferred (the existing menu is pid-keyed), on-demand UAC deferred (the app runs non-elevated —
 access-denied surfaces as a mapped error).
 
+**Details page (landed 2.6c):** activation-time snapshot of the **selected** process (shared
+Processes selection): the latest per-tick row (threads, CPU ticks, ppid, working set, private
+bytes) merged with on-demand extras (command line via `NtQueryInformationProcess` class 60,
+handle count) + exe path. Field list **[label | value]**: Command line / Path / Parent / CPU
+time / Memory (working set) / Memory (private) / Handles / Threads — missing fields render an
+em-dash (R6), a selection that vanished from the table renders a pid header + caption + em-dashes
+(never a failed page). CPU time formatting is pure + tested ("12.3s" under a minute, "H:MM:SS"
+above); memory reuses the Processes column formatter (single source). Honest v1 delta: the sheet
+is **not live** — it re-snapshots on every nav activation; the Processes page stays the live
+surface (a process that exits while the sheet is open keeps its last snapshot until you switch
+away and back).
+
 ## 4. Iconography
 
 - **Chrome/nav/toolbar glyphs:** hand-drawn SVG geometry via `gpui::svg()` — clean-room by

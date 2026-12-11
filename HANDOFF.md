@@ -6,13 +6,13 @@
   toward the final vision solo; defer-not-block on anything owner-input; per-chunk commits.
   Landed: **2.4b Run new task** (`1beb3d1`) + **2.4c pass 1 glyph icons** (`3da6035`) +
   **2.5 Performance page** (`3a84429`) + **app identity icons** (`ce75e80`) + **2.6a Startup
-  page** (`d75b29a`) + **2.6b Services page** (`754d6c2`). Suite 136/4 green. Next: 2.6c
-  Details (platform data chunk first), then 2.7. Clean-exit
+  page** (`d75b29a`) + **2.6b Services page** (`754d6c2`) + **2.6c Details page** (`0659ad6`).
+  Suite 145/5 green. Next: 2.7 (Users page + tray icon + global hotkey). Clean-exit
   mystery CLOSED by owner ("don't hunt") — operational note: owner-delivered instances must be
   launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
   reaped when the session ends (verified: detached instance survives, session children vanish
-  clean — no crash artifacts either way). **Current instance: pid 14080** (2.6b build,
-  detached schtasks launch, WS 73.0 MB, 69 threads, 0 stderr bytes).
+  clean — no crash artifacts either way). **Current instance: pid 1000** (2.6c build,
+  detached schtasks launch, WS 71.3 MB, 69 threads, 0 stderr bytes).
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -34,13 +34,14 @@
   (NT bulk path primary — protected processes show real memory/CPU) · `0beb065` (docs) ·
   **`1beb3d1`** (2.4b Run new task — dialog + persistent toolbar) · `3da6035` (2.4c pass 1
   glyph icons) · `d97e02f` (docs) · `3a84429` (2.5 Performance page) · `ce75e80` (app
-  identity icons) · **`d75b29a`** (2.6a Startup page) · **`754d6c2`** (2.6b Services page —
-  current).
-- **Builds/tests:** `cargo test --workspace` → **136 passed, 4 ignored** (19 core, 34 platform,
-  80 ui lib, 3 scroll_probe), zero warnings. The 4 ignored: the NT offset-discovery probe
+  identity icons) · **`d75b29a`** (2.6a Startup page) · **`754d6c2`** (2.6b Services page) ·
+  **`0659ad6`** (2.6c Details page — current).
+- **Builds/tests:** `cargo test --workspace` → **145 passed, 5 ignored** (19 core, 37 platform,
+  86 ui lib, 3 scroll_probe), zero warnings. The 5 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), the real-launch smoke (`launch_smoke_direct_
-  creates_process`; verified once at 2.4b), and the live explorer icon check (verified once at
-  `ce75e80`). Release bench (212 procs, NT bulk +
+  creates_process`; verified once at 2.4b), the live explorer icon check (verified once at
+  `ce75e80`), and the Details live probe (`details_live_reads_foreign_child_command_line`;
+  verified once at `0659ad6` — foreign child's command line reads back via class 60). Release bench (212 procs, NT bulk +
   EnumWindows): **tick p50 ~3.4 ms / p99 ~3.9 ms** (Toolhelp era was ~3.5–3.8 / ~3.9–4.2).
   Session lookups are on-demand (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in
   1.5c review). The NT bulk path (1.1b) is now **primary and verified** (`29834ad`): record
@@ -59,7 +60,9 @@
   reserved row slot, extension-drop naming rule) + Startup page (activation-time snapshot,
   Name/Status/Command columns) + Services page (SCM snapshot, click selection, text-only
   Start/Stop toolbar gated by selected state, dedicated SCM worker thread, optimistic status
-  line with mapped Win32 errors);
+  line with mapped Win32 errors) + Details page (selected-process sheet: command line via
+  NtQueryInformationProcess class 60, CPU time, handles, threads; activation-time snapshot,
+  vanished-selection graceful);
   `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`, `--hist`, `--ui`).
 - **2.1 footprint gate (R9 — flagged to owner):** release exe **9.7 MB** (≤20 target ✅). Idle GUI:
   **WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles** — bare gpui spike identical →
@@ -198,9 +201,9 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the current build** (overnight build: `754d6c2` — NT bulk path plus
+1. **Owner test pass on the current build** (overnight build: `0659ad6` — NT bulk path plus
    2.4b toolbar/dialog, nav/toolbar glyph icons, 2.5 Performance page, app identity icons,
-   2.6a Startup page, 2.6b Services page; a live instance is left running for the owner): hover fix +
+   2.6a Startup, 2.6b Services, 2.6c Details; a live instance is left running for the owner): hover fix +
    tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
    names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
    friendly AND raw exe name; `9b3707b` truncates long labels), **double-click column
@@ -243,7 +246,11 @@
    flips its Status after the action and the status bar reports the result (error services show
    a mapped Win32 message, e.g. code 1060 for a nonexistent service).
    ⚠ Actions on a REAL service will actually start/stop it — try something harmless
-   (e.g. the MapsBroker-class demo services are usually Stopped/Manual).
+   (e.g. the MapsBroker-class demo services are usually Stopped/Manual); (m) **Details page** —
+   select a process on the Processes page, then click "Details" in the sidebar: the sheet shows
+   Command line / Path / Parent / CPU time / Memory / Handles / Threads for that process;
+   switch to another process and back to re-snapshot; with nothing selected it says so;
+   end a selected process, reopen Details — it says the process is gone instead of failing.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable

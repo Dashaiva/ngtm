@@ -73,14 +73,14 @@ recorded here before moving on.
 - ✅ **2.5** Performance page: sparkline graphs from ring buffers (CPU/mem/disk/net) — landed
   `3a84429` (stacked TM-style cards, pure-tested scaling math, units follow the data layer).
   — lead
-- 🔶 **2.6** **2.6a Startup page LANDED** (tonight `d75b29a`: activation-time snapshot,
-  TM-style Name/Status/Command, worker icons via path keys, pure-tested derivation).
-  **2.6b Services page LANDED** (tonight `754d6c2`: SCM snapshot + activation/post-action
-  refresh, click selection, text-only Start/Stop toolbar gated by selected state, dedicated
-  SCM worker thread, optimistic status line with mapped Win32 errors). Restart deferred
-  (stop→start state machine + polling); context menu + on-demand UAC deferred — see HANDOFF.
-  Remaining: Details page (command line, CPU time, handles, threads — needs a platform data
-  chunk first). — lead (services data from 1.5a)
+- ✅ **2.6** UI pages 2.6a–2.6c **ALL LANDED** (tonight): **Startup** `d75b29a`
+  (activation-time snapshot, TM-style Name/Status/Command, worker icons via path keys) ·
+  **Services** `754d6c2` (SCM snapshot + activation/post-action refresh, click selection,
+  text-only Start/Stop toolbar gated by selected state, dedicated SCM worker, optimistic status
+  line with mapped Win32 errors; Restart/context-menu/UAC deferred — documented deltas) ·
+  **Details** `0659ad6` (selected-process sheet: command line via NtQueryInformationProcess
+  class 60, CPU time, handles, threads; activation-time snapshot, vanished-selection graceful).
+  — lead (services data from 1.5a)
 - ⬜ **2.7** Users page + tray icon + global hotkey (Ctrl+Alt+T) + takeover-style integration. — lead
 
 ## Phase 3 — Polish & release
@@ -108,7 +108,8 @@ icons** (`3da6035`: hand-drawn 16px PathBuilder glyphs, nav + toolbar) + **2.5 P
 extraction → dependency-free BMP → icon worker thread → reserved row slot; owner rule **with an
 icon, drop the file extension from the displayed name**). Overnight 2026-12-11 (owner asleep,
 autonomy granted): done tonight — 2.4b, 2.4c pass 1, 2.5, app identity icons, 2.6a Startup,
-2.6b Services. Next: 2.6c Details, then 2.7.
+2.6b Services, 2.6c Details. **Phase 2 UI pages complete** — next: 2.7 (Users page + tray icon
++ global hotkey).
 
 ## Worker log (running)
 
