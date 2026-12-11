@@ -16,6 +16,7 @@ pub mod processes;
 pub mod details;
 pub mod run_dialog;
 pub mod services;
+pub mod settings;
 pub mod startup;
 pub mod users;
 pub mod tokens;

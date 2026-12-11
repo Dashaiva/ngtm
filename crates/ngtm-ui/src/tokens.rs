@@ -110,6 +110,44 @@ impl Theme {
             danger_surface: 0xFBE4E5,
         }
     }
+
+    /// Base theme for a mode flag: `true` → light, `false` → dark.
+    pub fn dark_or(light: bool) -> Theme {
+        if light {
+            Theme::light()
+        } else {
+            Theme::dark()
+        }
+    }
+
+    /// Replace the accent family (accent, hover, wash, on-accent text) with `accent` (3.1).
+    ///
+    /// The default orange is returned **verbatim** — the owner-approved look must not shift.
+    /// The other six accents are derived by the color-math rules above:
+    /// - dark: accent as-is; hover lightened toward white (15%); wash = accent over the
+    ///   sheet at 14% (reproduces the tuned orange wash almost exactly);
+    /// - light: accent deepened toward black (12%, the DEFAULT_LIGHT contrast intent);
+    ///   hover deepened further (18% more); wash = accent over the sheet at 16%;
+    /// - on-accent text flips by the final accent's luminance.
+    pub fn with_accent(self, accent: Color, light: bool) -> Theme {
+        if accent == accents::ORANGE {
+            return self;
+        }
+        let mut t = self;
+        if light {
+            let deep = mix(accent, 0x000000, 0.12);
+            t.accent = deep;
+            t.accent_hover = mix(deep, 0x000000, 0.18);
+            t.accent_wash = mix(self.sheet, accent, 0.16);
+            t.on_accent = on_accent_for(deep);
+        } else {
+            t.accent = accent;
+            t.accent_hover = mix(accent, 0xFFFFFF, 0.15);
+            t.accent_wash = mix(self.sheet, accent, 0.14);
+            t.on_accent = on_accent_for(accent);
+        }
+        t
+    }
 }
 
 /// Accent ("signal") set: selection, primary buttons, checks, links, progress.
@@ -131,6 +169,41 @@ pub mod accents {
     pub const DEFAULT: Color = ORANGE;
     /// Slightly deepened default for light surfaces (contrast).
     pub const DEFAULT_LIGHT: Color = 0xC96A1B;
+}
+
+// ---------------------------------------------------------------------------
+// Color math (3.1) — per-channel mixing + luminance, used to derive the accent
+// family (accent / hover / wash / on-accent text) for the six non-default accents.
+// The default orange keeps its hand-tuned values verbatim (owner-approved look);
+// everything else is derived by these rules. Clean-room by construction.
+// ---------------------------------------------------------------------------
+
+/// Per-channel linear mix: `t = 0` → `a`, `t = 1` → `b`.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |sh: u32| -> u32 {
+        let av = (a >> sh) & 0xFF;
+        let bv = (b >> sh) & 0xFF;
+        (av as f32 + (bv as f32 - av as f32) * t).round() as u32
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// Relative luminance (Rec. 601 luma, 0..1) — the on-accent text polarity rule.
+pub fn luminance(c: Color) -> f32 {
+    let r = ((c >> 16) & 0xFF) as f32;
+    let g = ((c >> 8) & 0xFF) as f32;
+    let b = (c & 0xFF) as f32;
+    (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+}
+
+/// Text drawn on an accent surface: near-black for bright accents, white for dark ones.
+fn on_accent_for(accent: Color) -> Color {
+    if luminance(accent) > 0.55 {
+        0x201409
+    } else {
+        0xFFFFFF
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +296,49 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), 7, "accent colors must be distinct");
+    }
+
+    #[test]
+    fn color_math_basics() {
+        assert_eq!(mix(0x000000, 0xFFFFFF, 0.0), 0x000000);
+        assert_eq!(mix(0x000000, 0xFFFFFF, 1.0), 0xFFFFFF);
+        assert_eq!(mix(0x000000, 0xFFFFFF, 0.5), 0x808080);
+        // Out-of-range t clamps instead of wrapping.
+        assert_eq!(mix(0x102030, 0x405060, -1.0), 0x102030);
+        assert_eq!(mix(0x102030, 0x405060, 2.0), 0x405060);
+        // Luminance ordering: white > mid > black.
+        assert!(luminance(0xFFFFFF) > luminance(0x808080));
+        assert!(luminance(0x808080) > luminance(0x000000));
+        // The tuned dark wash is (nearly) the orange-over-sheet mix — the derivation
+        // rule reproduces the owner-approved default rather than drifting from it.
+        let derived = mix(Theme::dark().sheet, accents::ORANGE, 0.14);
+        let tuned = Theme::dark().accent_wash;
+        for sh in [16u32, 8, 0] {
+            let (d, t) = ((derived >> sh) & 0xFF, (tuned >> sh) & 0xFF);
+            assert!((d as i32 - t as i32).abs() <= 6, "channel drift {d:#X} vs {t:#X}");
+        }
+    }
+
+    #[test]
+    fn with_accent_keeps_default_verbatim_and_derives_the_rest() {
+        // Default orange: both modes return the tuned theme byte-for-byte.
+        assert_eq!(Theme::dark().with_accent(accents::ORANGE, false), Theme::dark());
+        assert_eq!(Theme::light().with_accent(accents::ORANGE, true), Theme::light());
+        // Every offered accent produces a valid, distinct family in both modes.
+        for light in [false, true] {
+            let base = if light { Theme::light() } else { Theme::dark() };
+            let mut seen = std::collections::HashSet::new();
+            for a in accents::ALL {
+                let t = base.with_accent(a, light);
+                assert!(t.accent <= 0x00FF_FFFF, "accent {a:#X} out of range");
+                assert!(t.accent_hover <= 0x00FF_FFFF);
+                assert!(t.accent_wash <= 0x00FF_FFFF);
+                assert!(seen.insert(t.accent), "accent families must stay distinct");
+                // On-accent text polarity follows the final accent's luminance.
+                let expect = if luminance(t.accent) > 0.55 { 0x201409 } else { 0xFFFFFF };
+                assert_eq!(t.on_accent, expect, "on-accent polarity for {a:#X}");
+            }
+        }
     }
 
     #[test]

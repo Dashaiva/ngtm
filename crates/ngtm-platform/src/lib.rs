@@ -49,3 +49,6 @@ pub use process_details::{details_of_pid, ProcessDetails};
 pub mod shell;
 #[cfg(windows)]
 pub use shell::{spawn_shell, ShellEvent, ShellHandle};
+
+pub mod appearance;
+pub use appearance::apps_use_light_mode;

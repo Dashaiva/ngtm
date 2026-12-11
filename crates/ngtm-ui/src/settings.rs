@@ -1,0 +1,233 @@
+//! App settings (3.1): theme mode + accent — model, persistence, resolution.
+//!
+//! Persistence is a tiny key=value file at `%APPDATA%\NGTM\settings.ini` (no serde: the
+//! format is three short lines, hand-parsed, and the crate stays dependency-light).
+//! Missing or corrupt files fall back to defaults — settings never fail the app (R6).
+//!
+//! `ThemeMode::System` resolves through `ngtm_platform::apps_use_light_mode()` at
+//! resolution time (startup + every settings change + dialog open), so flipping the
+//! Windows mode takes effect the next time the app touches the setting; the resolved
+//! theme is cached in the view between resolutions.
+
+use std::path::{Path, PathBuf};
+
+use crate::tokens::{self, Theme};
+
+/// Which base theme to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    /// Charcoal dark (the default look).
+    #[default]
+    Dark,
+    /// Light.
+    Light,
+    /// Follow the Windows app mode (Settings > Personalize > Colors).
+    System,
+}
+
+impl ThemeMode {
+    /// Parse from the persisted token (case-insensitive); unknown → [`ThemeMode::default`].
+    pub fn parse(s: &str) -> ThemeMode {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "light" => ThemeMode::Light,
+            "system" => ThemeMode::System,
+            _ => ThemeMode::Dark,
+        }
+    }
+
+    /// The persisted token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+            ThemeMode::System => "system",
+        }
+    }
+}
+
+/// The user's persisted preferences.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub theme_mode: ThemeMode,
+    /// One of [`tokens::accents::ALL`]; anything else persists as the default.
+    pub accent: tokens::Color,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            theme_mode: ThemeMode::Dark,
+            accent: tokens::accents::DEFAULT,
+        }
+    }
+}
+
+impl Settings {
+    /// Resolve the concrete theme for this mode + accent. System mode reads the Windows
+    /// app mode; an unreadable registry degrades to dark (R6).
+    pub fn resolve_theme(&self) -> Theme {
+        let light = match self.theme_mode {
+            ThemeMode::Dark => false,
+            ThemeMode::Light => true,
+            ThemeMode::System => ngtm_platform::apps_use_light_mode().unwrap_or(false),
+        };
+        Theme::dark_or(light).with_accent(self.accent, light)
+    }
+
+    /// The file format: `key=value` lines, `#` comments allowed, unknown keys ignored.
+    pub fn parse(text: &str) -> Settings {
+        let mut s = Settings::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key.trim().to_ascii_lowercase().as_str() {
+                "theme_mode" => s.theme_mode = ThemeMode::parse(value),
+                "accent" => {
+                    if let Some(color) = parse_hex(value) {
+                        if tokens::accents::ALL.contains(&color) {
+                            s.accent = color;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    /// The serialized form (round-trips through [`Settings::parse`]).
+    pub fn to_string_form(&self) -> String {
+        format!(
+            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\n",
+            self.theme_mode.as_str(),
+            self.accent
+        )
+    }
+}
+
+/// Parse `rrggbb` (with or without `0x`); anything else → `None`.
+fn parse_hex(s: &str) -> Option<tokens::Color> {
+    let s = s.trim();
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok()
+}
+
+/// The default settings file location (`%APPDATA%\NGTM\settings.ini`); `None` when
+/// APPDATA is unavailable (callers fall back to defaults).
+pub fn default_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| Path::new(&dir).join("NGTM").join("settings.ini"))
+}
+
+/// Load settings from `path`; missing file or unreadable → defaults (R6).
+pub fn load(path: &Path) -> Settings {
+    std::fs::read_to_string(path)
+        .map(|text| Settings::parse(&text))
+        .unwrap_or_default()
+}
+
+/// Save settings to `path` (parent dirs created). Errors are the caller's to ignore —
+/// a failed save never blocks the UI.
+pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, settings.to_string_form())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_dark_orange() {
+        let s = Settings::default();
+        assert_eq!(s.theme_mode, ThemeMode::Dark);
+        assert_eq!(s.accent, tokens::accents::DEFAULT);
+    }
+
+    #[test]
+    fn round_trip_every_mode_and_accent() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System] {
+            for accent in tokens::accents::ALL {
+                let s = Settings { theme_mode: mode, accent };
+                let parsed = Settings::parse(&s.to_string_form());
+                assert_eq!(parsed, s, "round trip {mode:?}/{accent:#X}");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_is_lenient_about_garbage() {
+        // Unknown keys, comments, blank lines, case, whitespace: all tolerated.
+        let text = "\n# comment\nTHEME_MODE = Light \n\naccent=4C8DD6\njunk_line\n";
+        let s = Settings::parse(text);
+        assert_eq!(s.theme_mode, ThemeMode::Light);
+        assert_eq!(s.accent, tokens::accents::BLUE);
+        // Unknown accent value → default, not a panic or a bad color.
+        let s2 = Settings::parse("accent=123456\n");
+        assert_eq!(s2.accent, tokens::accents::DEFAULT);
+        // Unknown mode token → default.
+        let s3 = Settings::parse("theme_mode=sepia\n");
+        assert_eq!(s3.theme_mode, ThemeMode::Dark);
+        // 0x-prefixed hex parses too.
+        let s4 = Settings::parse("accent=0xE5484D\n");
+        assert_eq!(s4.accent, tokens::accents::RED);
+    }
+
+    #[test]
+    fn load_missing_file_is_defaults() {
+        let dir = std::env::temp_dir().join(format!("ngtm-settings-test-{}", std::process::id()));
+        let path = dir.join("no-such-file.ini");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(load(&path), Settings::default());
+        // A corrupt file (binary garbage) also degrades to defaults.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, [0xFF, 0xFE, 0xFD]).unwrap();
+        assert_eq!(load(&path), Settings::default(), "invalid utf-8 → defaults");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_then_load_round_trips_on_disk() {
+        let dir = std::env::temp_dir().join(format!("ngtm-settings-io-{}", std::process::id()));
+        let path = dir.join("nested").join("settings.ini");
+        let s = Settings {
+            theme_mode: ThemeMode::System,
+            accent: tokens::accents::VIOLET,
+        };
+        save(&path, &s).expect("save");
+        assert_eq!(load(&path), s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_theme_covers_every_combination() {
+        // Default accent: the resolved theme is the tuned base theme, byte-for-byte.
+        let dark = Settings { theme_mode: ThemeMode::Dark, accent: tokens::accents::ORANGE }.resolve_theme();
+        assert_eq!(dark, Theme::dark());
+        let light = Settings { theme_mode: ThemeMode::Light, accent: tokens::accents::ORANGE }.resolve_theme();
+        assert_eq!(light, Theme::light());
+        // Non-default accents: derived families stay valid and separable from the wash.
+        for accent in tokens::accents::ALL {
+            if accent == tokens::accents::ORANGE {
+                continue;
+            }
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let t = Settings { theme_mode: mode, accent }.resolve_theme();
+                assert_ne!(t.accent, t.accent_wash, "accent/wash separable {mode:?}/{accent:#X}");
+                assert_ne!(t.accent, t.accent_hover, "accent/hover separable {mode:?}/{accent:#X}");
+            }
+        }
+        // System mode resolves to SOME valid theme (the registry value is machine state).
+        let t = Settings { theme_mode: ThemeMode::System, accent: tokens::accents::BLUE }.resolve_theme();
+        assert!(t.window <= 0x00FF_FFFF);
+    }
+}

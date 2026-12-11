@@ -45,6 +45,7 @@ use crate::services as services_page;
 use crate::startup::{self as startup_page, StartupRow};
 use crate::users::{self as users_page, UserRow};
 use crate::cols::{self, ColDrag};
+use crate::settings::{self, Settings, ThemeMode};
 use crate::tokens::{self, Theme};
 use crate::widgets;
 
@@ -132,11 +133,17 @@ pub struct ProcessesView {
     /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
     /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
     run_dialog: Option<RunDialog>,
+    /// App settings (3.1): theme mode + accent. Persisted best-effort to `settings_path`.
+    settings: Settings,
+    /// Where settings persist; `None` (APPDATA unavailable) = session-only, still functional.
+    settings_path: Option<std::path::PathBuf>,
+    /// Settings dialog open (toolbar gear, 3.1).
+    settings_open: bool,
     /// Transient status-bar message (e.g. access denied on End task).
     status_msg: Option<String>,
     /// Sort state: `None` = default (natural) order.
     sort: Option<SortSpec>,
-    /// Column widths [Name, PID, CPU, Mem]. Name is the flexible column: it initializes from
+    /// Column widths [Name, PID, CPU, Mem, Disk]. Name is the flexible column: it initializes from
     /// the viewport on first render (`0` sentinel) and refits on every later viewport change
     /// (owner UX request 2026-12-11 — columns compress to fit a narrowed window instead of
     /// overflowing behind the horizontal scrollbar; re-expansion makes room via Name again).
@@ -409,6 +416,17 @@ const DLG_BASE_H: f32 = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S8
     + tokens::heights::CTRL_LG + tokens::spacing::S8
     + DLG_CHECK_H + tokens::spacing::S12
     + DLG_BTN_H;
+/// Settings dialog (3.1): width + estimated height from fixed rows — same contract as the run
+/// dialog (the estimate drives the centered placement AND the dismiss-layer rect).
+const SETTINGS_DLG_W: f32 = 380.0;
+const SETTINGS_LABEL_H: f32 = 18.0;
+const SETTINGS_SWATCH: f32 = 20.0;
+const SETTINGS_DLG_H: f32 = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S8
+    + SETTINGS_LABEL_H + tokens::spacing::S4 + tokens::heights::CTRL_MD + tokens::spacing::S12
+    + SETTINGS_LABEL_H + tokens::spacing::S4 + SETTINGS_SWATCH + tokens::spacing::S16
+    + DLG_BTN_H;
+/// Settings gear button width (px) — icon-only; appended to every page's trailing slot (3.1).
+const TB_BTN_SETTINGS_W: f32 = 36.0;
 
 /// Total horizontal width of the column strip (header and rows share it exactly).
 fn content_w(col_w: &[f32; 5]) -> f32 {
@@ -671,8 +689,15 @@ impl ProcessesView {
                 }
             })
             .expect("spawn service action worker");
+        // 3.1: load persisted settings (missing/corrupt file -> defaults, R6). The theme
+        // resolves from the mode + accent; System mode reads the Windows app mode here.
+        let settings_path = settings::default_path();
+        let settings = settings_path
+            .as_ref()
+            .map(|p| settings::load(p))
+            .unwrap_or_default();
         ProcessesView {
-            theme: Theme::dark(),
+            theme: settings.resolve_theme(),
             active_page: "Processes".to_string(),
             focus_handle: cx.focus_handle(),
             sampler,
@@ -697,6 +722,9 @@ impl ProcessesView {
             scroll_x: 0.0,
             menu: None,
             run_dialog: None,
+            settings,
+            settings_path,
+            settings_open: false,
             status_msg: None,
             sort: None,
             col_w: [0.0, 64.0, 64.0, 80.0, 56.0],
@@ -1203,6 +1231,15 @@ impl ProcessesView {
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut gpui::Context<Self>) {
         let ks = &event.keystroke;
+        // While the settings dialog is open it owns the keyboard: Escape closes it, the
+        // controls are click-driven (3.1).
+        if self.settings_open {
+            if ks.key == "escape" {
+                self.settings_open = false;
+                cx.notify();
+            }
+            return;
+        }
         // While the run dialog is open it owns the keyboard (design-language.md §6): the
         // command line edits (printable chars, backspace, caret moves), Enter submits,
         // Escape cancels. Search typing stays gated off so keys never leak into the query.
@@ -2431,6 +2468,176 @@ impl ProcessesView {
         layer = layer.child(panel);
         layer
     }
+
+    /// Apply + persist a settings change (3.1): re-resolve the theme now, write the file
+    /// best-effort (R6 — a failed save never blocks the UI).
+    fn apply_settings(&mut self, cx: &mut gpui::Context<Self>) {
+        self.theme = self.settings.resolve_theme();
+        if let Some(path) = &self.settings_path {
+            let _ = settings::save(path, &self.settings);
+        }
+        cx.notify();
+    }
+
+    /// Settings dialog (3.1): theme-mode segments + accent swatches on the run-dialog's
+    /// centered-panel pattern. Changes apply immediately and persist best-effort; Done /
+    /// Escape / outside-click close.
+    fn settings_layer(&self, window: &mut Window, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        if !self.settings_open {
+            return div();
+        }
+        let win = window.bounds().size;
+        let win_w = win.width.as_f32();
+        let win_h = win.height.as_f32();
+        let x = ((win_w - SETTINGS_DLG_W) / 2.0).max(8.0);
+        let y = ((win_h - SETTINGS_DLG_H) / 2.0).max(8.0);
+
+        // Dismiss layer: clicks outside the panel rect close the dialog (same geometry-check
+        // pattern as the run dialog).
+        let (dx, dy, dw, dh) = (x, y, SETTINGS_DLG_W, SETTINGS_DLG_H);
+        let dismiss = || {
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                let ex = event.position.x.as_f32();
+                let ey = event.position.y.as_f32();
+                if !(ex >= dx && ex <= dx + dw && ey >= dy && ey <= dy + dh) {
+                    this.settings_open = false;
+                    cx.notify();
+                }
+            })
+        };
+        let mut layer = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(MouseButton::Left, dismiss())
+            .on_mouse_down(MouseButton::Right, dismiss());
+
+        let mut panel = div()
+            .absolute()
+            .top(px(y))
+            .left(px(x))
+            .w(px(SETTINGS_DLG_W))
+            .flex()
+            .flex_col()
+            .p(px(DLG_PAD))
+            .bg(rgb(theme.overlay))
+            .rounded(px(tokens::radii::R12))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .shadow_lg();
+
+        // Title.
+        panel = panel.child(
+            div()
+                .h(px(DLG_TITLE_H))
+                .mb(px(tokens::spacing::S8))
+                .text_size(px(tokens::type_scale::BODY))
+                .text_color(rgb(theme.text))
+                .child("Settings"),
+        );
+
+        // Theme mode: three segments (Dark / Light / System).
+        panel = panel.child(settings_section_label(&theme, "Theme"));
+        let mut seg_row = div().flex().gap_2().mb(px(tokens::spacing::S12));
+        for (mode, label) in [
+            (ThemeMode::Dark, "Dark"),
+            (ThemeMode::Light, "Light"),
+            (ThemeMode::System, "System"),
+        ] {
+            let active = self.settings.theme_mode == mode;
+            let mut seg = div()
+                .id(("settings-theme", mode as usize))
+                .flex_1()
+                .h(px(tokens::heights::CTRL_MD))
+                .rounded(px(tokens::radii::R8))
+                .border_1()
+                .border_color(rgb(if active {
+                    theme.accent
+                } else {
+                    theme.line_strong
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(if active {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                }))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child(label);
+            seg = seg.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.settings.theme_mode = mode;
+                this.apply_settings(cx);
+            }));
+            seg_row = seg_row.child(seg);
+        }
+        panel = panel.child(seg_row);
+
+        // Accent color: the seven offered swatches; selected gets the strong-text ring.
+        panel = panel.child(settings_section_label(&theme, "Accent color"));
+        let mut sw_row = div().flex().gap_2().mb(px(tokens::spacing::S16));
+        for (i, accent) in tokens::accents::ALL.iter().enumerate() {
+            let selected = self.settings.accent == *accent;
+            let mut sw = div()
+                .id(("settings-accent", i))
+                .w(px(SETTINGS_SWATCH))
+                .h(px(SETTINGS_SWATCH))
+                .rounded(px(tokens::radii::FULL))
+                .bg(rgb(*accent))
+                .border_2()
+                .border_color(rgb(if selected {
+                    theme.text
+                } else {
+                    theme.line_strong
+                }))
+                .cursor_pointer();
+            sw = sw.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.settings.accent = *accent;
+                this.apply_settings(cx);
+            }));
+            sw_row = sw_row.child(sw);
+        }
+        panel = panel.child(sw_row);
+
+        // Done button (right-aligned accent surface, run-dialog button metrics).
+        let mut done = div()
+            .id("settings-done")
+            .w(px(88.0))
+            .h(px(DLG_BTN_H))
+            .rounded(px(tokens::radii::R8))
+            .bg(rgb(theme.accent))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(theme.on_accent))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(theme.accent_hover)))
+            .child("Done");
+        done = done.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            this.settings_open = false;
+            cx.notify();
+        }));
+        panel = panel.child(div().flex().justify_end().child(done));
+
+        layer = layer.child(panel);
+        layer
+    }
+}
+
+/// Section caption inside the settings dialog (fixed height keeps the dialog estimate exact).
+fn settings_section_label(theme: &tokens::Theme, text: &'static str) -> gpui::Div {
+    div()
+        .h(px(SETTINGS_LABEL_H))
+        .mb(px(tokens::spacing::S4))
+        .text_size(px(tokens::type_scale::CAPTION))
+        .text_color(rgb(theme.text_tertiary))
+        .child(text)
 }
 
 impl Render for ProcessesView {
@@ -2976,6 +3183,33 @@ impl Render for ProcessesView {
                 }
             }));
         }
+        // Settings gear (3.1): the global entry point — every page's trailing slot ends with
+        // it. Reuses the Services gear glyph: same visual language, no new geometry.
+        let mut settings_btn = div()
+            .id("btn-settings")
+            .w(px(TB_BTN_SETTINGS_W))
+            .h(px(tokens::heights::CTRL_MD))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(theme.line_strong))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child(icons::icon(IconName::Services, tokens::icons::BASE, theme.text));
+        settings_btn = settings_btn.on_mouse_down(MouseButton::Left, cx.listener(
+            |this, _, _, cx| {
+                this.menu = None;
+                this.run_dialog = None;
+                // System mode may have changed since startup — re-resolve on open.
+                if this.settings.theme_mode == ThemeMode::System {
+                    this.theme = this.settings.resolve_theme();
+                }
+                this.settings_open = true;
+                cx.notify();
+            },
+        ));
         let trailing = if self.active_page == "Services" {
             // Services actions (2.6b): Start/Stop gated by the selected service's state —
             // TM's services toolbar is text-only too. Disabled-look follows the End-task rule.
@@ -3038,6 +3272,13 @@ impl Render for ProcessesView {
             // search pill centers in the freed space).
             div().flex().items_center()
         };
+        // The settings gear trails the page actions on EVERY page (3.1).
+        let trailing = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(trailing)
+            .child(settings_btn);
 
         let mut root = div()
             .size_full()
@@ -3198,6 +3439,11 @@ impl Render for ProcessesView {
         // that explicit.
         if self.run_dialog.is_some() {
             root = root.child(self.run_dialog_layer(window, cx));
+        }
+        // Settings dialog (3.1): same z-layer family as the run dialog; they are mutually
+        // exclusive in practice (opening one clears the other's trigger).
+        if self.settings_open {
+            root = root.child(self.settings_layer(window, cx));
         }
         root = root.on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
             this.focus_handle.focus(window, cx);
@@ -3491,17 +3737,18 @@ mod menu_tests {
 /// simulated input — the owner verification standard ("it compiles" is never the checkpoint).
 ///
 /// Geometry for the 900×600 test window: top bar spans [200, 900]; the actions wrapper is
-/// 244 wide (run 124 + gap 8 + end 100 + pr 12) → run [656, 780], end [788, 888], y center
-/// 24. Dialog panel: 440 wide, est height 162 (no error) → x (900-440)/2 = 230, y (600-162)/2
-/// = 219; rows: title 236-256, input 264-296, checkbox 304-324 (box x 247-263), buttons
-/// 336-366 (run w 88 right-aligned: [565, 653]; cancel ends at 557).
+/// 288 wide (pr 12 + run 124 + gap 8 + end 100 + gap 8 + settings gear 36 — 3.1 appended the
+/// gear) → run [612, 736], end [744, 844], gear [852, 888], y center 24. Dialog panel: 440
+/// wide, est height 162 (no error) → x (900-440)/2 = 230, y (600-162)/2 = 219; rows: title
+/// 236-256, input 264-296, checkbox 304-324 (box x 247-263), buttons 336-366 (run w 88
+/// right-aligned: [565, 653]; cancel ends at 557).
 #[cfg(test)]
 mod run_dialog_tests {
     use super::test_harness::{open_view, WIN_H};
     use super::*;
 
-    const RUN_BTN_X: f32 = 718.0;
-    const END_BTN_X: f32 = 838.0;
+    const RUN_BTN_X: f32 = 674.0;
+    const END_BTN_X: f32 = 794.0;
     const TB_Y: f32 = 24.0;
     const CHK_X: f32 = 255.0;
     const CHK_Y: f32 = 314.0;
@@ -4009,6 +4256,95 @@ mod disk_tests {
                 .collect()
         });
         assert_eq!(order, vec![201, 200], "Disk ascending must lead with the lighter row");
+    }
+}
+
+/// Settings dialog (3.1): gear entry point, live theme/accent application, persistence,
+/// dismissal. Geometry: the toolbar wrapper grew by gear 36 + gap 8 (see run_dialog_tests
+/// header) → gear [852, 888], center 870, y 24. Settings panel: 380 wide × 212 est →
+/// x (900-380)/2 = 260, y (600-212)/2 = 194. Theme segments y 260-290 (centers 331/450/
+/// 569); accent swatches y 324-344 (centers 286 + 28·i); Done (580, 375).
+#[cfg(test)]
+mod settings_tests {
+    use super::test_harness::open_view;
+    use super::*;
+
+    const GEAR_X: f32 = 870.0;
+    const TB_Y: f32 = 24.0;
+    const SEG_LIGHT_X: f32 = 450.0;
+    const SEG_Y: f32 = 275.0;
+    const SW_BLUE_X: f32 = 314.0;
+    const SW_Y: f32 = 334.0;
+    const DONE_X: f32 = 580.0;
+    const DONE_Y: f32 = 375.0;
+
+    /// Keep test writes out of the real %APPDATA% (the gear test changes nothing, so it
+    /// needs no override; the change test redirects the path BEFORE any change).
+    fn temp_settings_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ngtm-ui-settings-{tag}-{}.ini", std::process::id()))
+    }
+
+    #[test]
+    fn gear_button_opens_the_settings_dialog() {
+        let (_app, mut win) = open_view();
+        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        assert!(
+            win.read(|v, _| v.settings_open),
+            "the toolbar gear must open the settings dialog"
+        );
+    }
+
+    #[test]
+    fn theme_and_accent_changes_apply_and_persist() {
+        let (_app, mut win) = open_view();
+        let path = temp_settings_path("apply");
+        let _ = std::fs::remove_file(&path);
+        win.update(|v, _, _| v.settings_path = Some(path.clone()));
+        // Open via the gear (a real click also focuses the root for the dialog's keys).
+        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.settings_open), "setup: dialog must be open");
+        // Light mode: state, resolved theme, and the disk write.
+        win.simulate_mouse_down(point(px(SEG_LIGHT_X), px(SEG_Y)), MouseButton::Left);
+        let (mode, theme_is_light) = win.read(|v, _| {
+            (v.settings.theme_mode, v.theme == tokens::Theme::light())
+        });
+        assert_eq!(mode, ThemeMode::Light);
+        assert!(theme_is_light, "light mode must resolve to the light theme");
+        // Blue accent (second swatch).
+        win.simulate_mouse_down(point(px(SW_BLUE_X), px(SW_Y)), MouseButton::Left);
+        let accent = win.read(|v, _| v.settings.accent);
+        assert_eq!(accent, tokens::accents::BLUE);
+        // Persisted: a fresh load from the same path sees both changes.
+        let on_disk = settings::load(&path);
+        assert_eq!(on_disk.theme_mode, ThemeMode::Light);
+        assert_eq!(on_disk.accent, tokens::accents::BLUE);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escape_and_done_close_the_dialog() {
+        let (_app, mut win) = open_view();
+        // Gear open (also focuses the root — on_key only runs for the focused view).
+        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.settings_open));
+        win.simulate_keystroke("escape");
+        assert!(!win.read(|v, _| v.settings_open), "escape must close the dialog");
+        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        win.simulate_mouse_down(point(px(DONE_X), px(DONE_Y)), MouseButton::Left);
+        assert!(!win.read(|v, _| v.settings_open), "Done must close the dialog");
+    }
+
+    #[test]
+    fn outside_click_closes_the_dialog() {
+        let (_app, mut win) = open_view();
+        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.settings_open));
+        // Far corner, well outside the centered panel rect.
+        win.simulate_mouse_down(point(px(30.0), px(560.0)), MouseButton::Left);
+        assert!(
+            !win.read(|v, _| v.settings_open),
+            "a click outside the panel must dismiss"
+        );
     }
 }
 
