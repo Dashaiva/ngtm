@@ -450,16 +450,34 @@ fn measure_text(window: &Window, text: &str, font_size: f32) -> f32 {
         .as_f32()
 }
 
-/// Context-menu state: the target row + where to anchor the panel.
+/// Context-menu target. Process rows are pid-keyed (TM's terminate/efficiency actions);
+/// service rows (2.c2) are name-keyed and carry the row's action gating.
+#[derive(Clone)]
+enum MenuTarget {
+    Process {
+        pid: u32,
+        name: String,
+        is_app: bool,
+        /// EcoQoS state read on open; None when the OS can't report it.
+        eco: Option<bool>,
+    },
+    Service {
+        /// SCM key name — what the menu's Start/Stop/Restart actions take.
+        name: String,
+        /// Localized display name (the menu header).
+        display: String,
+        stoppable: bool,
+        startable: bool,
+        restartable: bool,
+    },
+}
+
+/// Context-menu state: the target + where to anchor the panel.
 #[derive(Clone)]
 struct MenuState {
-    pid: u32,
-    name: String,
-    is_app: bool,
+    target: MenuTarget,
     x: f32,
     y: f32,
-    /// Current EcoQoS state read on open; None when the OS can't report it.
-    eco: Option<bool>,
 }
 
 /// Snapshot of the geometry at thumb-drag start, so the drag math doesn't depend on
@@ -1108,15 +1126,19 @@ impl ProcessesView {
                     cx.notify();
                 }
             }
-            // TM parity: Delete ends the selected task (tree-aware for apps).
+            // TM parity: Delete ends the selected task (tree-aware for apps). Page-guarded:
+            // the pid selection belongs to the Processes list — on other pages Delete is
+            // inert (the Services selection is name-keyed and has no delete action).
             "delete" => {
-                if let Some(pid) = self.selected {
-                    let is_app = self
-                        .rows
-                        .iter()
-                        .any(|r| r.pid == pid && r.kind.is_app());
-                    self.request_terminate(pid, is_app);
-                    cx.notify();
+                if self.active_page == "Processes" {
+                    if let Some(pid) = self.selected {
+                        let is_app = self
+                            .rows
+                            .iter()
+                            .any(|r| r.pid == pid && r.kind.is_app());
+                        self.request_terminate(pid, is_app);
+                        cx.notify();
+                    }
                 }
             }
             _ => {}
@@ -1747,12 +1769,14 @@ impl ProcessesView {
                 this.selected = Some(pid);
                 let eco = efficiency_mode(pid).ok().flatten();
                 this.menu = Some(MenuState {
-                    pid,
-                    name: row_name.clone(),
-                    is_app,
+                    target: MenuTarget::Process {
+                        pid,
+                        name: row_name.clone(),
+                        is_app,
+                        eco,
+                    },
                     x: event.position.x.as_f32(),
                     y: event.position.y.as_f32(),
-                    eco,
                 });
                 cx.notify();
             },
@@ -1763,7 +1787,9 @@ impl ProcessesView {
     /// The cursor-anchored context menu: a full-window dismiss layer with the panel absolutely
     /// positioned at the click point, clamped into the window. The dismiss listener geometry-checks
     /// the click against the panel rect (no stop_propagation needed); item actions close the menu
-    /// themselves.
+    /// themselves. Panel contents are target-dependent (2.c2): process rows offer the
+    /// terminate/efficiency actions; service rows offer Start/Stop/Restart gated by the row's
+    /// state (unavailable ones greyed, TM-style).
     fn menu_layer(
         &self,
         menu: &MenuState,
@@ -1776,7 +1802,12 @@ impl ProcessesView {
         let header_h = 26.0;
         let sep_h = tokens::spacing::S4 as f32 * 2.0 + 1.0;
         let pad_h = tokens::spacing::S4 as f32 * 2.0;
-        let est_h = header_h + 4.0 * item_h + sep_h + pad_h;
+        // Estimated panel height drives placement + the dismiss rect: the process menu has
+        // 4 items + a separator; the services menu (2.c2) has 3 items, no separator.
+        let est_h = match &menu.target {
+            MenuTarget::Process { .. } => header_h + 4.0 * item_h + sep_h + pad_h,
+            MenuTarget::Service { .. } => header_h + 3.0 * item_h + pad_h,
+        };
         let win = window.bounds().size;
         let x = menu.x.min(win.width.as_f32() - menu_w - 8.0).max(8.0);
         let y = menu.y.min(win.height.as_f32() - est_h - 8.0).max(8.0);
@@ -1802,8 +1833,10 @@ impl ProcessesView {
             .on_mouse_down(MouseButton::Right, dismiss());
 
         // Panel: floating surface (overlay role, R12, elevated shadow) with a context header.
-        let (pid, is_app, eco) = (menu.pid, menu.is_app, menu.eco);
-        let name = menu.name.clone();
+        let header_name = match &menu.target {
+            MenuTarget::Process { name, .. } => name.clone(),
+            MenuTarget::Service { display, .. } => display.clone(),
+        };
         let mut panel = div()
             .absolute()
             .top(px(y))
@@ -1824,42 +1857,85 @@ impl ProcessesView {
                     .text_size(px(tokens::type_scale::CAPTION))
                     .text_color(rgb(theme.text_tertiary))
                     .truncate()
-                    .child(name),
+                    .child(header_name),
             );
 
-        let term = cx.listener(move |this, _, _, cx| {
-            this.request_terminate(pid, is_app);
-            cx.notify();
-        });
-        panel = panel.child(self.menu_item("End task", false, term));
-        let term_tree = cx.listener(move |this, _, _, cx| {
-            this.request_terminate(pid, true);
-            cx.notify();
-        });
-        panel = panel.child(self.menu_item("End process tree", false, term_tree));
-        let term_one = cx.listener(move |this, _, _, cx| {
-            this.request_terminate(pid, false);
-            cx.notify();
-        });
-        panel = panel.child(self.menu_item("End process", false, term_one));
-        panel = panel.child(
-            div()
-                .h(px(1.0))
-                .mx(px(tokens::spacing::S8))
-                .my(px(tokens::spacing::S4))
-                .bg(rgb(theme.line)),
-        );
-        let enable = eco != Some(true);
-        let eco_lbl = if enable {
-            "Turn on Efficiency mode"
-        } else {
-            "Turn off Efficiency mode"
-        };
-        let eco_l = cx.listener(move |this, _, _, cx| {
-            this.request_efficiency(pid, enable);
-            cx.notify();
-        });
-        panel = panel.child(self.menu_item(eco_lbl, eco == Some(true), eco_l));
+        match &menu.target {
+            MenuTarget::Process { pid, is_app, eco, .. } => {
+                let (pid, is_app, eco) = (*pid, *is_app, eco.clone());
+                let term = cx.listener(move |this, _, _, cx| {
+                    this.request_terminate(pid, is_app);
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("End task", false, term));
+                let term_tree = cx.listener(move |this, _, _, cx| {
+                    this.request_terminate(pid, true);
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("End process tree", false, term_tree));
+                let term_one = cx.listener(move |this, _, _, cx| {
+                    this.request_terminate(pid, false);
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("End process", false, term_one));
+                panel = panel.child(
+                    div()
+                        .h(px(1.0))
+                        .mx(px(tokens::spacing::S8))
+                        .my(px(tokens::spacing::S4))
+                        .bg(rgb(theme.line)),
+                );
+                let enable = eco != Some(true);
+                let eco_lbl = if enable {
+                    "Turn on Efficiency mode"
+                } else {
+                    "Turn off Efficiency mode"
+                };
+                let eco_l = cx.listener(move |this, _, _, cx| {
+                    this.request_efficiency(pid, enable);
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item(eco_lbl, eco == Some(true), eco_l));
+            }
+            MenuTarget::Service {
+                name,
+                display: _,
+                stoppable,
+                startable,
+                restartable,
+            } => {
+                // 2.c2: Start/Stop/Restart gated by the row's state; unavailable actions are
+                // greyed (TM shows them greyed, never hides them). An enabled item click
+                // selects the row, closes the menu, and queues the action on the worker.
+                let k_start = name.clone();
+                let start_l = cx.listener(move |this, _, _, cx| {
+                    this.svc_menu_action(SvcAction::Start(k_start.clone()), cx);
+                });
+                panel = panel.child(if *startable {
+                    self.menu_item("Start", false, start_l).into_any_element()
+                } else {
+                    self.menu_item_muted("Start").into_any_element()
+                });
+                let k_stop = name.clone();
+                let stop_l = cx.listener(move |this, _, _, cx| {
+                    this.svc_menu_action(SvcAction::Stop(k_stop.clone()), cx);
+                });
+                panel = panel.child(if *stoppable {
+                    self.menu_item("Stop", false, stop_l).into_any_element()
+                } else {
+                    self.menu_item_muted("Stop").into_any_element()
+                });
+                let k_restart = name.clone();
+                let restart_l = cx.listener(move |this, _, _, cx| {
+                    this.svc_menu_action(SvcAction::Restart(k_restart.clone()), cx);
+                });
+                panel = panel.child(if *restartable {
+                    self.menu_item("Restart", false, restart_l).into_any_element()
+                } else {
+                    self.menu_item_muted("Restart").into_any_element()
+                });
+            }
+        }
 
         layer = layer.child(panel);
         layer
@@ -1893,6 +1969,58 @@ impl ProcessesView {
             );
         }
         item.on_mouse_down(MouseButton::Left, listener)
+    }
+
+    /// One greyed-out context-menu row (2.c2): TM shows unavailable service actions greyed
+    /// rather than hiding them. No id, no listener, no hover — it is inert.
+    fn menu_item_muted(&self, label: &str) -> gpui::Div {
+        let theme = self.theme;
+        div()
+            .h(px(tokens::heights::CTRL_MD))
+            .flex()
+            .items_center()
+            .px(px(tokens::spacing::S12))
+            .text_size(px(tokens::type_scale::BODY))
+            .text_color(rgb(theme.text_disabled))
+            .child(label.to_string())
+    }
+
+    /// A services context-menu item (2.c2): select the row, close the menu, and queue the
+    /// action — the status line rides the existing worker path (`request_svc_action`).
+    fn svc_menu_action(&mut self, action: SvcAction, cx: &mut gpui::Context<Self>) {
+        let key = action.key().to_string();
+        self.selected_service = Some(key);
+        self.menu = None;
+        self.request_svc_action(action);
+        cx.notify();
+    }
+
+    /// Right-click entry point for the Services page module (2.c2): select the row and open
+    /// the name-keyed context menu at the cursor (TM behavior).
+    pub(crate) fn open_service_menu(
+        &mut self,
+        name: String,
+        display: String,
+        stoppable: bool,
+        startable: bool,
+        restartable: bool,
+        x: f32,
+        y: f32,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.selected_service = Some(name.clone());
+        self.menu = Some(MenuState {
+            target: MenuTarget::Service {
+                name,
+                display,
+                stoppable,
+                startable,
+                restartable,
+            },
+            x,
+            y,
+        });
+        cx.notify();
     }
 
     /// The "Run new task" dialog (chunk 2.4b): a centered floating panel (overlay surface,
@@ -2409,8 +2537,9 @@ impl Render for ProcessesView {
             }
             content = content.child(page_col);
         } else if self.active_page == "Details" {
-            // Chunk 2.6c: activation-time snapshot of the selected process's details.
-            // Custom slim scrollbar (owner 2026-12-11), same wrapper pattern as Performance.
+            // Chunk 2.6c: the sheet re-snapshots per frame while open (apply_frame live
+            // refresh); activation loads it immediately. Custom slim scrollbar (owner
+            // 2026-12-11), same wrapper pattern as Performance.
             let scrollbar = self.scrollbar_for(theme, "Details", cx);
             content = content.child(
                 div()
@@ -3135,7 +3264,12 @@ mod menu_tests {
     fn right_click_a_row(win: &mut gpui::TestAppWindow<ProcessesView>) -> Option<u32> {
         for y in [120.0, 160.0, 200.0, 240.0, 280.0, 320.0] {
             win.simulate_mouse_down(point(px(400.0), px(y)), MouseButton::Right);
-            let menu = win.read(|v, _| v.menu.as_ref().map(|m| (m.pid, m.name.clone())));
+            let menu = win.read(|v, _| {
+                v.menu.as_ref().and_then(|m| match &m.target {
+                    super::MenuTarget::Process { pid, name, .. } => Some((*pid, name.clone())),
+                    super::MenuTarget::Service { .. } => None,
+                })
+            });
             if let Some((pid, name)) = menu {
                 assert!(!name.is_empty(), "menu opened with an empty name");
                 return Some(pid);
@@ -4628,6 +4762,120 @@ mod services_page_tests {
             "expected mapped 1060 failure, got: {msg}"
         );
         assert!(win.read(|v, _| v.services.is_some()));
+        win.draw();
+    }
+
+    /// 2.c2: right-clicking a service row opens the name-keyed menu — the row is selected and
+    /// the menu carries that row's Start/Stop/Restart gating. Synthetic rows keep it
+    /// deterministic (no machine-dependent service names).
+    #[test]
+    fn service_menu_opens_name_keyed_with_row_gating() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Services".to_string();
+            v.services = Some(vec![super::services_page::ServiceRow {
+                name: "RunSvc".to_string(),
+                display_name: "Running Service".to_string(),
+                state_label: "Running",
+                start_type_label: "Automatic",
+                process_id: 123,
+                stoppable: true,
+                startable: false,
+                restartable: true,
+                disabled: false,
+            }]);
+            cx.notify();
+        });
+        win.draw();
+        // Open the menu through the view entry point the row renderer rides (headless row
+        // geometry is unreliable — the nav-click lesson).
+        win.update(|v, _, cx| {
+            let row = v.services.as_ref().unwrap()[0].clone();
+            v.open_service_menu(
+                row.name,
+                row.display_name,
+                row.stoppable,
+                row.startable,
+                row.restartable,
+                400.0,
+                200.0,
+                cx,
+            );
+        });
+        let menu = win.read(|v, _| {
+            v.menu.as_ref().and_then(|m| match &m.target {
+                super::MenuTarget::Service {
+                    name,
+                    display,
+                    stoppable,
+                    startable,
+                    restartable,
+                } => Some((
+                    name.clone(),
+                    display.clone(),
+                    *stoppable,
+                    *startable,
+                    *restartable,
+                )),
+                super::MenuTarget::Process { .. } => None,
+            })
+        });
+        let (name, display, stoppable, startable, restartable) =
+            menu.expect("the row entry point must open the service menu");
+        assert_eq!(name, "RunSvc");
+        assert_eq!(display, "Running Service");
+        assert!(
+            stoppable && restartable && !startable,
+            "the row's gating must ride the menu"
+        );
+        assert_eq!(
+            win.read(|v, _| v.selected_service.clone()).as_deref(),
+            Some("RunSvc"),
+            "right-click selects the row"
+        );
+        win.draw(); // the menu panel must render
+    }
+
+    /// 2.c2: a menu item click selects the row, closes the menu, and queues the action on the
+    /// worker (bogus key → mapped failure through the same path as the toolbar).
+    #[test]
+    fn service_menu_item_action_round_trip() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Services".to_string();
+            // Bogus key: the worker's SCM call fails fast with mapped message 1060.
+            v.svc_menu_action(super::SvcAction::Start("__ngtm_nonexistent__".to_string()), cx);
+        });
+        let msg = win.read(|v, _| v.status_msg.clone().unwrap_or_default());
+        assert!(
+            msg.starts_with("Starting "),
+            "expected the optimistic line, got: {msg}"
+        );
+        assert!(
+            win.read(|v, _| v.menu.is_none()),
+            "a menu item click closes the menu"
+        );
+        assert_eq!(
+            win.read(|v, _| v.selected_service.clone()).as_deref(),
+            Some("__ngtm_nonexistent__"),
+            "the action's row becomes the selection"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let done = win.update(|v, _, _| v.pump_svc_actions());
+            let msg = win.read(|v, _| v.status_msg.clone().unwrap_or_default());
+            if (done && msg.contains("Failed to start"))
+                || std::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let msg = win.read(|v, _| v.status_msg.clone().unwrap_or_default());
+        assert!(
+            msg.contains("Failed to start") && msg.contains("1060"),
+            "expected mapped 1060 failure, got: {msg}"
+        );
         win.draw();
     }
 }

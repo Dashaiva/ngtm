@@ -7,9 +7,10 @@
 //! UI thread never waits on SCM.
 //!
 //! v1 scope (honest deltas from TM, documented for the follow-up pass):
-//! - Start/Stop only — **Restart** needs a stop-then-start state machine with polling; it
-//!   lands with the interaction follow-up, not half-built tonight.
-//! - No context menu yet (the existing menu is pid-keyed); toolbar buttons carry the actions.
+//! - ~~Start/Stop only~~ — **Restart landed 2.8** (stop-then-start with state-poll outcomes,
+//!   TM semantics: enabled for Running + Paused).
+//! - ~~No context menu yet~~ — **landed 2.c2**: right-click opens the name-keyed menu
+//!   (Start/Stop/Restart gated by the row's state, unavailable ones greyed TM-style).
 //! - Access-denied results surface the Win32 message in the status bar (the app runs
 //!   non-elevated; on-demand UAC is a later chunk — see PLAN 2.6b).
 //!
@@ -315,8 +316,9 @@ fn col_handle(idx: usize, cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
 }
 
 /// One row per service: full-width wash background (hover/selection spans the whole list)
-/// with the fixed-width column strip inside, shifted by `scroll_x`. Rows select on click
-/// (SCM key name); Start/Stop/Restart live in the toolbar.
+/// with the fixed-width column strip inside, shifted by `scroll_x`. Rows select on click;
+/// right-click (2.c2) opens the name-keyed service menu; Start/Stop/Restart live in the
+/// toolbar and the menu.
 pub fn rows(
     theme: Theme,
     rows: &[ServiceRow],
@@ -395,6 +397,11 @@ pub fn rows(
         inner = inner.child(div().w(px(cols::RIGHT_PAD)).flex_shrink_0());
 
         let name = row.name.clone();
+        // Right-click (2.c2): select the row + open the name-keyed service menu at the
+        // cursor — Start/Stop/Restart gated by this row's state (TM behavior).
+        let rname = name.clone();
+        let rdisplay = row.display_name.clone();
+        let rgating = (row.stoppable, row.startable, row.restartable);
         let mut row_div = div()
             .id(("svc-row", idx))
             .w_full()
@@ -413,6 +420,20 @@ pub fn rows(
         row_div = row_div.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
             this.select_service(name.clone(), cx);
         }));
+        row_div = row_div.on_mouse_down(MouseButton::Right, cx.listener(
+            move |this, event: &MouseDownEvent, _, cx| {
+                this.open_service_menu(
+                    rname.clone(),
+                    rdisplay.clone(),
+                    rgating.0,
+                    rgating.1,
+                    rgating.2,
+                    event.position.x.as_f32(),
+                    event.position.y.as_f32(),
+                    cx,
+                );
+            },
+        ));
         col = col.child(row_div);
     }
     col
