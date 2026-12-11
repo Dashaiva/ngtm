@@ -5,11 +5,13 @@
 //! `cx.notify()` repaint. CPU% is differenced against the previous frame (core `cpu_pct`).
 
 use gpui::{
-    div, point, prelude::*, FocusHandle, InteractiveElement, KeyDownEvent, MouseButton,
+    div, point, prelude::*, App, FocusHandle, InteractiveElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollHandle, Window, px, rgb,
 };
 use ngtm_core::{cpu_pct, group_processes, ProcCounters};
-use ngtm_platform::{SampleFrame, Sampler};
+use ngtm_platform::{
+    set_efficiency_mode, terminate_process, efficiency_mode, SampleFrame, Sampler, TerminateOutcome,
+};
 use std::collections::HashMap;
 
 use crate::tokens::{self, Theme};
@@ -24,6 +26,7 @@ struct Row {
     cpu: f64,
     mem_mib: f64,
     count: usize, // group headers only
+    is_app: bool, // true for rows inside the Apps group (tree-aware End task)
 }
 
 #[derive(PartialEq)]
@@ -50,6 +53,22 @@ pub struct ProcessesView {
     scroll_handle: ScrollHandle,
     /// Active thumb drag (mouse down on the thumb until mouse up anywhere).
     thumb_drag: Option<ThumbDrag>,
+    /// Open context menu (right-click on a row), if any.
+    menu: Option<MenuState>,
+    /// Transient status-bar message (e.g. access denied on End task).
+    status_msg: Option<String>,
+}
+
+/// Context-menu state: the target row + where to anchor the panel.
+#[derive(Clone)]
+struct MenuState {
+    pid: u32,
+    name: String,
+    is_app: bool,
+    x: f32,
+    y: f32,
+    /// Current EcoQoS state read on open; None when the OS can't report it.
+    eco: Option<bool>,
 }
 
 /// Snapshot of the geometry at thumb-drag start, so the drag math doesn't depend on
@@ -86,6 +105,8 @@ impl ProcessesView {
                 .unwrap_or(1),
             scroll_handle: ScrollHandle::new(),
             thumb_drag: None,
+            menu: None,
+            status_msg: None,
         }
     }
 
@@ -109,6 +130,7 @@ impl ProcessesView {
             cpu: 0.0,
             mem_mib: 0.0,
             count: g.apps.len(),
+            is_app: false,
         });
         for tr in &g.apps {
             let cpu = prev_map
@@ -123,6 +145,7 @@ impl ProcessesView {
                 cpu,
                 mem_mib: tr.proc.mem_mib(),
                 count: 0,
+                is_app: true,
             });
         }
         rows.push(Row {
@@ -133,6 +156,7 @@ impl ProcessesView {
             cpu: 0.0,
             mem_mib: 0.0,
             count: g.background.len(),
+            is_app: false,
         });
         for p in &g.background {
             let cpu = prev_map
@@ -147,6 +171,7 @@ impl ProcessesView {
                 cpu,
                 mem_mib: p.mem_mib(),
                 count: 0,
+                is_app: false,
             });
         }
 
@@ -158,6 +183,15 @@ impl ProcessesView {
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut gpui::Context<Self>) {
         let ks = &event.keystroke;
+        // While the context menu is open it owns the keyboard: Escape closes it, everything
+        // else is ignored (search typing is gated off so keys don't leak into the query).
+        if self.menu.is_some() {
+            if ks.key == "escape" {
+                self.menu = None;
+                cx.notify();
+            }
+            return;
+        }
         // Printable characters go into the search box unless a modifier combo is held.
         if let Some(ch) = &ks.key_char {
             if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
@@ -177,8 +211,44 @@ impl ProcessesView {
                     cx.notify();
                 }
             }
+            // TM parity: Delete ends the selected task (tree-aware for apps).
+            "delete" => {
+                if let Some(pid) = self.selected {
+                    let is_app = self
+                        .rows
+                        .iter()
+                        .any(|r| r.kind == RowKind::Proc && r.pid == pid && r.is_app);
+                    self.request_terminate(pid, is_app);
+                    cx.notify();
+                }
+            }
             _ => {}
         }
+    }
+
+    /// End task: app rows end the whole tree (TM semantics), others end just the process.
+    /// Synchronous on purpose for 2.4 (terminations are normally instant; the WM_CLOSE grace
+    /// wait is bounded). Async dispatch + result surfacing is polish for a later chunk.
+    fn request_terminate(&mut self, pid: u32, tree: bool) {
+        let outcomes = terminate_process(pid, tree);
+        let denied = outcomes
+            .iter()
+            .any(|(_, o)| matches!(o, TerminateOutcome::AccessDenied));
+        self.status_msg = if denied {
+            Some("Access denied for one or more processes (NGTM is not elevated)".to_string())
+        } else {
+            None
+        };
+        self.menu = None;
+    }
+
+    /// Toggle EcoQoS efficiency mode for `pid`.
+    fn request_efficiency(&mut self, pid: u32, enable: bool) {
+        self.status_msg = match set_efficiency_mode(pid, enable) {
+            Ok(()) => None,
+            Err(e) => Some(format!("Efficiency mode: {e}")),
+        };
+        self.menu = None;
     }
 
     /// Rows matching the current search (group headers always stay; procs match name or pid).
@@ -279,6 +349,139 @@ impl ProcessesView {
         }
         sb
     }
+
+    /// The cursor-anchored context menu: a full-window dismiss layer with the panel absolutely
+    /// positioned at the click point, clamped into the window. The dismiss listener geometry-checks
+    /// the click against the panel rect (no stop_propagation needed); item actions close the menu
+    /// themselves.
+    fn menu_layer(
+        &self,
+        menu: &MenuState,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::Div {
+        let theme = self.theme;
+        let menu_w = 200.0;
+        let item_h = tokens::heights::CTRL_MD;
+        let header_h = 26.0;
+        let sep_h = tokens::spacing::S4 as f32 * 2.0 + 1.0;
+        let pad_h = tokens::spacing::S4 as f32 * 2.0;
+        let est_h = header_h + 4.0 * item_h + sep_h + pad_h;
+        let win = window.bounds().size;
+        let x = menu.x.min(win.width.as_f32() - menu_w - 8.0).max(8.0);
+        let y = menu.y.min(win.height.as_f32() - est_h - 8.0).max(8.0);
+
+        // Dismiss layer: covers the window; clicks outside the panel rect close the menu.
+        let (mx, my, mw, mh) = (x, y, menu_w, est_h);
+        let dismiss = || {
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                let ex = event.position.x.as_f32();
+                let ey = event.position.y.as_f32();
+                if !(ex >= mx && ex <= mx + mw && ey >= my && ey <= my + mh) {
+                    this.menu = None;
+                    cx.notify();
+                }
+            })
+        };
+        let mut layer = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(MouseButton::Left, dismiss())
+            .on_mouse_down(MouseButton::Right, dismiss());
+
+        // Panel: floating surface (overlay role, R12, elevated shadow) with a context header.
+        let (pid, is_app, eco) = (menu.pid, menu.is_app, menu.eco);
+        let name = menu.name.clone();
+        let mut panel = div()
+            .absolute()
+            .top(px(y))
+            .left(px(x))
+            .w(px(menu_w))
+            .flex()
+            .flex_col()
+            .py(px(tokens::spacing::S4))
+            .bg(rgb(theme.overlay))
+            .rounded(px(tokens::radii::R12))
+            .shadow_lg()
+            .child(
+                div()
+                    .h(px(header_h))
+                    .flex()
+                    .items_center()
+                    .px(px(tokens::spacing::S12))
+                    .text_size(px(tokens::type_scale::CAPTION))
+                    .text_color(rgb(theme.text_tertiary))
+                    .child(div().flex_1().truncate().child(name)),
+            );
+
+        let term = cx.listener(move |this, _, _, cx| {
+            this.request_terminate(pid, is_app);
+            cx.notify();
+        });
+        panel = panel.child(self.menu_item("End task", false, term));
+        let term_tree = cx.listener(move |this, _, _, cx| {
+            this.request_terminate(pid, true);
+            cx.notify();
+        });
+        panel = panel.child(self.menu_item("End process tree", false, term_tree));
+        let term_one = cx.listener(move |this, _, _, cx| {
+            this.request_terminate(pid, false);
+            cx.notify();
+        });
+        panel = panel.child(self.menu_item("End process", false, term_one));
+        panel = panel.child(
+            div()
+                .h(px(1.0))
+                .mx(px(tokens::spacing::S8))
+                .my(px(tokens::spacing::S4))
+                .bg(rgb(theme.line)),
+        );
+        let enable = eco != Some(true);
+        let eco_lbl = if enable {
+            "Turn on Efficiency mode"
+        } else {
+            "Turn off Efficiency mode"
+        };
+        let eco_l = cx.listener(move |this, _, _, cx| {
+            this.request_efficiency(pid, enable);
+            cx.notify();
+        });
+        panel = panel.child(self.menu_item(eco_lbl, eco == Some(true), eco_l));
+
+        layer = layer.child(panel);
+        layer
+    }
+
+    /// One context-menu row: label + optional check mark, hover wash, pointer cursor.
+    fn menu_item(
+        &self,
+        label: &str,
+        check: bool,
+        listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Div {
+        let theme = self.theme;
+        let mut item = div()
+            .h(px(tokens::heights::CTRL_MD))
+            .flex()
+            .items_center()
+            .px(px(tokens::spacing::S12))
+            .cursor_pointer()
+            .text_size(px(tokens::type_scale::BODY))
+            .text_color(rgb(theme.text))
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child(div().flex_1().child(label.to_string()));
+        if check {
+            item = item.child(
+                div()
+                    .pl(px(tokens::spacing::S8))
+                    .text_color(rgb(theme.accent))
+                    .child("✓"),
+            );
+        }
+        item.on_mouse_down(MouseButton::Left, listener)
+    }
 }
 
 impl Render for ProcessesView {
@@ -358,11 +561,29 @@ impl Render for ProcessesView {
                         d = d.bg(rgb(theme.accent_wash));
                     }
                     // gpui 0.3: Div has no fluent on_click (that's Stateful-only); row clicks
-                    // use the InteractiveElement mouse-down hook filtered to the left button.
+                    // use the InteractiveElement mouse-down hooks, one per button.
                     d = d.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         this.selected = Some(pid);
                         cx.notify();
                     }));
+                    // Right-click: select + open the context menu at the cursor (TM behavior).
+                    let row_name = row.name.clone();
+                    let is_app = row.is_app;
+                    d = d.on_mouse_down(MouseButton::Right, cx.listener(
+                        move |this, event: &MouseDownEvent, _, cx| {
+                            this.selected = Some(pid);
+                            let eco = efficiency_mode(pid).ok().flatten();
+                            this.menu = Some(MenuState {
+                                pid,
+                                name: row_name.clone(),
+                                is_app,
+                                x: event.position.x.as_f32(),
+                                y: event.position.y.as_f32(),
+                                eco,
+                            });
+                            cx.notify();
+                        },
+                    ));
                     list = list.child(d);
                 }
             }
@@ -461,11 +682,16 @@ impl Render for ProcessesView {
             .map(|r| format!("{} ({})", r.name, r.pid))
             .unwrap_or_else(|| "none".to_string());
         let left = format!("{total} processes · {apps} apps · {bg} background");
-        let right = format!("tick {} ms · selected: {sel_name}", self.tick_ms);
+        let right = match &self.status_msg {
+            Some(msg) => msg.clone(),
+            None => format!("tick {} ms · selected: {sel_name}", self.tick_ms),
+        };
 
         let mut root = div()
             .size_full()
             .flex()
+            // Positioning context for the absolutely-positioned context menu.
+            .relative()
             .bg(rgb(theme.sheet))
             .track_focus(&self.focus_handle)
             .child(sidebar)
@@ -478,6 +704,9 @@ impl Render for ProcessesView {
                     .child(content)
                     .child(widgets::status_bar(theme, &left, &right)),
             );
+        if let Some(menu) = self.menu.clone() {
+            root = root.child(self.menu_layer(&menu, window, cx));
+        }
         root = root.on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
             this.focus_handle.focus(window, cx);
         }));
@@ -513,4 +742,93 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
             schedule_frame_pump(window, weak);
         }
     });
+}
+
+/// Headless behavior tests for the context menu (owner standard: validate at meaningful
+/// checkpoints, not code presence). Real `ProcessesView`, real sampler frames, simulated input.
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use gpui::{Bounds, TestApp, WindowBounds, WindowOptions, size};
+
+    const WIN_W: f32 = 900.0;
+    const WIN_H: f32 = 600.0;
+
+    fn open_view() -> (TestApp, gpui::TestAppWindow<ProcessesView>) {
+        let mut app = TestApp::new();
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(WIN_W), px(WIN_H)),
+        };
+        let mut win = app.open_window_with_options(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            |_, cx| ProcessesView::new(cx),
+        );
+        app.run_until_parked();
+        // Pump sampler frames into the view until rows exist (the sampler ticks at 1 Hz).
+        win.update(|v, _, cx| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while v.rows.is_empty() && std::time::Instant::now() < deadline {
+                if let Some(frame) = v.sampler.recv_timeout(std::time::Duration::from_millis(200)) {
+                    v.apply_frame(frame);
+                }
+            }
+            cx.notify();
+        });
+        (app, win)
+    }
+
+    /// Right-click down the list area until one lands on a process row (group headers have no
+    /// menu). Returns the menu's pid.
+    fn right_click_a_row(win: &mut gpui::TestAppWindow<ProcessesView>) -> Option<u32> {
+        for y in [120.0, 160.0, 200.0, 240.0, 280.0, 320.0] {
+            win.simulate_mouse_down(point(px(400.0), px(y)), MouseButton::Right);
+            let menu = win.read(|v, _| v.menu.as_ref().map(|m| (m.pid, m.name.clone())));
+            if let Some((pid, name)) = menu {
+                assert!(!name.is_empty(), "menu opened with an empty name");
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn right_click_opens_menu_on_a_real_row() {
+        let (_app, mut win) = open_view();
+        assert!(
+            win.read(|v, _| !v.rows.is_empty()),
+            "sampler produced no rows within 4s"
+        );
+        // Left-click first so the root takes focus.
+        win.simulate_mouse_down(point(px(400.0), px(150.0)), MouseButton::Left);
+        assert!(
+            right_click_a_row(&mut win).is_some(),
+            "right-click never opened the menu"
+        );
+    }
+
+    #[test]
+    fn escape_and_outside_click_dismiss_the_menu() {
+        let (_app, mut win) = open_view();
+        win.simulate_mouse_down(point(px(400.0), px(150.0)), MouseButton::Left);
+        assert!(right_click_a_row(&mut win).is_some(), "menu never opened");
+
+        // Escape closes it.
+        win.simulate_keystroke("escape");
+        assert!(
+            win.read(|v, _| v.menu.is_none()),
+            "escape did not close the menu"
+        );
+
+        // Reopen; a click in the far corner (away from any plausible panel rect) closes it.
+        assert!(right_click_a_row(&mut win).is_some(), "menu never reopened");
+        win.simulate_mouse_down(point(px(20.0), px(WIN_H - 10.0)), MouseButton::Left);
+        assert!(
+            win.read(|v, _| v.menu.is_none()),
+            "outside click did not close the menu"
+        );
+    }
 }
