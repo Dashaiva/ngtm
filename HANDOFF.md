@@ -85,6 +85,16 @@
   End process tree / End process / Efficiency mode toggle) + Delete-key end task + geometry-checked
   dismiss layer (no stop_propagation needed). Headless menu tests in-process (real view + real
   sampler frames + simulated input). 46 tests green.
+- **gpui 0.3.0 paint-phase rule (hard-won, column chunk):** `Window::on_mouse_event` is
+  PAINT-phase-only (`debug_assert_paint` → `DrawPhase::Paint`); the root view's `render()` runs
+  in PREPAINT. View-level drag listeners must NOT register there (works by accident in release,
+  panics in debug/tests). Pattern that works: a full-window transparent **drag-catcher overlay**
+  div rendered while dragging, carrying `on_mouse_move`/`on_mouse_up` listeners (their hitbox is
+  hovered everywhere → listeners fire window-wide). Both col-resize and scrollbar-thumb drags
+  use it now; headless tests prove both paths.
+- **Test-geometry gotcha:** resizing shifts sibling column boundaries — recompute handle x
+  positions after each resize in tests; and simulated drags must stay within window bounds
+  (events outside never reach the app).
 - **Worker:** 2.4a done. Session `f88dde48` reusable via `sessions_send`; no chunks queued.
 - **egui contingency scaffolding (owner ask, 2026-12-10):** what carries over to a pivot —
   `ngtm-core` (all data math, zero UI deps), `ngtm-platform` (all Win32 enumeration, zero UI deps),
@@ -96,12 +106,14 @@
 
 ## Next task (exact, in order)
 
-1. **2.4b Run new task** (lead): top-bar "New task" button + dialog (text input, "with admin
-   rights" checkbox) → platform `run_new_task` (ShellExecuteEx; `runas` verb for the elevation
-   checkbox — on-demand UAC is an owner-confirmed feature). End task + Efficiency mode +
-   context menu + Delete key already landed (`8e4e1d5`, `e84b34b`).
-2. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`
-   (CPU/mem/disk/net ring buffers) + totals.
+1. **2.4c UI-basics layer** (lead, per owner UX review 02:50 + docs/design-language.md):
+   sidebar/toolbar SVG icons (`gpui::svg()` data — verified feasible), group expand/collapse
+   carets, persistent toolbar (Run new task / End task / Efficiency mode buttons), app identity
+   icons (platform chunk: shell icon extraction + cache → worker), status glyphs. Sortable +
+   resizable columns LANDED (`<this commit>`): header-click sort (instant via unified
+   `resort_rows`), boundary-strip resize, drag-catcher overlay pattern.
+2. **2.4b Run new task** (lead): dialog + ShellExecuteEx/runas (on-demand UAC).
+3. **2.5 Performance page** (lead): sparkline graphs from `Sampler::history_snapshot()`.
 3. **1.1b — NT bulk enumeration: BLOCKED.** Revisit only with a build-26100-verified struct
    (commit `272356a`, tests `#[ignore]`d). Do NOT hand-lay-out blind (R3).
 4. No worker chunks queued; Phase 1 data is complete.
