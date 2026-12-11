@@ -23,6 +23,7 @@ use ngtm_core::{ProcCounters, SystemCounters};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -122,12 +123,25 @@ struct NT_SYSTEM_PROCESS_INFORMATION {
     working_set_size: u64, // 0x90
 }
 
+/// Bytes the last successful query actually needed (docs P4). The next buffer starts at the
+/// observed need + headroom instead of a fixed 1 MiB zero-init every tick; the mismatch
+/// probe below still grows on demand if the process count outgrows it. 0 = unknown.
+static LAST_NT_BUF: AtomicUsize = AtomicUsize::new(0);
+
 /// One `NtQuerySystemInformation(SystemProcessInformation)` call with grow-buffer probing.
 fn query_system_process_information() -> Result<Vec<u8>, i32> {
     const MAX_BUF: usize = 64 << 20; // 64 MiB ≈ tens of thousands of processes
-    let mut cap = 1usize << 20; // 1 MiB start
+    const MIN_BUF: usize = 64 << 10; // below this the warm-start guess is worthless: start big
+    const HEADROOM: usize = 256 << 10; // slack for process churn between ticks
+    // P4: warm start from the previous success; cold start keeps the proven 1 MiB.
+    let last = LAST_NT_BUF.load(Ordering::Relaxed);
+    let mut cap = if last >= MIN_BUF {
+        (last + HEADROOM).min(MAX_BUF)
+    } else {
+        1usize << 20 // 1 MiB start
+    };
     for _ in 0..8 {
-        // SAFETY: allocations >= 1 MiB from the system allocator are >= 16-byte aligned, which
+        // SAFETY: allocations >= 64 KiB from the system allocator are >= 16-byte aligned, which
         // covers the struct's 8-byte alignment; the API treats it as an opaque byte buffer and
         // writes at most `cap` bytes.
         let mut buf = vec![0u8; cap];
@@ -141,6 +155,9 @@ fn query_system_process_information() -> Result<Vec<u8>, i32> {
             )
         };
         if status == 0 {
+            if ret_len > 0 {
+                LAST_NT_BUF.store(ret_len as usize, Ordering::Relaxed);
+            }
             return Ok(buf);
         }
         if status == STATUS_INFO_LENGTH_MISMATCH {
@@ -1170,6 +1187,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The P4 warm start: a successful query records its `ret_len`, and the next query starts
+    /// from that need + headroom (still succeeding — the mismatch probe is the safety net).
+    #[test]
+    fn nt_query_warm_starts_from_previous_need() {
+        let first = query_system_process_information().expect("first NT query must succeed");
+        assert!(!first.is_empty(), "decode buffer empty");
+        let need = LAST_NT_BUF.load(Ordering::Relaxed);
+        assert!(need > 0 && need < (64 << 20), "implausible recorded need: {need}");
+        // Second call: warm start (need + 256 KiB headroom) must still succeed; the recorded
+        // need may drift a little with process churn between the two calls — sanity only.
+        let second = query_system_process_information().expect("warm-started NT query must succeed");
+        assert!(!second.is_empty(), "warm-started decode buffer empty");
+        let need2 = LAST_NT_BUF.load(Ordering::Relaxed);
+        assert!(
+            need2 > 0 && need2.abs_diff(need) < (4 << 20),
+            "warm-start need drifted implausibly: {need} -> {need2}"
+        );
     }
 
     /// The startup self-check must accept a decode that agrees with the Toolhelp baseline and

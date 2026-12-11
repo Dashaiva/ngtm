@@ -228,8 +228,12 @@ Review: `docs/telemetry-perf-review.md` (`c3cd9e4`). Chunked P1→P2→P3, re-be
   **LANDED (`33b9739`):** `ProcessDetails.private_bytes` rides the existing Details handle;
   `ProcCounters.private_bytes` retired. Tick p50 → **1.22** ms.
 - ✅ **P3** Core sorts → `sort_by_cached_key`. — lead
-  **LANDED:** five sorts in `group_processes`/`tree_over_subset`; M5 0.106 → 0.031 ms.
-  **Final: tick p50 1.22 / p99 ~1.65 ms (−56% from 2.76/3.24); projection ~1.6 beat.**
+  **LANDED (`29f70b1`):** five sorts in `group_processes`/`tree_over_subset`; M5 0.106 → 0.031 ms.
+  **Tick p50 1.22 / p99 ~1.65 ms (−56% from 2.76/3.24); projection ~1.6 beat.**
+- ✅ **P4** NT buffer warm-start from previous `ret_len`. — lead
+  **LANDED:** `LAST_NT_BUF` records each success's need; next buffer = need + 256 KiB headroom
+  (mismatch probe still grows on demand). Suite 222/0/7; p99 ~1.65 → ~1.49 ms.
+- ⬜ **P5** Network table (`GetIfTable2`, 0.52 ms/tick) — owner's call: leave vs every-2nd-tick.
 
 ## Phase 4 — Later (deferred)
 

@@ -8,10 +8,12 @@
     gate create_time agreement. Snapshot 2.90 → 1.44 ms.
   - **P2** `33b9739`: private usage → Details on-demand handle (`ProcessDetails.private_bytes`);
     `ProcCounters.private_bytes` retired. Snapshot → 1.22–1.30 ms.
-  - **P3** (this commit): five core sorts → `sort_by_cached_key((name, pid))`; M5 0.106 → 0.031 ms.
-  - Remaining perf options: P4 (NT buffer from ret_len, small), P5 (net table — owner's call).
+  - **P3** `29f70b1`: five core sorts → `sort_by_cached_key((name, pid))`; M5 0.106 → 0.031 ms.
+  - **P4** (this commit): NT buffer warm-starts from previous `ret_len` + 256 KiB headroom
+    (`LAST_NT_BUF`); suite 222/0/7; p99 ~1.65 → ~1.49 ms.
+  - Remaining perf option: P5 (net table — owner's call).
   - Review doc: docs/telemetry-perf-review.md. telprof at `..\telprof` (scratch, uncommitted).
-  - Delivered build: pid 6100 via schtasks "NGTM" (WS 72.5 MB, 70 threads, responding).
+  - Delivered build: pid 9340 via schtasks "NGTM" (WS 70.7 MB, 70 threads, responding).
 
 - **Telemetry pipeline perf review DONE 20:49-21:10 UTC (owner ask: "full review ... come back
   with recommendations") — review doc: `docs/telemetry-perf-review.md`.** Measured stage costs
