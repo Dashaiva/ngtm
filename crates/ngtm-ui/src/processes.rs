@@ -177,7 +177,7 @@ pub struct ProcessesView {
     /// Service action worker (2.6b): SCM calls (`StartService`/`ControlService`) can block
     /// for seconds on slow services — they never run on the UI thread.
     svc_req_tx: Sender<SvcAction>,
-    svc_rx: Receiver<(SvcAction, Result<(), String>)>,
+    svc_rx: Receiver<(SvcAction, SvcOutcome)>,
     /// Services page (2.6b): snapshot (re-fetched on activation + after every action reply)
     /// and the selection (SCM key name).
     services: Option<Vec<services_page::ServiceRow>>,
@@ -292,6 +292,14 @@ impl SvcAction {
     }
 }
 
+/// How a service action resolved (2.c4 on-demand UAC): the direct attempt's outcome, or —
+/// when the direct attempt hit access denied — the outcome of an elevated retry (UAC prompt,
+/// headless `--svc` child process, exit-code confirmation).
+enum SvcOutcome {
+    Direct(Result<(), String>),
+    Elevated(Result<(), String>),
+}
+
 /// Group services by the pid that hosts them (2.c3), display names in SCM enumeration
 /// order. Pure — the caller does the SCM pass. Pid 0 (a service not running in a process)
 /// never enters the map.
@@ -318,6 +326,56 @@ fn row_friendly(p: &ProcCounters, svchost_map: &HashMap<u32, Vec<String>>) -> Op
         }
     }
     p.friendly_name.clone()
+}
+
+/// Whether an SCM error message means "administrator rights may fix this" (2.c4). The
+/// platform maps ERROR_ACCESS_DENIED to a message containing this phrase (both the
+/// OpenService and the StartService/ControlService paths carry it).
+fn needs_elevation(err: &str) -> bool {
+    err.contains("access denied")
+}
+
+/// 2.c4 on-demand UAC: retry a service action through an elevated NGTM child. The child
+/// runs the headless `--svc` CLI mode (no window, no mutex contention) and exits; the
+/// outcome is its exit code — there is no console to read output through. The UAC prompt
+/// is the user's consent gate: declining surfaces as a mapped error.
+fn elevated_service_retry(verb: &str, name: &str) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|_| "Elevation unavailable: the app path cannot be resolved.".to_string())?;
+    ngtm_platform::run_elevated_wait(
+        &svc_retry_command(&exe, verb, name),
+        std::time::Duration::from_secs(20),
+    )
+}
+
+/// The elevated retry's command line (pure, for tests): the exe path is quoted (it may
+/// contain spaces) and so is the service name (names may contain spaces; the child's
+/// argument parsing honors quotes).
+fn svc_retry_command(exe: &std::path::Path, verb: &str, name: &str) -> String {
+    format!("\"{}\" --svc {verb} \"{name}\"", exe.display())
+}
+
+/// Status-bar line for a resolved service action (pure, for tests). `Elevated` outcomes
+/// carry the "(with administrator rights)" suffix — the user just passed a UAC prompt and
+/// should see why the action behaved differently.
+fn svc_status_line(action: &SvcAction, outcome: &SvcOutcome, display: &str) -> String {
+    let (resolved, via_elevated) = match outcome {
+        SvcOutcome::Direct(r) => (r, false),
+        SvcOutcome::Elevated(r) => (r, true),
+    };
+    let suffix = if via_elevated {
+        " (with administrator rights)"
+    } else {
+        ""
+    };
+    match (action, resolved) {
+        (SvcAction::Start(_), Ok(())) => format!("{display} service started{suffix}"),
+        (SvcAction::Stop(_), Ok(())) => format!("{display} service stopped{suffix}"),
+        (SvcAction::Restart(_), Ok(())) => format!("{display} service restarted{suffix}"),
+        (SvcAction::Start(_), Err(e)) => format!("Failed to start {display}: {e}"),
+        (SvcAction::Stop(_), Err(e)) => format!("Failed to stop {display}: {e}"),
+        (SvcAction::Restart(_), Err(e)) => format!("Failed to restart {display}: {e}"),
+    }
 }
 
 /// Services-page toolbar button widths (px). Text-only buttons (TM's services toolbar is
@@ -564,7 +622,7 @@ impl ProcessesView {
             .expect("spawn icon worker");
         // Service action worker (2.6b): one background thread owns all SCM calls.
         let (svc_req_tx, svc_req_rx) = mpsc::channel::<SvcAction>();
-        let (svc_res_tx, svc_rx) = mpsc::channel();
+        let (svc_res_tx, svc_rx) = mpsc::channel::<(SvcAction, SvcOutcome)>();
         thread::Builder::new()
             .name("ngtm-svc".into())
             .spawn(move || {
@@ -574,7 +632,21 @@ impl ProcessesView {
                         SvcAction::Stop(name) => stop_service(name),
                         SvcAction::Restart(name) => restart_service(name),
                     };
-                    if svc_res_tx.send((action, result)).is_err() {
+                    // 2.c4 on-demand UAC: a direct attempt that hits access denied is
+                    // retried through an elevated child (`--svc` CLI mode; the UAC prompt
+                    // is the user's consent gate). Any other error stands as-is.
+                    let outcome = match result {
+                        Err(ref e) if needs_elevation(e) => {
+                            let (verb, name) = match &action {
+                                SvcAction::Start(n) => ("start", n.as_str()),
+                                SvcAction::Stop(n) => ("stop", n.as_str()),
+                                SvcAction::Restart(n) => ("restart", n.as_str()),
+                            };
+                            SvcOutcome::Elevated(elevated_service_retry(verb, name))
+                        }
+                        direct => SvcOutcome::Direct(direct),
+                    };
+                    if svc_res_tx.send((action, outcome)).is_err() {
                         break; // view gone
                     }
                 }
@@ -1074,21 +1146,14 @@ impl ProcessesView {
     /// true when something arrived (the caller repaints).
     fn pump_svc_actions(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((action, result)) = self.svc_rx.try_recv() {
+        while let Ok((action, outcome)) = self.svc_rx.try_recv() {
             let display = self
                 .services
                 .as_ref()
                 .and_then(|rows| rows.iter().find(|r| r.name == action.key()))
                 .map(|r| r.display_name.clone())
                 .unwrap_or_else(|| action.key().to_string());
-            self.status_msg = Some(match (&action, result) {
-                (SvcAction::Start(_), Ok(())) => format!("{display} service started"),
-                (SvcAction::Stop(_), Ok(())) => format!("{display} service stopped"),
-                (SvcAction::Restart(_), Ok(())) => format!("{display} service restarted"),
-                (SvcAction::Start(_), Err(e)) => format!("Failed to start {display}: {e}"),
-                (SvcAction::Stop(_), Err(e)) => format!("Failed to stop {display}: {e}"),
-                (SvcAction::Restart(_), Err(e)) => format!("Failed to restart {display}: {e}"),
-            });
+            self.status_msg = Some(svc_status_line(&action, &outcome, &display));
             if self.services.is_some() {
                 self.load_services();
             }
@@ -4939,6 +5004,71 @@ mod services_page_tests {
             "expected mapped 1060 failure, got: {msg}"
         );
         win.draw();
+    }
+
+    /// 2.c4: the status-line mapping covers all six outcome combinations (direct/elevated
+    /// × success/failure), and the elevation trigger fires only on access-denied messages.
+    /// The elevated retry itself pops a UAC prompt — it is never exercised headlessly (the
+    /// bogus-name round-trips above degrade to 1060, which must NOT trigger elevation).
+    #[test]
+    fn svc_outcome_status_lines_and_elevation_trigger() {
+        let start = super::SvcAction::Start("EvtLog".to_string());
+        let ok = super::SvcOutcome::Direct(Ok(()));
+        let ok_e = super::SvcOutcome::Elevated(Ok(()));
+        let err =
+            super::SvcOutcome::Direct(Err("Win32 error 5: access denied".to_string()));
+        let err_e =
+            super::SvcOutcome::Elevated(Err("The UAC prompt was declined".to_string()));
+        assert_eq!(
+            super::svc_status_line(&start, &ok, "Event Log"),
+            "Event Log service started"
+        );
+        assert_eq!(
+            super::svc_status_line(&start, &ok_e, "Event Log"),
+            "Event Log service started (with administrator rights)"
+        );
+        assert_eq!(
+            super::svc_status_line(&start, &err, "Event Log"),
+            "Failed to start Event Log: Win32 error 5: access denied"
+        );
+        assert_eq!(
+            super::svc_status_line(&start, &err_e, "Event Log"),
+            "Failed to start Event Log: The UAC prompt was declined"
+        );
+        let stop = super::SvcAction::Stop("X".to_string());
+        assert_eq!(
+            super::svc_status_line(&stop, &super::SvcOutcome::Direct(Ok(())), "X"),
+            "X service stopped"
+        );
+        let restart = super::SvcAction::Restart("X".to_string());
+        assert_eq!(
+            super::svc_status_line(&restart, &super::SvcOutcome::Elevated(Ok(())), "X"),
+            "X service restarted (with administrator rights)"
+        );
+        // The elevation trigger is the access-denied phrase only — other mapped errors
+        // (1060 missing, 1056 already running, …) must never pop a UAC prompt.
+        assert!(super::needs_elevation(
+            "OpenService failed: Win32 error 5: access denied (administrator rights may be required)"
+        ));
+        assert!(!super::needs_elevation(
+            "OpenService failed: Win32 error 1060: no service with that name exists"
+        ));
+    }
+
+    /// 2.c4: the elevated retry's command line quotes the exe path and the service name
+    /// (both may contain spaces) and splits back through the launch module's parser — the
+    /// child would see `--svc <verb> <name>` as two clean arguments.
+    #[test]
+    fn svc_retry_command_quotes_paths_and_names() {
+        let exe = std::path::Path::new(r"C:\Program Files\NGTM\ngtm.exe");
+        let cmd = super::svc_retry_command(exe, "stop", "My Service");
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\NGTM\ngtm.exe" --svc stop "My Service""#
+        );
+        let (app, params) = ngtm_platform::launch::split_app_params(&cmd);
+        assert_eq!(app, r"C:\Program Files\NGTM\ngtm.exe");
+        assert_eq!(params, r#"--svc stop "My Service""#);
     }
 }
 

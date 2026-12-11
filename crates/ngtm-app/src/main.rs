@@ -37,6 +37,7 @@ fn main() {
         }
         "--tree" => tree(),
         "--ui" => ui(),
+        "--svc" => svc_cli(&args),
         "--hist" => {
             let ticks = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
             hist(ticks);
@@ -166,6 +167,81 @@ fn ui() {
         std::process::exit(0);
     }
     ngtm_ui::run();
+}
+
+/// Headless service-control mode (2.c4 on-demand UAC): `ngtm --svc <action> <name>`.
+/// Runs the SCM operation and exits — 0 on success, 1 on failure, 2 on a usage error.
+///
+/// This is the elevated retry child: the UI relaunches NGTM elevated (UAC prompt) with
+/// these args when a direct service action hits access-denied. It must NEVER open a window,
+/// tray, or contend for the single-instance mutex (the running instance holds it) — so it
+/// runs before/independently of [`ui`]. The outcome reaches the parent through the exit
+/// code (there is no console to read output through; the exe is a `windows` subsystem).
+fn svc_cli(args: &[String]) {
+    let (code, msg) = svc_action(args);
+    if let Some(m) = msg {
+        eprintln!("{m}");
+    }
+    std::process::exit(code);
+}
+
+/// The pure half of [`svc_cli`]: parse + run, returning `(exit_code, stderr_message)`.
+/// Split from the exit wrapper so the parsing and the SCM degradation are unit-testable
+/// without killing the test process.
+fn svc_action(args: &[String]) -> (i32, Option<String>) {
+    let (action, name) = match (args.get(2), args.get(3)) {
+        (Some(v), Some(n)) => (v.as_str(), n.as_str()),
+        _ => {
+            return (
+                2,
+                Some("usage: ngtm --svc <start|stop|restart> <service-name>".to_string()),
+            )
+        }
+    };
+    let result = match action {
+        "start" => ngtm_platform::services::start_service(name),
+        "stop" => ngtm_platform::services::stop_service(name),
+        "restart" => ngtm_platform::services::restart_service(name),
+        _ => return (2, Some(format!("unknown service action: {action}"))),
+    };
+    match result {
+        Ok(()) => (0, None),
+        Err(e) => (1, Some(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svc_cli_usage_errors() {
+        let (code, msg) = svc_action(&["ngtm".to_string(), "--svc".to_string()]);
+        assert_eq!(code, 2);
+        assert!(msg.unwrap().contains("usage"));
+        let (code, msg) = svc_action(&[
+            "ngtm".to_string(),
+            "--svc".to_string(),
+            "fly".to_string(),
+            "EventLog".to_string(),
+        ]);
+        assert_eq!(code, 2);
+        assert!(msg.unwrap().contains("unknown service action"));
+    }
+
+    #[test]
+    fn svc_cli_bogus_service_fails_clean() {
+        // A nonexistent service fails at OpenServiceW with mapped 1060 — no elevation, no
+        // window: the exact degradation the elevated child would hit first (R6/R7).
+        let (code, msg) = svc_action(&[
+            "ngtm".to_string(),
+            "--svc".to_string(),
+            "start".to_string(),
+            "__ngtm_nonexistent__".to_string(),
+        ]);
+        assert_eq!(code, 1);
+        assert!(msg.unwrap().contains("1060"));
+    }
 }
 
 /// True when this process is the first NGTM instance (named-mutex claim).

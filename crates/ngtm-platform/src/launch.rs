@@ -12,11 +12,14 @@
 //! Nothing here is on the sampling tick path — launches are on-demand, user-initiated.
 
 use std::mem;
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+    HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetProcessId, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetExitCodeProcess, GetProcessId, WaitForSingleObject, PROCESS_INFORMATION,
+    STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -141,16 +144,89 @@ fn run_direct(command: &str) -> Result<LaunchResult, String> {
     })
 }
 
-/// Elevated launch: `ShellExecuteExW` with the `runas` verb. The app token and parameters
-/// are split first (the shell API takes them separately, unlike CreateProcessW).
+/// Elevated launch: `ShellExecuteW("runas")` on the split command (fire-and-forget: the
+/// pid is reported when the shell hands one back).
 fn run_elevated(command: &str) -> Result<LaunchResult, String> {
     let (app, params) = split_app_params(command);
     if app.is_empty() {
         return Err("Enter a program name or command.".to_string());
     }
+    let h = shell_execute_runas(&app, &params)?;
+    let pid = if h.is_null() {
+        None
+    } else {
+        // SAFETY: the shell handed back a live process handle (SEE_MASK_NOCLOSEPROCESS).
+        let pid = unsafe { GetProcessId(h) };
+        // SAFETY: `h` was returned by the shell call above and is closed exactly once here.
+        unsafe { CloseHandle(h) };
+        if pid != 0 { Some(pid) } else { None }
+    };
+    Ok(LaunchResult {
+        pid,
+        elevated: true,
+    })
+}
+
+/// Launch `command` elevated (UAC prompt) and wait for the child to exit, resolving the
+/// outcome from its exit code (2.c4 on-demand UAC). The child is expected to be a headless
+/// NGTM CLI mode (`--svc …`): no window, no console — the exit code is the only channel
+/// back, which is exactly what this waits for.
+///
+/// # Errors
+/// - The UAC prompt was declined / the launch failed (mapped shell message).
+/// - The shell accepted the launch but handed no process handle back (nothing to observe).
+/// - The child did not exit within `timeout` (the action may still land later).
+/// - The child exited non-zero (the action failed inside the elevated child).
+pub fn run_elevated_wait(command: &str, timeout: Duration) -> Result<(), String> {
+    let (app, params) = split_app_params(command);
+    if app.is_empty() {
+        return Err("Enter a program name or command.".to_string());
+    }
+    let h = shell_execute_runas(&app, &params)?;
+    if h.is_null() {
+        return Err(
+            "The elevated launch completed without a process handle to observe."
+                .to_string(),
+        );
+    }
+    let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    // SAFETY: `h` came from the successful shell call above (SEE_MASK_NOCLOSEPROCESS) and
+    // stays valid until closed below.
+    let wait = unsafe { WaitForSingleObject(h, ms) };
+    let outcome = match wait {
+        WAIT_OBJECT_0 => {
+            let mut code: u32 = 1;
+            // SAFETY: `h` is still valid (the process exited; the handle is open).
+            let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+            if ok == 0 {
+                Err("The elevated action finished but its exit code could not be read.".to_string())
+            } else if code == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "The elevated action failed (exit code {code}); the service may deny even \
+                     administrator rights."
+                ))
+            }
+        }
+        WAIT_TIMEOUT => Err(format!(
+            "The elevated action did not finish within {} s (it may still land).",
+            timeout.as_secs()
+        )),
+        _ => Err("The elevated action could not be observed.".to_string()),
+    };
+    // SAFETY: `h` was returned by the shell call above and is closed exactly once here.
+    unsafe { CloseHandle(h) };
+    outcome
+}
+
+/// The `runas` shell launch behind [`run_elevated`] / [`run_elevated_wait`]: returns the
+/// child process handle (`SEE_MASK_NOCLOSEPROCESS`; possibly null on shells that decline to
+/// hand one back). The caller owns the handle and must `CloseHandle` it.
+fn shell_execute_runas(app: &str, params: &str) -> Result<HANDLE, String> {
     let verb = wide("runas");
-    let file = wide(&app);
-    let params_w = if params.is_empty() { Vec::new() } else { wide(&params) };
+    let file = wide(app);
+    let params_w = if params.is_empty() { Vec::new() } else { wide(params) };
     let mut sei: SHELLEXECUTEINFOW = unsafe { mem::zeroed() };
     sei.cbSize = mem::size_of::<SHELLEXECUTEINFOW>() as u32;
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -183,18 +259,7 @@ fn run_elevated(command: &str) -> Result<LaunchResult, String> {
         };
         return Err(msg);
     }
-    let pid = if sei.hProcess.is_null() {
-        None
-    } else {
-        // SAFETY: the shell handed back a live process handle (SEE_MASK_NOCLOSEPROCESS).
-        let pid = unsafe { GetProcessId(sei.hProcess) };
-        unsafe { CloseHandle(sei.hProcess) };
-        if pid != 0 { Some(pid) } else { None }
-    };
-    Ok(LaunchResult {
-        pid,
-        elevated: true,
-    })
+    Ok(sei.hProcess)
 }
 
 #[cfg(test)]
@@ -260,5 +325,24 @@ mod tests {
         let r = run_new_task("cmd.exe /c exit 0", false).expect("cmd.exe should launch");
         assert!(r.pid.is_some(), "direct launch must report a pid");
         assert!(!r.elevated);
+    }
+
+    /// 2.c4 hermetic check: the blank-command guard fires before any shell call (no UAC
+    /// prompt). The wait path itself cannot be smoke-tested headlessly (it would pop a
+    /// prompt) — the owner verifies it during natural-instance service control.
+    #[test]
+    fn elevated_wait_rejects_blank_command() {
+        let e = run_elevated_wait("", Duration::from_secs(1)).unwrap_err();
+        assert!(e.contains("Enter a program"), "got: {e}");
+    }
+
+    /// 2.c4: the on-demand UAC retry's command line quotes the exe path and the service
+    /// name (both may contain spaces) and splits back cleanly through the launch parser.
+    #[test]
+    fn svc_retry_command_splits_cleanly() {
+        let cmd = r#""C:\Program Files\NGTM\ngtm.exe" --svc stop "My Service""#;
+        let (app, params) = split_app_params(cmd);
+        assert_eq!(app, r#"C:\Program Files\NGTM\ngtm.exe"#);
+        assert_eq!(params, r#"--svc stop "My Service""#);
     }
 }

@@ -33,7 +33,7 @@ pub use actions::{efficiency_mode, set_efficiency_mode, terminate_process, Termi
 #[cfg(windows)]
 pub mod launch;
 #[cfg(windows)]
-pub use launch::{run_new_task, LaunchResult};
+pub use launch::{run_elevated_wait, run_new_task, LaunchResult};
 
 #[cfg(windows)]
 pub mod app_icons;
