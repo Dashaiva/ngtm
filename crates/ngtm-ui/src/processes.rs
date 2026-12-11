@@ -106,6 +106,16 @@ pub struct ProcessesView {
     /// Shared with the list's `track_scroll`: read for scrollbar geometry, written for thumb
     /// drags. gpui's wheel listener and the thumb drag mutate the same offset state.
     scroll_handle: ScrollHandle,
+    /// Per-page vertical scroll handles (owner report 2026-12-11: only Processes had a
+    /// visible scrollbar — gpui 0.3's `overflow_y_scroll` gives wheel scrolling but draws
+    /// NO visible bar). Each scrollable page tracks its own handle; the custom slim
+    /// scrollbar (`scrollbar_for`) reads geometry from it and thumb drags write through it,
+    /// dispatched by active page (same pattern as the horizontal thumb).
+    pub(crate) perf_scroll: ScrollHandle,
+    pub(crate) startup_scroll: ScrollHandle,
+    pub(crate) services_scroll: ScrollHandle,
+    pub(crate) details_scroll: ScrollHandle,
+    pub(crate) users_scroll: ScrollHandle,
     /// Active vertical thumb drag (mouse down on the thumb until mouse up anywhere).
     thumb_drag: Option<ThumbDrag>,
     /// Active horizontal thumb drag.
@@ -533,6 +543,11 @@ impl ProcessesView {
                 .map(|x| x.get())
                 .unwrap_or(1),
             scroll_handle: ScrollHandle::new(),
+            perf_scroll: ScrollHandle::new(),
+            startup_scroll: ScrollHandle::new(),
+            services_scroll: ScrollHandle::new(),
+            details_scroll: ScrollHandle::new(),
+            users_scroll: ScrollHandle::new(),
             thumb_drag: None,
             h_thumb_drag: None,
             scroll_x: 0.0,
@@ -1454,22 +1469,37 @@ impl ProcessesView {
             )
     }
 
-    /// Vertical scrollbar for the process list: slim track + draggable thumb, geometry read
-    /// from the list's shared [`ScrollHandle`]. Nothing is drawn when the content fits (or on
+    /// Vertical scrollbar for a scrollable page: slim track + draggable thumb, geometry read
+    /// from the page's tracked [`ScrollHandle`]. Nothing is drawn when the content fits (or on
     /// the very first frame, before layout has populated the handle).
     ///
     /// Thumb drags are tracked by the full-window drag-catcher overlay in `render` (not
     /// window-level listeners — those are paint-phase-only); gpui's own wheel listener mutates
-    /// the same offset state, so wheel and drag stay consistent.
-    fn scrollbar(&self, theme: Theme, cx: &mut gpui::Context<Self>) -> gpui::Div {
+    /// the same offset state, so wheel and drag stay consistent. The handle is chosen by
+    /// `page`: each scrollable page tracks its own `ScrollHandle` (owner report 2026-12-11 —
+    /// only Processes had a visible scrollbar before).
+    fn scrollbar_for(
+        &self,
+        theme: Theme,
+        page: &str,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::Div {
+        let handle: ScrollHandle = match page {
+            "Performance" => self.perf_scroll.clone(),
+            "Startup" => self.startup_scroll.clone(),
+            "Services" => self.services_scroll.clone(),
+            "Details" => self.details_scroll.clone(),
+            "Users" => self.users_scroll.clone(),
+            _ => self.scroll_handle.clone(),
+        };
         let mut sb = div()
             .w(px(SB_W))
             .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(rgb(theme.wash));
-        let track_h = self.scroll_handle.bounds().size.height.as_f32();
-        let max_y = self.scroll_handle.max_offset().y.as_f32();
+        let track_h = handle.bounds().size.height.as_f32();
+        let max_y = handle.max_offset().y.as_f32();
         if track_h > 0.0 && max_y > 0.0 {
             let content_h = track_h + max_y.abs();
             // clamp() panics when min > max — a window shrunk below SB_MIN_THUMB would
@@ -1477,8 +1507,9 @@ impl ProcessesView {
             // track so min <= max at every size.
             let min_thumb = SB_MIN_THUMB.min(track_h);
             let thumb_h = (track_h * track_h / content_h).clamp(min_thumb, track_h);
-            let progress = ((-self.scroll_handle.offset().y.as_f32()) / max_y.abs()).clamp(0.0, 1.0);
+            let progress = ((-handle.offset().y.as_f32()) / max_y.abs()).clamp(0.0, 1.0);
             let spacer_h = progress * (track_h - thumb_h);
+            let page = page.to_string();
             let thumb = div()
                 .id("scroll-thumb-v")
                 .h(px(thumb_h))
@@ -1486,12 +1517,20 @@ impl ProcessesView {
                 .rounded(px(tokens::radii::R4))
                 .bg(rgb(theme.text_tertiary))
                 .hover(|d| d.bg(rgb(theme.text_secondary)))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _w, cx| {
-                    let track_h = this.scroll_handle.bounds().size.height.as_f32();
-                    let max_y = this.scroll_handle.max_offset().y.as_f32().abs();
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                    let handle = match page.as_str() {
+                        "Performance" => &this.perf_scroll,
+                        "Startup" => &this.startup_scroll,
+                        "Services" => &this.services_scroll,
+                        "Details" => &this.details_scroll,
+                        "Users" => &this.users_scroll,
+                        _ => &this.scroll_handle,
+                    };
+                    let track_h = handle.bounds().size.height.as_f32();
+                    let max_y = handle.max_offset().y.as_f32().abs();
                     this.thumb_drag = Some(ThumbDrag {
                         start_mouse: event.position.y.as_f32(),
-                        start_offset: this.scroll_handle.offset().y.as_f32(),
+                        start_offset: handle.offset().y.as_f32(),
                         track_len: track_h,
                         content_len: track_h + max_y,
                         max_off: max_y,
@@ -1513,7 +1552,7 @@ impl ProcessesView {
         overflow_x: f32,
         viewport_w: f32,
     ) -> gpui::Div {
-        let mut sb = div().w(px(viewport_w)).h(px(SB_W)).flex().bg(rgb(theme.wash));
+        let mut sb = div().w(px(viewport_w)).h(px(SB_W)).flex().flex_shrink_0().bg(rgb(theme.wash));
         // Same min <= max guard as the vertical thumb (tiny-window crash, owner 2026-12-11).
         let min_thumb = SB_MIN_THUMB.min(viewport_w.max(0.0));
         let thumb_w = (viewport_w * viewport_w / (viewport_w + overflow_x)).clamp(min_thumb, viewport_w.max(0.0));
@@ -2185,7 +2224,7 @@ impl Render for ProcessesView {
         // below the list's full height for the scroll container to overflow.
         let mut content = div().flex_1().min_h(px(0.)).flex().flex_col();
         if self.active_page == "Processes" {
-            let scrollbar = self.scrollbar(theme, cx);
+            let scrollbar = self.scrollbar_for(theme, "Processes", cx);
             content = content
                 .child(self.column_headers(cx))
                 .child(div().h(px(1.0)).bg(rgb(theme.line)))
@@ -2210,15 +2249,32 @@ impl Render for ProcessesView {
             // a brief lock on the shared buffer (same pattern as the frame pump); empty
             // history renders em-dash headlines, never a panic. Scroll wrapper mirrors the
             // Processes page: flex_1 + min_h(0) so the column can overflow at small sizes.
+            // Owner report 2026-12-11: custom slim scrollbar on every scrollable page —
+            // gpui's overflow_y_scroll alone draws no visible bar.
             let history = self.sampler.history_snapshot();
+            let scrollbar = self.scrollbar_for(theme, "Performance", cx);
             content = content.child(
                 div()
-                    .id("perf-scroll")
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .p(px(tokens::spacing::S16))
-                    .child(performance::page(theme, &history, self.num_cpus)),
+                    .flex()
+                    .child(
+                        div()
+                            .id("perf-scroll")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .min_w(px(0.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.perf_scroll)
+                            .p(px(tokens::spacing::S16))
+                            // flex_col + shrink_0 child: the proven Processes-list pattern —
+                            // the content keeps its full height inside the shrunk scroll box,
+                            // so content_size (the scroll extent) stays exact.
+                            .flex()
+                            .flex_col()
+                            .child(div().flex_shrink_0().child(performance::page(theme, &history, self.num_cpus))),
+                    )
+                    .child(scrollbar),
             );
         } else if self.active_page == "Startup" {
             // Chunk 2.9: full column machinery on every tabular tab — sortable headers
@@ -2232,27 +2288,47 @@ impl Render for ProcessesView {
             let overflow = self.startup_cols.overflow_x(chrome, viewport_w);
             // Chunk 2.6a rows: activation-time snapshot; icons from the shared worker cache.
             let rows: &[StartupRow] = self.startup.as_deref().unwrap_or(&[]);
+            // page_col MUST be flex_1 + min_h(0): as an auto-height flex item it would grow
+            // to the full rows height, the scroll div would never shrink below its content,
+            // and max_offset would stay 0 (no scrolling, no scrollbar — owner report
+            // 2026-12-11). Same constraint chain as the Processes list.
             let mut page_col = div()
+                .flex_1()
+                .min_h(px(0.))
                 .flex()
                 .flex_col()
                 .child(startup_page::header(theme, &self.startup_cols, self.startup_sort, cx))
                 .child(div().h(px(1.0)).bg(rgb(theme.line)))
                 .child(
                     // Rows scroll vertically inside the wrapper; the header stays fixed
-                    // (same split as the Processes page).
+                    // (same split as the Processes page). The custom slim scrollbar rides
+                    // beside the scroll area (owner 2026-12-11: visible bar on every tab).
                     div()
-                        .id("startup-scroll")
                         .flex_1()
                         .min_h(px(0.))
-                        .min_w(px(0.))
-                        .overflow_y_scroll()
-                        .child(startup_page::rows(
-                            theme,
-                            rows,
-                            &self.startup_icons,
-                            &self.startup_cols,
-                            cx,
-                        )),
+                        .flex()
+                        .child(
+                            div()
+                                .id("startup-scroll")
+                                .flex_1()
+                                .min_h(px(0.))
+                                .min_w(px(0.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.startup_scroll)
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    startup_page::rows(
+                                        theme,
+                                        rows,
+                                        &self.startup_icons,
+                                        &self.startup_cols,
+                                        cx,
+                                    )
+                                    .flex_shrink_0(),
+                                ),
+                        )
+                        .child(self.scrollbar_for(theme, "Startup", cx)),
                 );
             if overflow > 0.5 {
                 page_col = page_col.child(self.h_scrollbar(
@@ -2275,25 +2351,42 @@ impl Render for ProcessesView {
             let overflow = self.services_cols.overflow_x(chrome, viewport_w);
             let rows: &[services_page::ServiceRow] =
                 self.services.as_deref().unwrap_or(&[]);
+            // page_col constraint chain: see the Startup branch comment (flex_1 + min_h(0)
+            // is load-bearing for the scroll extent).
             let mut page_col = div()
+                .flex_1()
+                .min_h(px(0.))
                 .flex()
                 .flex_col()
                 .child(services_page::header(theme, &self.services_cols, self.services_sort, cx))
                 .child(div().h(px(1.0)).bg(rgb(theme.line)))
                 .child(
                     div()
-                        .id("services-scroll")
                         .flex_1()
                         .min_h(px(0.))
-                        .min_w(px(0.))
-                        .overflow_y_scroll()
-                        .child(services_page::rows(
-                            theme,
-                            rows,
-                            self.selected_service.as_deref(),
-                            &self.services_cols,
-                            cx,
-                        )),
+                        .flex()
+                        .child(
+                            div()
+                                .id("services-scroll")
+                                .flex_1()
+                                .min_h(px(0.))
+                                .min_w(px(0.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.services_scroll)
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    services_page::rows(
+                                        theme,
+                                        rows,
+                                        self.selected_service.as_deref(),
+                                        &self.services_cols,
+                                        cx,
+                                    )
+                                    .flex_shrink_0(),
+                                ),
+                        )
+                        .child(self.scrollbar_for(theme, "Services", cx)),
                 );
             if overflow > 0.5 {
                 page_col = page_col.child(self.h_scrollbar(
@@ -2307,13 +2400,26 @@ impl Render for ProcessesView {
             content = content.child(page_col);
         } else if self.active_page == "Details" {
             // Chunk 2.6c: activation-time snapshot of the selected process's details.
+            // Custom slim scrollbar (owner 2026-12-11), same wrapper pattern as Performance.
+            let scrollbar = self.scrollbar_for(theme, "Details", cx);
             content = content.child(
                 div()
-                    .id("details-scroll")
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(details_page::page(theme, self.details.as_ref())),
+                    .flex()
+                    .child(
+                        div()
+                            .id("details-scroll")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .min_w(px(0.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.details_scroll)
+                            .flex()
+                            .flex_col()
+                            .child(div().flex_shrink_0().child(details_page::page(theme, self.details.as_ref()))),
+                    )
+                    .child(scrollbar),
             );
         } else if self.active_page == "Users" {
             // Chunk 2.9 column machinery + 2.7a data: activation-time session snapshot;
@@ -2325,19 +2431,33 @@ impl Render for ProcessesView {
             self.users_cols.clamp_scroll_x(chrome, viewport_w);
             let overflow = self.users_cols.overflow_x(chrome, viewport_w);
             let rows: &[UserRow] = self.users.as_deref().unwrap_or(&[]);
+            // page_col constraint chain: see the Startup branch comment (flex_1 + min_h(0)
+            // is load-bearing for the scroll extent).
             let mut page_col = div()
+                .flex_1()
+                .min_h(px(0.))
                 .flex()
                 .flex_col()
                 .child(users_page::header(theme, &self.users_cols, self.users_sort, cx))
                 .child(div().h(px(1.0)).bg(rgb(theme.line)))
                 .child(
                     div()
-                        .id("users-scroll")
                         .flex_1()
                         .min_h(px(0.))
-                        .min_w(px(0.))
-                        .overflow_y_scroll()
-                        .child(users_page::rows(theme, rows, &self.users_cols, cx)),
+                        .flex()
+                        .child(
+                            div()
+                                .id("users-scroll")
+                                .flex_1()
+                                .min_h(px(0.))
+                                .min_w(px(0.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.users_scroll)
+                                .flex()
+                                .flex_col()
+                                .child(users_page::rows(theme, rows, &self.users_cols, cx).flex_shrink_0()),
+                        )
+                        .child(self.scrollbar_for(theme, "Users", cx)),
                 );
             if overflow > 0.5 {
                 page_col = page_col.child(self.h_scrollbar(
@@ -2709,7 +2829,27 @@ impl Render for ProcessesView {
                             1.0
                         };
                         let new_y = (drag.start_offset - dy * scale).clamp(-drag.max_off, 0.0);
-                        this.scroll_handle.set_offset(point(px(0.0), px(new_y)));
+                        // The vertical scrollbar is shared by every page (owner 2026-12-11) —
+                        // the drag moves the active page's handle (same dispatch pattern as
+                        // the horizontal thumb below).
+                        match this.active_page.as_str() {
+                            "Performance" => this
+                                .perf_scroll
+                                .set_offset(point(px(0.0), px(new_y))),
+                            "Startup" => this
+                                .startup_scroll
+                                .set_offset(point(px(0.0), px(new_y))),
+                            "Services" => this
+                                .services_scroll
+                                .set_offset(point(px(0.0), px(new_y))),
+                            "Details" => this
+                                .details_scroll
+                                .set_offset(point(px(0.0), px(new_y))),
+                            "Users" => this
+                                .users_scroll
+                                .set_offset(point(px(0.0), px(new_y))),
+                            _ => this.scroll_handle.set_offset(point(px(0.0), px(new_y))),
+                        }
                         cx.notify();
                         return;
                     }
@@ -4594,7 +4734,7 @@ mod users_page_tests {
 /// default), and the drag-catcher applies a column drag to the ACTIVE page's widths.
 #[cfg(test)]
 mod tab_column_tests {
-    use super::test_harness::{open_view, WIN_W};
+    use super::test_harness::{open_view, synthetic_frame, sproc, WIN_W};
     use super::*;
 
     /// The list viewport the tests compute against: window minus sidebar minus v-scrollbar.
@@ -4823,6 +4963,133 @@ mod tab_column_tests {
         assert!(
             (w - max_user).abs() < 0.5 && w >= users_page::MIN_USER,
             "users col drag clamped to max: {w} (expected {max_user})"
+        );
+    }
+
+    /// Owner report 2026-12-11: Performance/Startup/Services/Details/Users showed no visible
+    /// scrollbar — gpui 0.3's `overflow_y_scroll` gives wheel scrolling but draws no bar.
+    /// Every scrollable page now tracks its own `ScrollHandle` for the custom slim scrollbar.
+    /// Proven here: overflowing content populates the page's handle geometry (the condition
+    /// under which the scrollbar draws a thumb); fitting content leaves max_offset at 0 (the
+    /// track draws nothing — the existing Processes rule).
+    #[test]
+    fn scroll_handles_drive_visible_scrollbars() {
+        let (_app, mut win) = open_view();
+        // Services with 300 rows: content overflows any window height -> thumb must exist.
+        win.update(|v, _, cx| {
+            v.active_page = "Services".to_string();
+            let base = synthetic_services();
+            let many: Vec<services_page::ServiceRow> = (0..300)
+                .map(|i| services_page::ServiceRow {
+                    name: format!("Svc{i}"),
+                    display_name: format!("Service {i}"),
+                    ..base[0].clone()
+                })
+                .collect();
+            v.services_natural = many.clone();
+            v.services = Some(many);
+            cx.notify();
+        });
+        win.draw();
+        let (max_y, track_h) = win.read(|v, _| {
+            (
+                v.services_scroll.max_offset().y.as_f32(),
+                v.services_scroll.bounds().size.height.as_f32(),
+            )
+        });
+        assert!(
+            max_y > 0.0,
+            "overflowing services page populates the handle (max_y={max_y})"
+        );
+        assert!(track_h > 0.0, "track bounds populated: {track_h}");
+
+        // Fitting content (2 user rows): max_offset stays 0 -> no thumb drawn. (The
+        // Performance cards genuinely overflow at the test window size — they are NOT a
+        // fits-content fixture.)
+        win.update(|v, _, cx| {
+            v.active_page = "Users".to_string();
+            let rows = synthetic_users();
+            v.users_natural = rows.clone();
+            v.users = Some(rows);
+            cx.notify();
+        });
+        win.draw();
+        let max_y = win.read(|v, _| v.users_scroll.max_offset().y.as_f32());
+        assert_eq!(max_y, 0.0, "fits-content page draws no thumb");
+    }
+
+    /// The full-window drag catcher dispatches the vertical thumb drag to the ACTIVE page's
+    /// handle (same pattern as the horizontal thumb, 2.9): arm the drag directly (thumb
+    /// geometry is headless-unreliable), move the pointer anywhere, release.
+    ///
+    /// The page MUST overflow: gpui shares the offset Rc between the handle and the scroll
+    /// element, and every paint clamps it to [-scroll_max, 0] — a fitting page would clamp
+    /// the dragged offset straight back to 0 (correct real-app behavior: no scroll range).
+    #[test]
+    fn catcher_vertical_thumb_drags_per_active_page() {
+        let (_app, mut win) = open_view();
+        // Services active with 300 rows (overflow): the drag moves the services handle,
+        // not the processes one.
+        win.update(|v, _, cx| {
+            v.active_page = "Services".to_string();
+            let base = synthetic_services();
+            let many: Vec<services_page::ServiceRow> = (0..300)
+                .map(|i| services_page::ServiceRow {
+                    name: format!("Svc{i}"),
+                    display_name: format!("Service {i}"),
+                    ..base[0].clone()
+                })
+                .collect();
+            v.services_natural = many.clone();
+            v.services = Some(many);
+            v.thumb_drag = Some(ThumbDrag {
+                start_mouse: 0.0,
+                start_offset: 0.0,
+                track_len: 200.0,
+                content_len: 400.0,
+                max_off: 200.0,
+            });
+            cx.notify();
+        });
+        win.draw();
+        // dy = +300, scale = 400/200 = 2 -> offset -600 clamped to -max_off (-200).
+        // y=300 mirrors the col-drag tests: keep the probe point inside the window.
+        win.simulate_mouse_move(point(px(400.0), px(300.0)));
+        let off = win.read(|v, _| v.services_scroll.offset().y.as_f32());
+        assert!(
+            (off + 200.0).abs() < 0.5,
+            "services thumb drag: {off} (expected -200, clamped at max_off)"
+        );
+        let proc_off = win.read(|v, _| v.scroll_handle.offset().y.as_f32());
+        assert_eq!(proc_off, 0.0, "processes handle must not move");
+        win.simulate_mouse_up(point(px(400.0), px(300.0)), MouseButton::Left);
+        assert!(
+            win.read(|v, _| v.thumb_drag.is_none()),
+            "mouse-up clears the drag"
+        );
+
+        // Processes active (synthetic overflow): the same drag moves the processes handle.
+        win.update(|v, _, cx| {
+            v.active_page = "Processes".to_string();
+            let procs: Vec<ProcCounters> = (1..=200)
+                .map(|i| sproc(i, 1, &format!("Proc{i}"), true))
+                .collect();
+            v.apply_frame(synthetic_frame(procs));
+            v.thumb_drag = Some(ThumbDrag {
+                start_mouse: 0.0,
+                start_offset: 0.0,
+                track_len: 200.0,
+                content_len: 400.0,
+                max_off: 200.0,
+            });
+            cx.notify();
+        });
+        win.draw();
+        win.simulate_mouse_move(point(px(400.0), px(300.0)));
+        let off = win.read(|v, _| v.scroll_handle.offset().y.as_f32());
+        assert!(
+            (off + 200.0).abs() < 0.5,
+            "processes thumb drag: {off} (expected -200, clamped at max_off)"
         );
     }
 }
