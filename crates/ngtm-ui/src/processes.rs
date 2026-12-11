@@ -29,7 +29,7 @@ use ngtm_platform::startup::list_startup_apps;
 use ngtm_platform::users::list_sessions;
 use ngtm_platform::session_of_pid;
 use ngtm_platform::shell::{ShellEvent, ShellHandle};
-use ngtm_platform::services::{list_services, start_service, stop_service};
+use ngtm_platform::services::{list_services, restart_service, start_service, stop_service};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -258,12 +258,13 @@ enum IconKey {
 enum SvcAction {
     Start(String),
     Stop(String),
+    Restart(String),
 }
 
 impl SvcAction {
     fn key(&self) -> &str {
         match self {
-            Self::Start(s) | Self::Stop(s) => s,
+            Self::Start(s) | Self::Stop(s) | Self::Restart(s) => s,
         }
     }
 }
@@ -502,6 +503,7 @@ impl ProcessesView {
                     let result = match &action {
                         SvcAction::Start(name) => start_service(name),
                         SvcAction::Stop(name) => stop_service(name),
+                        SvcAction::Restart(name) => restart_service(name),
                     };
                     if svc_res_tx.send((action, result)).is_err() {
                         break; // view gone
@@ -828,6 +830,7 @@ impl ProcessesView {
         let verb = match action {
             SvcAction::Start(_) => format!("Starting {display}…"),
             SvcAction::Stop(_) => format!("Stopping {display}…"),
+            SvcAction::Restart(_) => format!("Restarting {display}…"),
         };
         self.status_msg = Some(verb);
         // Send failure = worker dead: the status line just never resolves (R6 graceful).
@@ -848,8 +851,10 @@ impl ProcessesView {
             self.status_msg = Some(match (&action, result) {
                 (SvcAction::Start(_), Ok(())) => format!("{display} service started"),
                 (SvcAction::Stop(_), Ok(())) => format!("{display} service stopped"),
+                (SvcAction::Restart(_), Ok(())) => format!("{display} service restarted"),
                 (SvcAction::Start(_), Err(e)) => format!("Failed to start {display}: {e}"),
                 (SvcAction::Stop(_), Err(e)) => format!("Failed to stop {display}: {e}"),
+                (SvcAction::Restart(_), Err(e)) => format!("Failed to restart {display}: {e}"),
             });
             if self.services.is_some() {
                 self.load_services();
@@ -2337,11 +2342,13 @@ impl Render for ProcessesView {
                         .as_deref()
                         .and_then(|n| rows.iter().find(|r| r.name == n))
                 });
-            let (start_on, stop_on) = services_page::action_gating(sel);
+            let (start_on, stop_on, restart_on) = services_page::action_gating(sel);
             let mut start_btn =
                 text_toolbar_button(theme, "btn-svc-start", TB_BTN_SVC_W, "Start", start_on);
             let mut stop_btn =
                 text_toolbar_button(theme, "btn-svc-stop", TB_BTN_SVC_W, "Stop", stop_on);
+            let mut restart_btn =
+                text_toolbar_button(theme, "btn-svc-restart", TB_BTN_SVC_W, "Restart", restart_on);
             if start_on {
                 start_btn = start_btn.on_mouse_down(MouseButton::Left, cx.listener(
                     |this, _, _, cx| {
@@ -2362,7 +2369,23 @@ impl Render for ProcessesView {
                     },
                 ));
             }
-            div().flex().items_center().gap_2().child(start_btn).child(stop_btn)
+            if restart_on {
+                restart_btn = restart_btn.on_mouse_down(MouseButton::Left, cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(name) = this.selected_service.clone() {
+                            this.request_svc_action(SvcAction::Restart(name));
+                            cx.notify();
+                        }
+                    },
+                ));
+            }
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(start_btn)
+                .child(stop_btn)
+                .child(restart_btn)
         } else if self.active_page == "Processes" {
             div().flex().items_center().gap_2().child(run_btn).child(end_btn)
         } else {
@@ -4150,6 +4173,42 @@ mod services_page_tests {
         );
         // The snapshot refreshed after the reply (state changed by definition — even a
         // failed one leaves the list coherent).
+        assert!(win.read(|v, _| v.services.is_some()));
+        win.draw();
+    }
+
+    #[test]
+    fn service_restart_round_trip_reports_mapped_failure() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.load_services();
+            v.active_page = "Services".to_string();
+            // Bogus name: the worker's restart (stop→start) fails fast at OpenServiceW
+            // with mapped message 1060 — same degradation path as start/stop (R6).
+            v.request_svc_action(super::SvcAction::Restart("__ngtm_nonexistent__".to_string()));
+            cx.notify();
+        });
+        let msg = win.read(|v, _| v.status_msg.clone().unwrap_or_default());
+        assert!(
+            msg.starts_with("Restarting "),
+            "expected the optimistic line, got: {msg}"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let done = win.update(|v, _, _| v.pump_svc_actions());
+            let msg = win.read(|v, _| v.status_msg.clone().unwrap_or_default());
+            if (done && msg.contains("Failed to restart"))
+                || std::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let msg = win.read(|v, _| v.status_msg.clone().unwrap_or_default());
+        assert!(
+            msg.contains("Failed to restart") && msg.contains("1060"),
+            "expected mapped 1060 failure, got: {msg}"
+        );
         assert!(win.read(|v, _| v.services.is_some()));
         win.draw();
     }

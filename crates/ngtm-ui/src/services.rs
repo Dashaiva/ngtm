@@ -39,21 +39,30 @@ pub struct ServiceRow {
     /// offer neither (the service is mid-transition).
     pub stoppable: bool,
     pub startable: bool,
+    /// Restartable (TM semantics: Running or Paused — restart is stop-then-start).
+    pub restartable: bool,
     /// Start type Disabled: the row's startup-type cell renders dimmed.
     pub disabled: bool,
 }
 
 /// State → label + gating, in one place (pure, unit-tested).
-fn state_labels(state: ServiceState) -> (&'static str, bool /*stoppable*/, bool /*startable*/) {
+fn state_labels(
+    state: ServiceState,
+) -> (
+    &'static str,
+    bool /*stoppable*/,
+    bool /*startable*/,
+    bool /*restartable*/,
+) {
     match state {
-        ServiceState::Running => ("Running", true, false),
-        ServiceState::Stopped => ("Stopped", false, true),
-        ServiceState::Paused => ("Paused", true, false),
-        ServiceState::StartPending => ("Start pending", false, false),
-        ServiceState::ContinuePending => ("Continue pending", false, false),
-        ServiceState::PausePending => ("Pause pending", false, false),
-        ServiceState::StopPending => ("Stop pending", false, false),
-        ServiceState::Unknown => ("Unknown", false, false),
+        ServiceState::Running => ("Running", true, false, true),
+        ServiceState::Stopped => ("Stopped", false, true, false),
+        ServiceState::Paused => ("Paused", true, false, true),
+        ServiceState::StartPending => ("Start pending", false, false, false),
+        ServiceState::ContinuePending => ("Continue pending", false, false, false),
+        ServiceState::PausePending => ("Pause pending", false, false, false),
+        ServiceState::StopPending => ("Stop pending", false, false, false),
+        ServiceState::Unknown => ("Unknown", false, false, false),
     }
 }
 
@@ -74,7 +83,7 @@ pub fn build_rows(services: &[ServiceInfo]) -> Vec<ServiceRow> {
     services
         .iter()
         .map(|s| {
-            let (state_label, stoppable, startable) = state_labels(s.state);
+            let (state_label, stoppable, startable, restartable) = state_labels(s.state);
             ServiceRow {
                 name: s.name.clone(),
                 display_name: s.display_name.clone(),
@@ -83,18 +92,19 @@ pub fn build_rows(services: &[ServiceInfo]) -> Vec<ServiceRow> {
                 process_id: s.process_id,
                 stoppable,
                 startable,
+                restartable,
                 disabled: s.start_type == ServiceStartType::Disabled,
             }
         })
         .collect()
 }
 
-/// Toolbar gating for the selected row: `(start_enabled, stop_enabled)`. No selection →
-/// both off (disabled-look, same rule as End task).
-pub fn action_gating(row: Option<&ServiceRow>) -> (bool, bool) {
+/// Toolbar gating for the selected row: `(start_enabled, stop_enabled, restart_enabled)`.
+/// No selection → all off (disabled-look, same rule as End task).
+pub fn action_gating(row: Option<&ServiceRow>) -> (bool, bool, bool) {
     match row {
-        Some(r) => (r.startable, r.stoppable),
-        None => (false, false),
+        Some(r) => (r.startable, r.stoppable, r.restartable),
+        None => (false, false, false),
     }
 }
 
@@ -259,12 +269,16 @@ mod tests {
     fn state_labels_and_gating() {
         assert_eq!(state_labels(ServiceState::Running).0, "Running");
         assert_eq!(state_labels(ServiceState::Stopped).0, "Stopped");
-        // Running: stoppable, not startable. Stopped: the reverse. Paused: stoppable.
+        // Running: stoppable + restartable, not startable. Stopped: startable only.
+        // Paused: stoppable + restartable. Pending/unknown: nothing.
         assert_eq!(state_labels(ServiceState::Running).1, true);
         assert_eq!(state_labels(ServiceState::Running).2, false);
+        assert_eq!(state_labels(ServiceState::Running).3, true);
         assert_eq!(state_labels(ServiceState::Stopped).1, false);
         assert_eq!(state_labels(ServiceState::Stopped).2, true);
+        assert_eq!(state_labels(ServiceState::Stopped).3, false);
         assert_eq!(state_labels(ServiceState::Paused).1, true);
+        assert_eq!(state_labels(ServiceState::Paused).3, true);
         // Pending + unknown states offer nothing (mid-transition).
         for st in [
             ServiceState::StartPending,
@@ -273,8 +287,11 @@ mod tests {
             ServiceState::StopPending,
             ServiceState::Unknown,
         ] {
-            let (_, stoppable, startable) = state_labels(st);
-            assert!(!stoppable && !startable, "{st:?} must offer no actions");
+            let (_, stoppable, startable, restartable) = state_labels(st);
+            assert!(
+                !stoppable && !startable && !restartable,
+                "{st:?} must offer no actions"
+            );
         }
     }
 
@@ -298,9 +315,9 @@ mod tests {
         assert_eq!(rows[0].display_name, "EventLog Display");
         assert_eq!(rows[0].state_label, "Running");
         assert_eq!(rows[0].process_id, 1234);
-        assert!(rows[0].stoppable && !rows[0].startable && !rows[0].disabled);
+        assert!(rows[0].stoppable && !rows[0].startable && rows[0].restartable && !rows[0].disabled);
         assert_eq!(rows[1].state_label, "Stopped");
-        assert!(!rows[1].stoppable && rows[1].startable);
+        assert!(!rows[1].stoppable && rows[1].startable && !rows[1].restartable);
         assert!(rows[1].disabled, "Disabled start type must flag the row");
     }
 
@@ -308,8 +325,10 @@ mod tests {
     fn action_gating_matrix() {
         let running = build_rows(&[info("A", ServiceState::Running, ServiceStartType::Manual, 1)]);
         let stopped = build_rows(&[info("B", ServiceState::Stopped, ServiceStartType::Manual, 0)]);
-        assert_eq!(action_gating(Some(&running[0])), (false, true));
-        assert_eq!(action_gating(Some(&stopped[0])), (true, false));
-        assert_eq!(action_gating(None), (false, false), "no selection → both off");
+        let paused = build_rows(&[info("C", ServiceState::Paused, ServiceStartType::Manual, 1)]);
+        assert_eq!(action_gating(Some(&running[0])), (false, true, true));
+        assert_eq!(action_gating(Some(&stopped[0])), (true, false, false));
+        assert_eq!(action_gating(Some(&paused[0])), (false, true, true));
+        assert_eq!(action_gating(None), (false, false, false), "no selection → all off");
     }
 }

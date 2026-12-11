@@ -414,6 +414,8 @@ unsafe fn wait_for_stop(svc: SC_HANDLE) -> Result<(), String> {
 enum ServiceAction {
     Start,
     Stop,
+    /// Stop (when stoppable) then start — TM's Restart.
+    Restart,
 }
 
 fn control_service(name: &str, access: u32, action: ServiceAction) -> Result<(), String> {
@@ -453,6 +455,43 @@ fn control_service(name: &str, access: u32, action: ServiceAction) -> Result<(),
                     wait_for_stop(svc)
                 }
             }
+            ServiceAction::Restart => {
+                // Stop first when the service is in a stoppable state (Running/Paused/
+                // Pause pending); a stopped service goes straight to start. Pending/unknown
+                // states also go straight to start — SCM maps the conflict (e.g. 1056 already
+                // running) to a mapped Err (R7). No retry/backoff in v1: a stop-then-start
+                // race surfaces as the SCM's own mapped error, same as TM.
+                let mut stop_outcome: Option<Result<(), String>> = None;
+                if let Some(st) = query_status(svc) {
+                    let stoppable = st.dwCurrentState == SERVICE_RUNNING
+                        || st.dwCurrentState == SERVICE_PAUSED
+                        || st.dwCurrentState == SERVICE_PAUSE_PENDING;
+                    if stoppable {
+                        let mut status: SERVICE_STATUS = mem::zeroed();
+                        // SAFETY: `svc` valid; `status` zero-initialized; control code is a
+                        // documented constant.
+                        if ControlService(svc, SERVICE_CONTROL_STOP, &mut status) == 0 {
+                            stop_outcome = Some(Err(win32_message(
+                                "ControlService",
+                                GetLastError(),
+                            )));
+                        } else {
+                            stop_outcome = Some(wait_for_stop(svc));
+                        }
+                    }
+                }
+                match stop_outcome {
+                    Some(Err(e)) => Err(e),
+                    _ => {
+                        // SAFETY: `svc` valid; no argument pointers (dwnumserviceargs = 0).
+                        if StartServiceW(svc, 0, ptr::null()) == 0 {
+                            Err(win32_message("StartService", GetLastError()))
+                        } else {
+                            wait_for_start(svc)
+                        }
+                    }
+                }
+            }
         };
 
         // SAFETY: `svc` and `scm` were opened by us and are valid.
@@ -474,6 +513,13 @@ pub fn start_service(name: &str) -> Result<(), String> {
 /// denied is returned as `Err` with the Win32 message.
 pub fn stop_service(name: &str) -> Result<(), String> {
     control_service(name, SERVICE_STOP, ServiceAction::Stop)
+}
+
+/// Restart a service by its key name: stop (when stoppable) then start, with the same
+/// state-poll outcomes as start/stop. Needs SERVICE_STOP | SERVICE_START access — usually
+/// administrator rights (R7); access denied is returned as `Err` with the Win32 message.
+pub fn restart_service(name: &str) -> Result<(), String> {
+    control_service(name, SERVICE_STOP | SERVICE_START, ServiceAction::Restart)
 }
 
 #[cfg(test)]
@@ -505,16 +551,25 @@ mod tests {
 
     #[test]
     fn control_on_bogus_name_returns_err_gracefully() {
-        // No real service is touched: the name cannot exist, so both calls must fail at
+        // No real service is touched: the name cannot exist, so all calls must fail at
         // OpenServiceW with a mapped message instead of panicking or hanging.
         let started = start_service("__ngtm_nonexistent__");
         assert!(started.is_err(), "start_service on a bogus name should fail: {started:?}");
         let stopped = stop_service("__ngtm_nonexistent__");
         assert!(stopped.is_err(), "stop_service on a bogus name should fail: {stopped:?}");
+        let restarted = restart_service("__ngtm_nonexistent__");
+        assert!(
+            restarted.is_err(),
+            "restart_service on a bogus name should fail: {restarted:?}"
+        );
         // The mapped message should identify the failure as a missing service.
         assert!(
             stopped.as_ref().unwrap_err().contains("1060"),
             "expected Win32 error 1060 (service does not exist) in message"
+        );
+        assert!(
+            restarted.as_ref().unwrap_err().contains("1060"),
+            "expected Win32 error 1060 (service does not exist) in restart message"
         );
     }
 }
