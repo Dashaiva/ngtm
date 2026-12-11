@@ -100,6 +100,12 @@ pub struct ProcessesView {
     /// search never hides matches inside a collapsed section.
     collapsed_apps: bool,
     collapsed_bg: bool,
+    /// Test-only render counter: how many times `render()` actually ran (cached prepaints do
+    /// not call it). Used by `hover_repaint_tests` to prove pointer-driven repaints happen
+    /// independently of the sampler tick — owner report 2026-12-11: hover highlight only
+    /// updated at data-refresh time.
+    #[cfg(test)]
+    render_count: usize,
 }
 
 /// Sortable columns of the process list (design-language.md §5).
@@ -228,6 +234,8 @@ impl ProcessesView {
             expanded: HashSet::new(),
             collapsed_apps: false,
             collapsed_bg: false,
+            #[cfg(test)]
+            render_count: 0,
         }
     }
 
@@ -476,7 +484,7 @@ impl ProcessesView {
         kind: RowKind,
         count: usize,
         cx: &mut gpui::Context<Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let t = self.theme;
         let collapsed = match kind {
             RowKind::AppsHeader => self.collapsed_apps,
@@ -489,7 +497,11 @@ impl ProcessesView {
             _ => "",
         };
         let glyph = if collapsed { "\u{25B8}" } else { "\u{25BE}" };
+        // `.id()` is load-bearing: gpui 0.3 only allocates element state (and thus the hover
+        // invalidation path) for elements with an id — an id-less hover div never repaints on
+        // mouse move (owner report 2026-12-11; HANDOFF "hover lag" entry).
         div()
+            .id(("section-header", kind as usize))
             .w_full()
             .h(px(tokens::density::COMPACT))
             .flex_shrink_0()
@@ -567,7 +579,7 @@ impl ProcessesView {
         w: f32,
         col: SortColumn,
         cx: &mut gpui::Context<Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let theme = self.theme;
         let active = match self.sort {
             Some(s) if s.column == col => Some(s),
@@ -579,6 +591,7 @@ impl ProcessesView {
             None => "",
         };
         let mut cell = div()
+            .id(("col-header", col as usize))
             .w(px(w))
             .flex_shrink_0()
             .h(px(tokens::heights::CTRL_XS))
@@ -642,6 +655,7 @@ impl ProcessesView {
             let progress = ((-self.scroll_handle.offset().y.as_f32()) / max_y.abs()).clamp(0.0, 1.0);
             let spacer_h = progress * (track_h - thumb_h);
             let thumb = div()
+                .id("scroll-thumb-v")
                 .h(px(thumb_h))
                 .mx(px(2.0))
                 .rounded(px(tokens::radii::R4))
@@ -679,6 +693,7 @@ impl ProcessesView {
         let progress = (self.scroll_x / overflow_x).clamp(0.0, 1.0);
         let spacer_w = progress * (viewport_w - thumb_w);
         let thumb = div()
+            .id("scroll-thumb-h")
             .w(px(thumb_w))
             .my(px(2.0))
             .rounded(px(tokens::radii::R4))
@@ -705,7 +720,7 @@ impl ProcessesView {
     /// their layout bounds degenerate and collapses the list's content_size (scroll extent).
     /// Every strip element is `flex_shrink_0`: taffy's default shrink would squash the strip
     /// to the container width and desync rendered geometry from the width state.
-    fn proc_row(&self, row: &Row, cx: &mut gpui::Context<Self>) -> gpui::Div {
+    fn proc_row(&self, row: &Row, cx: &mut gpui::Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = self.theme;
         let pid = row.pid;
         let selected = self.selected == Some(pid);
@@ -718,7 +733,10 @@ impl ProcessesView {
             0.0
         };
 
+        // `.id(("row", pid))`: hover invalidation requires element state, which gpui 0.3 only
+        // creates for id-bearing elements; pid keeps sibling row ids distinct.
         let mut outer = div()
+            .id(("row", pid))
             .w_full()
             .h(px(tokens::density::BASE))
             .flex_shrink_0()
@@ -743,6 +761,7 @@ impl ProcessesView {
             let glyph = if expanded { "▾" } else { "▸" };
             inner = inner.child(
                 div()
+                    .id(("row-caret", root_pid))
                     .w(px(CARET_W))
                     .flex_shrink_0()
                     .h(px(tokens::density::BASE))
@@ -952,9 +971,10 @@ impl ProcessesView {
         label: &str,
         check: bool,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let theme = self.theme;
         let mut item = div()
+            .id(format!("menu-item-{label}"))
             .h(px(tokens::heights::CTRL_MD))
             .flex()
             .items_center()
@@ -978,6 +998,10 @@ impl ProcessesView {
 
 impl Render for ProcessesView {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.render_count += 1;
+        }
         let theme = self.theme;
 
         // Viewport width of the list area (sidebar + vertical scrollbar removed). Deterministic
@@ -1108,6 +1132,7 @@ impl Render for ProcessesView {
         for (label, _ready) in widgets::NAV_ITEMS {
             let is_active = label == self.active_page;
             let mut item = div()
+                .id(format!("nav-{label}"))
                 .flex()
                 .items_center()
                 .h(px(tokens::heights::CTRL_MD))
@@ -1925,5 +1950,139 @@ mod sort_tests {
         // Switching mid-cycle restarts the new column at up.
         let s5 = toggle_sort(Some(SortSpec { column: SortColumn::Cpu, desc: true }), SortColumn::Name);
         assert_eq!(s5, Some(SortSpec { column: SortColumn::Name, desc: false }));
+    }
+}
+
+/// Hover-repaint regression tests (owner report 2026-12-11): moving the mouse fast over the
+/// process list only updated the grey highlight **at data-refresh time** (~1 Hz), not when the
+/// cursor entered a new row; wheel scroll updated immediately. The invariant under test: a
+/// pointer move repaints the view on its own, with no sampler frame involved. The harness does
+/// not register the frame pump, so nothing can deliver sampler data to the view mid-test — any
+/// repaint must come from the interaction itself.
+///
+/// Row geometry at 900×600: list viewport starts at y=72 (top bar 48 + header row 24); proc
+/// rows are 32 px tall, so sample points ≥40 px apart always land on distinct rows.
+#[cfg(test)]
+mod hover_repaint_tests {
+    use super::test_harness::{open_view, sproc, synthetic_frame};
+    use super::*;
+
+    /// Distinct-row sample points (40 px apart > 32 px row height ⇒ never the same row).
+    const SWEEP: [f32; 4] = [300.0, 340.0, 380.0, 420.0];
+
+    fn row_pids(win: &gpui::TestAppWindow<ProcessesView>) -> Vec<u32> {
+        win.read(|v, _| v.rows.iter().map(|r| r.pid).collect())
+    }
+
+    #[test]
+    fn hover_move_repaints_without_data_tick() {
+        let (_app, mut win) = open_view();
+        assert!(
+            win.read(|v, _| !v.rows.is_empty()),
+            "sampler produced no rows within 4s"
+        );
+
+        // Baseline: the view has rendered at least once (initial window draw).
+        win.draw();
+        let base = win.read(|v, _| v.render_count);
+        assert!(base > 0, "initial draw never rendered the view");
+        let pids_before = row_pids(&win);
+
+        // Fast sweep across rows — the owner's exact repro. Each move must repaint by itself.
+        for &y in &SWEEP {
+            let before = win.read(|v, _| v.render_count);
+            win.simulate_mouse_move(point(px(400.0), px(y)));
+            let after = win.read(|v, _| v.render_count);
+            assert_eq!(
+                row_pids(&win),
+                pids_before,
+                "row data changed during the hover test — sampler leaked into the view"
+            );
+            assert!(
+                after > before,
+                "mouse move to y={y} did not repaint the view: hover invalidation is being \
+                 lost (owner report 2026-12-11)"
+            );
+        }
+    }
+
+    /// Control: wheel scroll must keep repainting immediately (the owner observed this path
+    /// working in production; the test pins it so a future refactor cannot regress it).
+    #[test]
+    fn wheel_scroll_repaints_immediately() {
+        let (_app, mut win) = open_view();
+        assert!(!win.read(|v, _| v.rows.is_empty()));
+        win.draw();
+        let before = win.read(|v, _| v.render_count);
+        // Scroll down inside the list: the offset changes, so the scroll listener must notify.
+        win.simulate_scroll(point(px(400.0), px(200.0)), point(px(0.0), px(120.0)));
+        let after = win.read(|v, _| v.render_count);
+        assert!(
+            after > before,
+            "wheel scroll did not repaint (control path regressed)"
+        );
+    }
+
+    /// gpui 0.3 contract test: hover invalidation only works for id-bearing elements — an
+    /// element without `.id()` gets no element state, its hover listener finds `hover_state ==
+    /// None`, and the hover transition never notifies (the highlight then only appears at the
+    /// next frame some other source demands — root cause of the owner's hover-lag report).
+    /// Every interactive div in this app therefore carries an explicit `.id(...)`.
+    #[test]
+    fn hover_div_with_id_repaints() {
+        use gpui::{div, TestApp, Bounds, size, px as gpx};
+        struct Diag {
+            hits: usize,
+        }
+        impl gpui::Render for Diag {
+            fn render(&mut self, _window: &mut gpui::Window, _cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+                self.hits += 1;
+                div()
+                    .id("diag-hover")
+                    .size_full()
+                    .hover(|d| d.bg(gpui::rgb(0x333333)))
+                    .child(gpui::div().child("diag"))
+            }
+        }
+        let mut app = TestApp::new();
+        let bounds = Bounds {
+            origin: point(gpx(0.0), gpx(0.0)),
+            size: size(gpx(400.0), gpx(300.0)),
+        };
+        let mut win = app.open_window_with_options(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            |_, _cx| Diag { hits: 0 },
+        );
+        app.run_until_parked();
+        win.draw();
+        let base = win.update(|v, _, _| v.hits);
+        assert!(base > 0, "diag view never rendered");
+        win.simulate_mouse_move(point(gpx(200.0), gpx(150.0)));
+        let after = win.update(|v, _, _| v.hits);
+        assert!(
+            after > base,
+            "plain hover div did not repaint on mouse move (base={base}, after={after})"
+        );
+    }
+
+    /// Control: a data tick repaints (the path that was the *only* one working in production).
+    #[test]
+    fn data_tick_repaints() {
+        let (_app, mut win) = open_view();
+        assert!(!win.read(|v, _| v.rows.is_empty()));
+        win.draw();
+        let before = win.read(|v, _| v.render_count);
+        win.update(|v, _, cx| {
+            v.apply_frame(synthetic_frame(vec![
+                sproc(999_001, 4, "hover-repro.exe", false),
+                sproc(999_002, 999_001, "hover-repro-child.exe", false),
+            ]));
+            cx.notify();
+        });
+        let after = win.read(|v, _| v.render_count);
+        assert!(after > before, "data tick did not repaint the view");
     }
 }
