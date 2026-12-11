@@ -121,6 +121,35 @@ is **not live** — it re-snapshots on every nav activation; the Processes page 
 surface (a process that exits while the sheet is open keeps its last snapshot until you switch
 away and back).
 
+**Users page (landed 2.7a):** one row per terminal-services session —
+**[User | Session | Status | Processes | CPU | Mem]** — from an activation-time snapshot
+(`list_sessions` via wtsapi32, re-fetched on every nav activation like the other pages). Session
+state maps to label + brightness in one pure function (Active/Connected bright; Disconnected /
+Listen / Down / Idle / Unknown secondary); an unassigned session shows `(no user)`. Per-session
+aggregates (count, CPU sum, working-set sum) are pure + unit-tested, fed by the retained
+per-pid CPU map from the last Processes frame — the `session_of_pid` cost (~0.5 ms/call) that
+was rejected for the per-tick path in 1.5c is fine once per activation. Memory reuses the
+Processes formatter. Honest v1 deltas: rows are **per session**, not TM's per-user expandable
+trees (a typical desktop box has one console session); processes whose session isn't enumerated
+(e.g. session-0 services) are counted nowhere — the Sessions column is the scope; no row
+selection (no page actions yet).
+
+**Shell — tray + global hotkey (landed 2.7b):** the app can be summoned from anywhere:
+**Ctrl+Alt+T** (global hotkey, registered with `MOD_NOREPEAT`) or double-click on the tray
+icon; right-click offers **Show / Exit**. Architecture: gpui 0.3 has no raw message hook on
+Windows and `PlatformWindow::activate()` is a no-op there — so the shell is a self-contained
+hidden Win32 window on a dedicated `ngtm-shell` thread with its own message pump. Show/raise
+runs **on the shell thread** (the thread that received the summoning input), which satisfies
+Windows foreground rules without tricks; only "was summoned" notes and Exit cross into the UI.
+The tray icon is **drawn in code** — no .ico resource: charcoal rounded tile + accent pulse
+line (the app's own brand tokens), 32px, pure pixel math (unit-tested) + GDI assembly. The
+main window's HWND comes from gpui's `HasWindowHandle` impl. R6 everywhere: a taken hotkey
+degrades to tray-only, icon failure means no tray icon, shell failure means no shell — the app
+never crashes over it. Honest v1 deltas: the tray icon can linger in the notification area
+until Explorer refreshes after a plain X-close (tray cleanup is quit-path-only in v1); the
+tooltip text is a constant; no single-instance guard yet (a second instance degrades to
+tray-only per R6).
+
 ## 4. Iconography
 
 - **Chrome/nav/toolbar glyphs:** hand-drawn SVG geometry via `gpui::svg()` — clean-room by
@@ -180,6 +209,10 @@ single source shared by the row renderer and the autofit measurer so they cannot
 | Delete / Del | End task on selection (tree-aware for apps) |
 | ↑ / ↓ | move selection (planned, 2.4c) |
 | Enter | open row context (planned) |
+
+**Global (2.7b, outside the app):** Ctrl+Alt+T summons NGTM from anywhere on the desktop
+(shown + raised by the shell thread; status line notes the summon). Registered per-process;
+when another program already owns it, the app degrades to tray-only (R6).
 
 **While the Run-new-task dialog is open** (2.4b) the dialog owns the keyboard: printable chars /
 backspace / ←→ / Home / End edit the command line (caret included), **Enter** runs,

@@ -6,13 +6,15 @@
   toward the final vision solo; defer-not-block on anything owner-input; per-chunk commits.
   Landed: **2.4b Run new task** (`1beb3d1`) + **2.4c pass 1 glyph icons** (`3da6035`) +
   **2.5 Performance page** (`3a84429`) + **app identity icons** (`ce75e80`) + **2.6a Startup
-  page** (`d75b29a`) + **2.6b Services page** (`754d6c2`) + **2.6c Details page** (`0659ad6`).
-  Suite 145/5 green. Next: 2.7 (Users page + tray icon + global hotkey). Clean-exit
+  page** (`d75b29a`) + **2.6b Services page** (`754d6c2`) + **2.6c Details page** (`0659ad6`) +
+  **2.7a Users page** (`0956f5e`) + **2.7b tray + global hotkey** (`663d860`).
+  Suite 152/7 green. **Phase 2 UI pages complete + summonable.** Clean-exit
   mystery CLOSED by owner ("don't hunt") — operational note: owner-delivered instances must be
   launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
   reaped when the session ends (verified: detached instance survives, session children vanish
-  clean — no crash artifacts either way). **Current instance: pid 1000** (2.6c build,
-  detached schtasks launch, WS 71.3 MB, 69 threads, 0 stderr bytes).
+  clean — no crash artifacts either way). **Current instance: pid 1988** (2.7b build,
+  detached schtasks launch, WS ~71 MB, 70 threads; session lineage 8680 → 14080 → 1000 →
+  16464 → 1988, each killed before its successor).
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -35,13 +37,17 @@
   **`1beb3d1`** (2.4b Run new task — dialog + persistent toolbar) · `3da6035` (2.4c pass 1
   glyph icons) · `d97e02f` (docs) · `3a84429` (2.5 Performance page) · `ce75e80` (app
   identity icons) · **`d75b29a`** (2.6a Startup page) · **`754d6c2`** (2.6b Services page) ·
-  **`0659ad6`** (2.6c Details page — current).
-- **Builds/tests:** `cargo test --workspace` → **145 passed, 5 ignored** (19 core, 37 platform,
-  86 ui lib, 3 scroll_probe), zero warnings. The 5 ignored: the NT offset-discovery probe
-  (re-derive only on a Windows layout shift), the real-launch smoke (`launch_smoke_direct_
-  creates_process`; verified once at 2.4b), the live explorer icon check (verified once at
-  `ce75e80`), and the Details live probe (`details_live_reads_foreign_child_command_line`;
-  verified once at `0659ad6` — foreign child's command line reads back via class 60). Release bench (212 procs, NT bulk +
+  **`0659ad6`** (2.6c Details page) · **`0956f5e`** (2.7a Users page) ·
+  **`663d860`** (2.7b tray + global hotkey — current).
+- **Builds/tests:** `cargo test --workspace` → **152 passed, 7 ignored** (19 core, 47 platform,
+  90 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
+  (re-derive only on a Windows layout shift), `nt_matches_toolhelp_baseline` (AV-crashes on
+  this harness — known), the real-launch smoke (`launch_smoke_direct_creates_process`;
+  verified once at 2.4b), the live explorer icon check (verified once at `ce75e80`), the
+  Details live probe (`details_live_reads_foreign_child_command_line`; verified once at
+  `0659ad6`), and the two 2.7b shell probes (`shell_live_spawns_and_shuts_down` +
+  `hotkey_probe_running_app_holds_ctrl_alt_t`; both verified once at `663d860` — the hotkey
+  probe registers Ctrl+Alt+T from a FOREIGN process and must fail 1409 while the app holds it). Release bench (212 procs, NT bulk +
   EnumWindows): **tick p50 ~3.4 ms / p99 ~3.9 ms** (Toolhelp era was ~3.5–3.8 / ~3.9–4.2).
   Session lookups are on-demand (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in
   1.5c review). The NT bulk path (1.1b) is now **primary and verified** (`29834ad`): record
@@ -62,7 +68,9 @@
   Start/Stop toolbar gated by selected state, dedicated SCM worker thread, optimistic status
   line with mapped Win32 errors) + Details page (selected-process sheet: command line via
   NtQueryInformationProcess class 60, CPU time, handles, threads; activation-time snapshot,
-  vanished-selection graceful);
+  vanished-selection graceful) + Users page (per-session rows with aggregated CPU/Mem) +
+  shell (Ctrl+Alt+T global hotkey + code-drawn tray icon + Show/Exit menu on a dedicated
+  `ngtm-shell` thread);
   `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`, `--hist`, `--ui`).
 - **2.1 footprint gate (R9 — flagged to owner):** release exe **9.7 MB** (≤20 target ✅). Idle GUI:
   **WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles** — bare gpui spike identical →
@@ -109,6 +117,13 @@
     callback gets `(&mut Window, &mut App)`, runs after the frame, re-schedule inside to pump.
     The Processes page rides this (`schedule_frame_pump`): poll `sampler.try_recv()` per frame,
     repaint only on change. Idle pump cost ≈ µs/frame.
+  - **No raw message hook + `PlatformWindow::activate()` is a no-op on Windows** (verified in
+    gpui_platform_windows src): global hotkey/tray messages cannot ride the gpui window. The
+    2.7b shell is a self-contained hidden Win32 window on an `ngtm-shell` thread with its own
+    message pump; the gpui window's HWND comes from `HasWindowHandle` (raw-window-handle 0.6,
+    the same crate gpui uses — `Win32WindowHandle.hwnd: NonZeroIsize`). Show/raise must run on
+    the thread that received the summoning input (Windows foreground lock); `App::quit(&self)`
+    serves the tray Exit path.
   - `Entity::update(&self, cx: &mut C, ...)` / `WeakEntity::upgrade()/update()` (C: AppContext);
     `Entity::downgrade()`; `Task::detach_and_log_err(cx)` is inherent (no TaskExt import needed
     for it; TaskExt exists for Result tasks).
@@ -201,9 +216,10 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the current build** (overnight build: `0659ad6` — NT bulk path plus
+1. **Owner test pass on the current build** (overnight build: `663d860` — NT bulk path plus
    2.4b toolbar/dialog, nav/toolbar glyph icons, 2.5 Performance page, app identity icons,
-   2.6a Startup, 2.6b Services, 2.6c Details; a live instance is left running for the owner): hover fix +
+   2.6a Startup, 2.6b Services, 2.6c Details, 2.7a Users, 2.7b tray + global hotkey; a live
+   instance is left running for the owner): hover fix +
    tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
    names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
    friendly AND raw exe name; `9b3707b` truncates long labels), **double-click column
@@ -251,6 +267,14 @@
    Command line / Path / Parent / CPU time / Memory / Handles / Threads for that process;
    switch to another process and back to re-snapshot; with nothing selected it says so;
    end a selected process, reopen Details — it says the process is gone instead of failing.
+   (n) **Users page** — sidebar "Users": one row per session (User / Session / Status /
+   Processes / CPU / Mem); the console session shows your username with aggregated process
+   counts; a disconnected session row shows its state dimmed. (o) **tray + hotkey (2.7b)** —
+   the tray shows the brand mark (charcoal tile + orange pulse line); double-click summons the
+   window; right-click → Show / Exit; **Ctrl+Alt+T** summons from anywhere (even while another
+   window is focused). Headless-verified (foreign-process RegisterHotKey fails 1409 while the
+   app runs) — the owner pass is the visual confirmation. Note: closing via X leaves the tray
+   icon until Explorer refreshes (v1 delta); Exit-from-tray is the clean quit path.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
@@ -318,6 +342,13 @@
   git + edit tool only).
 - **PowerShell reports a bogus exit-1 on cargo stderr** — judge by output text, not `$LASTEXITCODE`.
 - **Clean-room is a hard rule.** Never paste Arke source. Tokens re-derived from observation.
+- **windows-sys 0.61 + shell facts (2.7b, verified):** HWND/HICON/HMENU/HBITMAP/HGDIOBJ/
+  HINSTANCE/HANDLE are `*mut c_void` aliases (pass `ptr::null_mut()`, not `null()`); WPARAM is
+  usize, LPARAM/LRESULT is isize, ATOM u16; `RegisterHotKey(hwnd, id: i32, fsmodifiers: u32,
+  vk: u32)`; MOD_ALT=1 / MOD_CONTROL=2 / MOD_NOREPEAT=16384; `Shell_NotifyIconW`'s `dwMessage`
+  takes NIM_* (ADD=0, DELETE=2) while `uFlags` takes NIF_* (MESSAGE=1, ICON=2, TIP=4).
+- **std `mpsc::Sender` has NO `try_send`** (that's crossbeam) — use `send`; on unbounded
+  channels it never blocks, which is all the shell pump needs.
 - **Single-instance gate gotcha (2.1):** `claim_single_instance` originally returned
   `last_error == ERROR_ALREADY_EXISTS` — INVERTED: every first instance exited as "already
   running" while the mutex was fine. Correct: first instance iff `last_error != ERROR_ALREADY_EXISTS`.

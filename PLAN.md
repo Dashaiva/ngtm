@@ -81,7 +81,19 @@ recorded here before moving on.
   **Details** `0659ad6` (selected-process sheet: command line via NtQueryInformationProcess
   class 60, CPU time, handles, threads; activation-time snapshot, vanished-selection graceful).
   — lead (services data from 1.5a)
-- ⬜ **2.7** Users page + tray icon + global hotkey (Ctrl+Alt+T) + takeover-style integration. — lead
+- ✅ **2.7a** Users page **LANDED** (`0956f5e`): per-session rows
+  [User | Session | Status | Processes | CPU | Mem] from `list_sessions` (wtsapi32) + a one-shot
+  pid→session map at activation (the ~0.5 ms/call cost rejected for the tick path in 1.5c is fine
+  once per activation); pure unit-tested aggregation from the retained per-pid CPU map. Honest
+  deltas: per-session rows not per-user trees; unenumerated sessions not counted.
+- ✅ **2.7b** Tray + global hotkey **LANDED** (`663d860`): Ctrl+Alt+T (MOD_NOREPEAT) + tray icon
+  (drawn in code — brand charcoal tile + accent pulse, pure-tested pixel math + GDI) + right-click
+  Show/Exit menu, on a self-contained hidden Win32 window on an `ngtm-shell` thread (gpui 0.3 has
+  no raw message hook; activate() is a no-op on Windows; show/raise runs on the shell thread where
+  the foreground lock is satisfied). HWND via gpui `HasWindowHandle`. Verified: 152 tests green,
+  live spawn/shutdown probe, foreign-process hotkey probe fails 1409 against the running app.
+  Honest deltas: X-close leaves the tray icon until Explorer refresh; tooltip constant; no
+  single-instance guard (second instance degrades tray-only). — lead
 
 ## Phase 3 — Polish & release
 
@@ -108,8 +120,9 @@ icons** (`3da6035`: hand-drawn 16px PathBuilder glyphs, nav + toolbar) + **2.5 P
 extraction → dependency-free BMP → icon worker thread → reserved row slot; owner rule **with an
 icon, drop the file extension from the displayed name**). Overnight 2026-12-11 (owner asleep,
 autonomy granted): done tonight — 2.4b, 2.4c pass 1, 2.5, app identity icons, 2.6a Startup,
-2.6b Services, 2.6c Details. **Phase 2 UI pages complete** — next: 2.7 (Users page + tray icon
-+ global hotkey).
+2.6b Services, 2.6c Details, **2.7a Users, 2.7b tray + global hotkey**. **Phase 2 UI pages
+complete + summonable** — next: Phase 3 polish (themes, keyboard-first, installer) or owner
+feedback on the 2.6/2.7 pages.
 
 ## Worker log (running)
 
