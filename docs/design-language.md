@@ -90,8 +90,9 @@ panic (R6). The scroll wrapper reuses the Processes-page pattern (flex_1 + min_h
   geometric forms, 16px optical grid, 1px strokes, `currentColor`-style theming via fill color
   passed per use.
 - **Process identity icons:** extracted from the OS per executable (shell icon extraction,
-  cached by exe path, off the sampling tick path). Falls back to a neutral generic-app glyph
-  when extraction fails. This is the single most important scanability feature on the list.
+  cached by exe path, off the sampling tick path). Extraction failure leaves the **reserved
+  empty slot** (no generic glyph in v1 — revisit only if the owner asks). This is the single
+  most important scanability feature on the list.
 - **Status glyphs:** efficiency leaf, suspended/paused marker — small (12-14px), single-color,
   right-aligned in a status slot. **Deferred (2.4c pass):** both need a reliable per-row state
   source — the EcoQoS readback is broken on build 26100 (2.4a) and no suspended-state query is
@@ -103,6 +104,22 @@ panic (R6). The scroll wrapper reuses the Processes-page pattern (flex_1 + min_h
 optical weight, filled only for play/bolt forms, monochrome with the color passed per use.
 Nav sections and toolbar buttons carry glyphs; every glyph is build-tested (all sizes, offset
 shifts the geometry, none empty).
+
+**App identity icons (landed 2.4c pass 2):** platform `app_icons.rs` — pid → exe path
+(`QueryFullProcessImageNameW`) → shell icon (`SHGetFileInfoW`, `SHGFI_ICON | SHGFI_SMALLICON` —
+the 16px list icon) → `GetIconInfo` → color bitmap via `GetDIBits` (32bpp top-down DIB) →
+RGBA. **Build-26100 finding (verified empirically):** `GetDIBits` with a NULL hdc fails with
+ERROR_INVALID_PARAMETER (87) even for BI_RGB — a real DC is required. Results cache per
+lowercased **exe path** (a hundred Chrome tabs cost one extraction); failures cache `None` so a
+doomed lookup is never retried. Encoding is dependency-free: top-down 32bpp BMP (gpui decodes
+via the `image` crate, whose `bmp` feature gpui enables). UI side: a dedicated **icon worker
+thread** owns all GDI work (the UI thread never blocks on it); the frame pump requests missing
+icons for process rows and collects replies; every row reserves a fixed 16px + 6px slot inside
+the name cell (column geometry, autofit, and overflow math untouched — the fit counts the
+slot). The icon cache prunes to live pids every frame: pids get reused, and a stale entry would
+permanently show the previous owner's icon. **Owner naming rule:** with an icon and no friendly
+name, drop the exe extension from the display ("cmd", not "cmd.exe") — `row_label()` is the
+single source shared by the row renderer and the autofit measurer so they cannot diverge.
 
 ## 5. Column interaction spec (Processes)
 

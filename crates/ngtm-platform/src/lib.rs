@@ -32,3 +32,8 @@ pub use actions::{efficiency_mode, set_efficiency_mode, terminate_process, Termi
 pub mod launch;
 #[cfg(windows)]
 pub use launch::{run_new_task, LaunchResult};
+
+#[cfg(windows)]
+pub mod app_icons;
+#[cfg(windows)]
+pub use app_icons::{app_icon_for_path, app_icon_for_pid, encode_bmp32, exe_path_of_pid, AppIcon};

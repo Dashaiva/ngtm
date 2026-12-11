@@ -16,14 +16,19 @@
 //! - Apps group per visible-window root (caret + count, aggregated CPU/Mem); Background is flat.
 
 use gpui::{
-    div, point, prelude::*, App, FocusHandle, Font, InteractiveElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ScrollHandle, TextRun, Window, px, rgb,
+    div, img, point, prelude::*, App, FocusHandle, Font, Image, ImageFormat, ImageSource,
+    InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle,
+    TextRun, Window, px, rgb,
 };
 use ngtm_core::{cpu_pct, group_processes, ProcCounters};
 use ngtm_platform::{
-    set_efficiency_mode, terminate_process, efficiency_mode, SampleFrame, Sampler, TerminateOutcome,
+    app_icon_for_pid, encode_bmp32, set_efficiency_mode, terminate_process, efficiency_mode,
+    SampleFrame, Sampler, TerminateOutcome,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
 
 use crate::icons::{self, IconName};
 use crate::performance;
@@ -122,6 +127,17 @@ pub struct ProcessesView {
     /// search never hides matches inside a collapsed section.
     collapsed_apps: bool,
     collapsed_bg: bool,
+    /// App identity icon worker (chunk 2.4c): requests go out on this channel, replies come
+    /// back on `icon_rx`. One background thread owns all GDI shell-icon extraction — the UI
+    /// thread never blocks on it.
+    icon_req_tx: Sender<u32>,
+    icon_rx: Receiver<(u32, Option<Vec<u8>>)>,
+    /// pids with a request in flight (dedupe).
+    icon_pending: HashSet<u32>,
+    /// pid → decoded gpui image (`None` = definitively no icon). Pruned to live pids every
+    /// frame: pids get reused, and a stale entry would permanently show the previous owner's
+    /// icon (the pump never re-requests cached pids).
+    icons: HashMap<u32, Option<Arc<Image>>>,
     /// Test-only render counter: how many times `render()` actually ran (cached prepaints do
     /// not call it). Used by `hover_repaint_tests` to prove pointer-driven repaints happen
     /// independently of the sampler tick — owner report 2026-12-11: hover highlight only
@@ -186,6 +202,10 @@ const LEFT_PAD: f32 = 12.0;
 const CARET_W: f32 = 20.0;
 const RIGHT_PAD: f32 = 12.0;
 const INDENT_STEP: f32 = 16.0;
+/// App identity icon slot inside the name cell (chunk 2.4c): a fixed reserved footprint so
+/// names never shift when the icon worker delivers — or definitively finds nothing.
+const ICON_SIZE: f32 = 16.0;
+const ICON_GAP: f32 = 6.0;
 /// Breathing room added to the widest content when double-click auto-fits a column, so the
 /// longest label doesn't sit flush against the boundary strip.
 const AUTOFIT_BUFFER: f32 = 4.0;
@@ -241,17 +261,42 @@ fn fmt_mem(mib: f64) -> String {
     }
 }
 
+/// Display label of a data row — the single source of truth shared by the row renderer and
+/// the auto-fit measurer ([`col_content`]) so they can never diverge. Owner rule
+/// (2026-12-11): with an app icon and no friendly name, drop the exe extension ("Google
+/// Chrome", not "GoogleChrome.exe"); friendly names never carry extensions.
+fn row_label(row: &Row, has_icon: bool) -> String {
+    let base = if row.friendly.is_none() && has_icon {
+        strip_extension(&row.name)
+    } else {
+        row.display().to_string()
+    };
+    if row.count > 1 {
+        format!("{base} ({})", row.count)
+    } else {
+        base
+    }
+}
+
+/// Strip a trailing executable extension ("cmd.exe" → "cmd"). A dot at position 0
+/// (dotfiles), an empty suffix, or a non-alphanumeric suffix all leave the name untouched.
+fn strip_extension(name: &str) -> String {
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() && name[i + 1..].bytes().all(|b| b.is_ascii_alphanumeric()) => {
+            name[..i].to_string()
+        }
+        _ => name.to_string(),
+    }
+}
+
 /// The text a data row renders in column `idx`, the font size it uses, and any left indent
 /// (Name column, app-member rows). Kept in lockstep with [`ProcessesView::proc_row`] so the
-/// double-click auto-fit measures exactly what gets painted.
-fn col_content(row: &Row, idx: usize) -> (String, f32, f32) {
+/// double-click auto-fit measures exactly what gets painted (`has_icon` feeds the same
+/// extension-drop rule the row applies).
+fn col_content(row: &Row, idx: usize, has_icon: bool) -> (String, f32, f32) {
     match idx {
         0 => {
-            let label = if row.count > 1 {
-                format!("{} ({})", row.display(), row.count)
-            } else {
-                row.display().to_string()
-            };
+            let label = row_label(row, has_icon);
             let indent = if row.kind == RowKind::AppMember {
                 (row.depth.saturating_sub(1) as f32) * INDENT_STEP
             } else {
@@ -325,6 +370,23 @@ fn row_h(kind: RowKind) -> f32 {
 impl ProcessesView {
     pub fn new(cx: &mut gpui::Context<Self>) -> Self {
         let sampler = Sampler::start_with(1000, 5000, 120);
+        // App identity icon worker (chunk 2.4c): one background thread owns all GDI
+        // shell-icon extraction. Requests: pids; replies: encoded BMP bytes (None = no
+        // icon). If the thread ever dies, requests silently stop arriving and rows keep
+        // their reserved empty slot (R6 graceful).
+        let (icon_req_tx, icon_req_rx) = mpsc::channel::<u32>();
+        let (icon_res_tx, icon_rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("ngtm-icons".into())
+            .spawn(move || {
+                while let Ok(pid) = icon_req_rx.recv() {
+                    let encoded = app_icon_for_pid(pid).as_ref().map(encode_bmp32);
+                    if icon_res_tx.send((pid, encoded)).is_err() {
+                        break; // view gone
+                    }
+                }
+            })
+            .expect("spawn icon worker");
         ProcessesView {
             theme: Theme::dark(),
             active_page: "Processes".to_string(),
@@ -354,6 +416,10 @@ impl ProcessesView {
             expanded: HashSet::new(),
             collapsed_apps: false,
             collapsed_bg: false,
+            icon_req_tx,
+            icon_rx,
+            icon_pending: HashSet::new(),
+            icons: HashMap::new(),
             #[cfg(test)]
             render_count: 0,
         }
@@ -451,6 +517,9 @@ impl ProcessesView {
 
         self.natural = rows;
         self.resort_rows();
+        // Prune the icon cache to live pids (pid reuse would otherwise pin a stale icon).
+        let live: HashSet<u32> = self.rows.iter().map(|r| r.pid).collect();
+        self.icons.retain(|pid, _| live.contains(pid));
         self.counts = (frame.procs.len(), g.apps.len(), g.background.len());
         self.tick_ms = wall / 1_000_000;
         self.prev = Some(frame.procs);
@@ -462,6 +531,35 @@ impl ProcessesView {
         if let Some(spec) = self.sort {
             resort_rows_impl(&mut self.rows, spec);
         }
+    }
+
+    /// Pump the app identity icon pipeline (chunk 2.4c): collect finished extractions, then
+    /// request the missing ones for every process row. Returns true when at least one icon
+    /// arrived (the caller repaints). The extraction itself runs on the icon worker thread —
+    /// this only moves channel traffic and decides what to request next.
+    fn pump_icons(&mut self) -> bool {
+        let mut arrived = false;
+        while let Ok((pid, bytes)) = self.icon_rx.try_recv() {
+            self.icon_pending.remove(&pid);
+            self.icons.insert(
+                pid,
+                bytes.map(|b| Arc::new(Image::from_bytes(ImageFormat::Bmp, b))),
+            );
+            arrived = true;
+        }
+        let want: Vec<u32> = self
+            .rows
+            .iter()
+            .filter(|r| !matches!(r.kind, RowKind::AppsHeader | RowKind::BackgroundHeader))
+            .map(|r| r.pid)
+            .filter(|p| !self.icons.contains_key(p) && !self.icon_pending.contains(p))
+            .collect();
+        for pid in want {
+            self.icon_pending.insert(pid);
+            // Send failure = worker dead: icons just never arrive (R6 graceful).
+            let _ = self.icon_req_tx.send(pid);
+        }
+        arrived
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut gpui::Context<Self>) {
@@ -800,8 +898,12 @@ impl ProcessesView {
             if matches!(row.kind, RowKind::AppsHeader | RowKind::BackgroundHeader) {
                 continue;
             }
-            let (text, font_size, indent) = col_content(row, idx);
-            let w = indent + measure(&text, font_size) + AUTOFIT_BUFFER;
+            let has_icon = matches!(self.icons.get(&row.pid), Some(Some(_)));
+            let (text, font_size, indent) = col_content(row, idx, has_icon);
+            // The Name cell reserves a fixed icon slot (chunk 2.4c) — the fit must count the
+            // slot too, or auto-fit would clip the first label.
+            let slot = if idx == 0 { ICON_SIZE + ICON_GAP } else { 0.0 };
+            let w = indent + measure(&text, font_size) + AUTOFIT_BUFFER + slot;
             if w > widest {
                 widest = w;
             }
@@ -1072,25 +1174,44 @@ impl ProcessesView {
             inner = inner.child(div().w(px(CARET_W)).flex_shrink_0());
         }
         // Name cell (fixed width; members indent inside it). Friendly names run longer than
-        // exe names ("Windows Command Processor" vs "cmd.exe"), so clamp to one line with an
-        // ellipsis — otherwise a long label overflows into the PID column or wraps and breaks
-        // the fixed row height at narrow widths. (Leaf-cell clip; the row itself stays
-        // overflow-free so scroll content_size is unaffected.)
+        // exe names ("Windows Command Processor" vs "cmd.exe"), so the label clamps to one
+        // line with an ellipsis — otherwise a long label overflows into the PID column or
+        // wraps and breaks the fixed row height at narrow widths. (Leaf-cell clip; the row
+        // itself stays overflow-free so scroll content_size is unaffected.)
+        // Structure: [icon slot][label flex_1 truncate] inside the fixed-width cell — the
+        // column geometry (col_w, autofit, overflow math) is untouched by the icon.
         let mut name_cell = div()
             .w(px(self.col_w[0]))
             .flex_shrink_0()
-            .truncate()
+            .flex()
+            .items_center()
             .text_size(px(tokens::type_scale::BODY))
             .text_color(rgb(theme.text));
         if indent_extra > 0.0 {
             name_cell = name_cell.pl(px(indent_extra));
         }
-        let label = if row.count > 1 {
-            format!("{} ({})", row.display(), row.count)
-        } else {
-            row.display().to_string()
+        // App identity icon slot (chunk 2.4c): reserved for EVERY row, so names never jump
+        // when the icon worker delivers — or definitively finds nothing.
+        let icon_slot: gpui::AnyElement = match self.icons.get(&pid) {
+            Some(Some(image)) => img(ImageSource::Image(Arc::clone(image)))
+                .w(px(ICON_SIZE))
+                .h(px(ICON_SIZE))
+                .into_any_element(),
+            _ => div().into_any_element(),
         };
-        inner = inner.child(name_cell.child(label));
+        name_cell = name_cell.child(
+            div()
+                .w(px(ICON_SIZE))
+                .h(px(ICON_SIZE))
+                .flex_shrink_0()
+                .mr(px(ICON_GAP))
+                .child(icon_slot),
+        );
+        // Owner rule (2026-12-11): with an icon, drop the file extension from the displayed
+        // name ("Google Chrome", not "GoogleChrome.exe") — [`row_label`] is the shared rule.
+        let has_icon = matches!(self.icons.get(&pid), Some(Some(_)));
+        let label = row_label(row, has_icon);
+        inner = inner.child(name_cell.child(div().flex_1().min_w(px(0.)).truncate().child(label)));
         inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
         inner = inner.child(
             div()
@@ -1952,6 +2073,10 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
                     v.apply_frame(frame);
                     changed = true;
                 }
+                // Icons (chunk 2.4c): collect finished extractions, request the missing ones.
+                if v.pump_icons() {
+                    changed = true;
+                }
                 if changed {
                     vcx.notify();
                 }
@@ -2577,7 +2702,7 @@ mod fmt_mem_tests {
             mem_mib: 0.34,
             count: 0,
         };
-        let (text, _, _) = col_content(&row, 3);
+        let (text, _, _) = col_content(&row, 3, false);
         assert_eq!(text, fmt_mem(0.34), "auto-fit must measure the rendered string");
         assert_eq!(text, "0.34M");
     }
@@ -2613,9 +2738,9 @@ mod autofit_tests {
         // Fake measure: 10px per char.
         let fake = |text: &str, _size: f32| (text.len() as f32) * 10.0;
 
-        // Name: widest = "Google Chrome" (13 chars) -> 130 + buffer, above the 120 min.
+        // Name: widest = "Google Chrome" (13 chars) -> 130 + icon slot + buffer, above the 120 min.
         let name_w = win.update(|v, _, _| v.auto_fit_width(0, &fake));
-        assert_eq!(name_w, 13.0 * 10.0 + AUTOFIT_BUFFER);
+        assert_eq!(name_w, 13.0 * 10.0 + ICON_SIZE + ICON_GAP + AUTOFIT_BUFFER);
 
         // PID: widest pid "100"/"200" (3 chars) -> 30 + buffer = 34 < 40 min -> clamps to MIN.
         let pid_w = win.update(|v, _, _| v.auto_fit_width(1, &fake));
@@ -2638,9 +2763,9 @@ mod autofit_tests {
         });
         let fake = |text: &str, _size: f32| (text.len() as f32) * 10.0;
         let name_w = win.update(|v, _, _| v.auto_fit_width(0, &fake));
-        // "grandchild.exe" (14 chars) at depth 2: 140 + indent 16 + buffer = 160 (beats root
-        // "root.exe (3)" at 114 and mid.exe at 74, and clears the 120 min).
-        let expected = 14.0 * 10.0 + INDENT_STEP + AUTOFIT_BUFFER;
+        // "grandchild.exe" (14 chars) at depth 2: 140 + indent 16 + icon slot + buffer = 182
+        // (beats root "root.exe (3)" at 136 and mid.exe at 96, and clears the 120 min).
+        let expected = 14.0 * 10.0 + INDENT_STEP + ICON_SIZE + ICON_GAP + AUTOFIT_BUFFER;
         assert_eq!(name_w, expected, "indent must widen the auto-fit");
     }
 
@@ -3306,5 +3431,131 @@ mod performance_tests {
             win.simulate_resize(gpui::size(px(w), px(h)));
             win.draw();
         }
+    }
+}
+
+/// App identity icons (chunk 2.4c): the worker round-trip, the cache prune, the render path,
+/// and the label rules. The worker is a real thread doing real (fast-failing) GDI lookups —
+/// synthetic pids don't exist, so every extraction resolves to `None` deterministically.
+#[cfg(test)]
+mod app_icon_tests {
+    use super::test_harness::{open_view, sproc, synthetic_frame};
+    use super::*;
+
+    /// A valid 16×16 red BMP for injection tests (real bytes gpui can decode).
+    fn test_icon_image() -> Arc<Image> {
+        let ic = ngtm_platform::AppIcon {
+            width: 16,
+            height: 16,
+            rgba: (0..256).flat_map(|_| [255u8, 0, 0, 255]).collect(),
+        };
+        Arc::new(Image::from_bytes(
+            ImageFormat::Bmp,
+            ngtm_platform::encode_bmp32(&ic),
+        ))
+    }
+
+    #[test]
+    fn strip_extension_rules() {
+        assert_eq!(strip_extension("cmd.exe"), "cmd");
+        assert_eq!(strip_extension("GoogleChrome.exe"), "GoogleChrome");
+        assert_eq!(strip_extension("noext"), "noext");
+        assert_eq!(strip_extension("a.b.c"), "a.b", "only the LAST dot is an extension");
+        assert_eq!(strip_extension("trailing."), "trailing.", "empty suffix stays");
+        assert_eq!(strip_extension(".bashrc"), ".bashrc", "leading dot is not an extension");
+        assert_eq!(strip_extension("weird.na-me"), "weird.na-me", "non-alnum suffix stays");
+    }
+
+    #[test]
+    fn row_label_applies_extension_rule_only_for_icon_rows() {
+        let mut row = Row {
+            kind: RowKind::Proc,
+            pid: 1,
+            depth: 0,
+            name: "chrome.exe".to_string(),
+            friendly: None,
+            cpu: 0.0,
+            mem_mib: 0.0,
+            count: 0,
+        };
+        // No icon: raw exe name stays (informative when there's no icon to show).
+        assert_eq!(row_label(&row, false), "chrome.exe");
+        // Icon present: extension drops (owner rule).
+        assert_eq!(row_label(&row, true), "chrome");
+        // Friendly names never carry extensions — untouched either way.
+        row.friendly = Some("Google Chrome".to_string());
+        assert_eq!(row_label(&row, false), "Google Chrome");
+        assert_eq!(row_label(&row, true), "Google Chrome");
+        // Group suffix still applies after the rule.
+        row.friendly = None;
+        row.count = 3;
+        assert_eq!(row_label(&row, true), "chrome (3)");
+    }
+
+    #[test]
+    fn icon_worker_round_trip_resolves_missing_pids() {
+        let (_app, mut win) = open_view();
+        // Deterministic fixture: only synthetic pids, so the worker queue is exactly these.
+        win.update(|v, _, cx| {
+            v.apply_frame(synthetic_frame(vec![
+                sproc(999_101, 4, "icon-a.exe", false),
+                sproc(999_102, 4, "icon-b.exe", false),
+            ]));
+            cx.notify();
+        });
+        // First pump: requests go out for both pids.
+        win.update(|v, _, _| {
+            v.pump_icons();
+        });
+        // Worker replies (extraction fails fast for nonexistent pids → None). Poll the drain.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let done = win.update(|v, _, _| {
+                v.pump_icons();
+                v.icons.len()
+            });
+            if done >= 2 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let icons = win.read(|v, _| (v.icons.len(), v.icon_pending.len()));
+        assert_eq!(icons.0, 2, "both icon replies should have been collected");
+        assert_eq!(icons.1, 0, "pending set should drain with the replies");
+        // Nonexistent pids resolve to "definitively no icon" (cached None, never retried).
+        assert!(win.read(|v, _| v.icons.get(&999_101) == Some(&None)));
+        assert!(win.read(|v, _| v.icons.get(&999_102) == Some(&None)));
+    }
+
+    #[test]
+    fn icon_cache_prunes_dead_pids_on_frame() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            // A stale entry for a pid that won't be in the next frame.
+            v.icons.insert(555, Some(test_icon_image()));
+            v.apply_frame(synthetic_frame(vec![sproc(999_104, 4, "prune.exe", false)]));
+            cx.notify();
+        });
+        // Pid reuse must not pin the previous owner's icon: the entry is gone.
+        assert!(
+            !win.read(|v, _| v.icons.contains_key(&555)),
+            "icon cache kept a dead pid — stale-icon bug"
+        );
+    }
+
+    #[test]
+    fn rows_render_injected_icons_without_panicking() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.apply_frame(synthetic_frame(vec![sproc(999_103, 4, "longname.exe", false)]));
+            v.icons.insert(999_103, Some(test_icon_image()));
+            cx.notify();
+        });
+        // Full render with a real decodable icon in the slot: gpui's image cache decodes the
+        // BMP through the `image` crate — any decode/layout failure panics here.
+        win.draw();
+        // And the row keeps rendering after a resize (icon slot is layout-stable).
+        win.simulate_resize(gpui::size(px(500.0), px(300.0)));
+        win.draw();
     }
 }
