@@ -52,17 +52,21 @@ recorded here before moving on.
   measured** (exe 9.7 MB ✅; idle WS 59–66 MB / private ~130 MB ✗ vs ≤40 MB internal target —
   R9 flagged to owner). Mica/Acrylic + window title deferred into 2.2 theme work.
   (`<this commit>`) — lead
-- ⬜ **2.2a** Design tokens module (Rust, toolkit-agnostic — also the egui-fallback scaffolding
-  the owner asked for 2026-12-10): palette light+dark, accent set, spacing/heights/radii/type
-  scales; no literals outside it. — lead
+- ✅ **2.2a** Design tokens module **LANDED** (`6016302`): `tokens.rs` — Theme (dark/light, 18
+  color roles), accent set (7), spacing/heights/density/radii/icons/type/window scales, all f32;
+  bootstrap refactored onto tokens (zero literals). Toolkit-agnostic (egui-fallback scaffolding
+  carries over). — lead
 - ✅ **2.2b** Base widgets: top-bar pill search, column header, status bar, placeholder pages
   (sidebar lives in processes.rs — nav clicks need view state). (`314bad6`) — lead
 - ✅ **2.3** Processes page: live Apps/Background list from the Sampler (frame pump), CPU%/Mem
   columns, search-as-you-type (type anywhere; Esc clears), row selection, nav sections with
   placeholders. Runtime-verified: window alive, single-instance both paths, idle WS ~75 MB
   (framework baseline). (`314bad6`) — lead
-- ⬜ **2.3** Processes page: virtualized tree list, columns (CPU/Mem/Disk/Net), search-as-you-type,
-  Apps/Background grouping, expand/collapse, status bar. — lead
+- ✅ **2.3** Processes page: **DONE + extended** — virtualized tree list (`95bee7a`), TM-style
+  grouping + carets, three-state sort + resizable columns + autofit + refit (`b21b307` era +
+  2.9), search-as-you-type, Apps/Background sections with collapse, status bar. Remaining
+  column deltas: per-process **Disk** column (IO counters already collected in `ProcCounters`,
+  UI column never built — candidate) and per-process **Net** (needs ETW — Phase 4). — lead
 - ✅ **2.4** Actions: End task (tree-aware, `8e4e1d5` + context menu/Delete `e84b34b`),
   Efficiency mode (EcoQoS, `8e4e1d5`; toolbar toggle deferred — readback broken on 26100),
   **Run new task** dialog (`1beb3d1`: CreateProcessW direct + ShellExecuteW `runas` elevated,
