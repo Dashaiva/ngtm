@@ -12,3 +12,9 @@ Thumbs.db
 # Local scratch
 .openclaw/tmp/
 *.log
+
+# Distribution outputs (3.3)
+/dist/
+
+
+__pycache__/

@@ -1,0 +1,37 @@
+{
+    "version": "0.1.0",
+    "description": "NGTM — a lightweight, keyboard-first Task Manager for Windows (clean-room build).",
+    "homepage": "https://github.com/OWNER_REPO/ngtm",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/OWNER_REPO/ngtm/releases/download/v0.1.0/NGTM-0.1.0-portable.zip",
+            "hash": "HASH_PLACEHOLDER"
+        }
+    },
+    "bin": "ngtm.exe",
+    "shortcuts": [
+        [
+            "ngtm.exe",
+            "NGTM"
+        ]
+    ],
+    "checkver": {
+        "github": "https://github.com/OWNER_REPO/ngtm"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/OWNER_REPO/ngtm/releases/download/v$version/NGTM-$version-portable.zip"
+            }
+        },
+        "hash": {
+            "url": "https://github.com/OWNER_REPO/ngtm/releases/download/v$version/SHA256SUMS.txt",
+            "find": "([A-Fa-f0-9]{64})\\s+NGTM-$version-portable\\.zip"
+        }
+    },
+    "notes": [
+        "Portable build: settings live in %APPDATA%\\NGTM\\settings.ini.",
+        "Service start/stop/restart needs elevation — NGTM prompts via UAC on demand."
+    ]
+}
