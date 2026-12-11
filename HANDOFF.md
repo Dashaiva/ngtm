@@ -4,9 +4,9 @@
 
 - **Overnight session (owner asleep ~06:50 UTC, autonomy granted, ~6h window):** building
   toward the final vision solo; defer-not-block on anything owner-input; per-chunk commits.
-  Landed: **2.4b Run new task** (`1beb3d1`) + **2.4c pass 1 glyph icons** (`3da6035`).
-  Suite 107/3 green. In progress next: 2.5 Performance page (sparklines), then app identity
-  icons (HICON→PNG→`img()`). Clean-exit mystery CLOSED by owner ("don't hunt").
+  Landed: **2.4b Run new task** (`1beb3d1`) + **2.4c pass 1 glyph icons** (`3da6035`) +
+  **2.5 Performance page** (`3a84429`). Suite 115/3 green. In progress next: app identity
+  icons (HICON→PNG→`img()`), then 2.6/2.7. Clean-exit mystery CLOSED by owner ("don't hunt").
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -26,9 +26,10 @@
   resize) · `37f0e19` (wider 7px column-resize grab target) · `ec26633` (Mem one-decimal
   below 10 MiB) · `b69ff89` (adaptive Mem precision — no false 0) · `29834ad`
   (NT bulk path primary — protected processes show real memory/CPU) · `0beb065` (docs) ·
-  **`1beb3d1`** (2.4b Run new task — dialog + persistent toolbar; current).
-- **Builds/tests:** `cargo test --workspace` → **107 passed, 3 ignored** (19 core, 30 platform,
-  55 ui lib, 3 scroll_probe), zero warnings. The 3 ignored: the NT offset-discovery probe
+  **`1beb3d1`** (2.4b Run new task — dialog + persistent toolbar) · `3da6035` (2.4c pass 1
+  glyph icons) · `d97e02f` (docs) · **`3a84429`** (2.5 Performance page — current).
+- **Builds/tests:** `cargo test --workspace` → **115 passed, 3 ignored** (19 core, 30 platform,
+  63 ui lib, 3 scroll_probe), zero warnings. The 3 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift) + the real-launch smoke (`launch_smoke_direct_
   creates_process`, run manually when a live check is wanted; verified once at 2.4b). Release bench (212 procs, NT bulk +
   EnumWindows): **tick p50 ~3.4 ms / p99 ~3.9 ms** (Toolhelp era was ~3.5–3.8 / ~3.9–4.2).
@@ -43,7 +44,8 @@
   `run_new_task()` (CreateProcessW / ShellExecuteW runas); `Sampler` (adaptive tick +
   ring-buffer history); `ngtm-core` delta math + process tree/grouping; `ngtm-ui::run()` GPUI
   window (dark charcoal) with the live Processes page (grouping, sort/resize columns,
-  virtualization, context menu, search) + persistent toolbar (Run new task dialog / End task);
+  virtualization, context menu, search) + persistent toolbar (Run new task dialog / End task) +
+  Performance page (sparkline cards from the ring buffer);
   `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`, `--hist`, `--ui`).
 - **2.1 footprint gate (R9 — flagged to owner):** release exe **9.7 MB** (≤20 target ✅). Idle GUI:
   **WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles** — bare gpui spike identical →
@@ -182,9 +184,9 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the current build** (overnight build: `3da6035`+ — NT bulk path plus
-   2.4b toolbar/dialog plus nav/toolbar glyph icons; a live instance is left running for the
-   owner): hover fix +
+1. **Owner test pass on the current build** (overnight build: `3a84429` — NT bulk path plus
+   2.4b toolbar/dialog, nav/toolbar glyph icons, and the 2.5 Performance page; a live instance
+   is left running for the owner): hover fix +
    tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
    names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
    friendly AND raw exe name; `9b3707b` truncates long labels), **double-click column
@@ -212,7 +214,10 @@
    status bar reports the pid; blank → Run disabled-look; bad name → error line, dialog stays;
    checkbox → UAC prompt; Esc/Cancel/outside-click dismiss); "End task" ends the selected row
    (disabled-look without a selection); (h) sidebar nav glyphs (accent on the active section) +
-   toolbar icon+label buttons render cleanly at the default window size.
+   toolbar icon+label buttons render cleanly at the default window size; (i) **Performance
+   page** — click the nav's Performance entry: four stacked cards (CPU/Memory/Disk/Network),
+   values filling in as the ~1 Hz history accumulates, lines growing left→right, no layout jump
+   while switching pages back and forth.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable

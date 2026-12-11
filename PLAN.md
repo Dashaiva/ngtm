@@ -68,7 +68,9 @@ recorded here before moving on.
   **Run new task** dialog (`1beb3d1`: CreateProcessW direct + ShellExecuteW `runas` elevated,
   toolbar slot, dialog owns keyboard). Remaining under 2.4c: sidebar/toolbar SVG icons, status
   glyphs, app identity icons. — lead
-- ⬜ **2.5** Performance page: sparkline graphs from ring buffers (CPU/mem/disk/net), totals. — lead
+- ✅ **2.5** Performance page: sparkline graphs from ring buffers (CPU/mem/disk/net) — landed
+  `3a84429` (stacked TM-style cards, pure-tested scaling math, units follow the data layer).
+  — lead
 - ⬜ **2.6** Startup page + Services page (start/stop/restart, on-demand UAC) + Details page
   (command line, CPU time, handles, threads). — lead (services data from 1.5a)
 - ⬜ **2.7** Users page + tray icon + global hotkey (Ctrl+Alt+T) + takeover-style integration. — lead
@@ -92,11 +94,12 @@ the app window now shows a live process list. Owner decision 2026-12-10: **keep 
 egui-fallback scaffolding** (core/platform/tokens are toolkit-agnostic). Since: **friendly process
 names** (`6232d52`, TM-style FileDescription display) + **double-click column auto-fit**
 (`d22fb7c`) + **columns refit to window width on resize** (`6061cd7`) + **2.4b Run new task**
-(`1beb3d1` — dialog + persistent toolbar slot: Run new task / End task). Overnight 2026-12-11
-(owner asleep, autonomy granted): next up **2.4c UI-basics** (sidebar/toolbar SVG icons via
-canvas+paint_path, status glyphs), **2.5 Performance** page (ring-buffer sparklines), then app
-identity icons (2.4c platform chunk — HICON→RGBA→PNG cache→gpui `img()`; owner rule: **with an
-icon, drop the file extension from the displayed name**), then 2.6/2.7.
+(`1beb3d1` — dialog + persistent toolbar slot: Run new task / End task) + **2.4c pass 1 glyph
+icons** (`3da6035`: hand-drawn 16px PathBuilder glyphs, nav + toolbar) + **2.5 Performance page**
+(`3a84429` — sparkline cards from the ring buffer). Overnight 2026-12-11 (owner asleep, autonomy
+granted): done tonight — 2.4b, 2.4c pass 1, 2.5. Next: app identity icons (2.4c platform chunk —
+HICON→RGBA→PNG cache→gpui `img()`; owner rule: **with an icon, drop the file extension from the
+displayed name**), then 2.6/2.7.
 
 ## Worker log (running)
 
