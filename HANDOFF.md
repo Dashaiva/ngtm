@@ -51,6 +51,28 @@
   - `Keystroke.key` is a **String** ("backspace"), `key_char: Option<String>`; `Modifiers`
     fields: control/alt/shift/platform/function.
   - `WindowOptions` has no title; `px()` takes **f32**.
+  - **SCROLLING TRAP (owner-reported, fixed `944bf8f`):** gpui flex items default to
+    `min_size: auto` (CSS min-height:auto → content-based minimum). A `flex_1` +
+    `overflow_y_scroll` list therefore never shrinks below its content height → `scroll_max`
+    stays 0 → wheel does nothing. Fix: `.min_h(px(0.))` on every flex item in the shrink chain
+    (list + its column parent). gpui has NO automatic wheel→overflow bridge beyond this; the
+    Div auto-registers its scroll listener once overflow is set (div.rs `paint_scroll_listener`),
+    hitbox included via `scroll_offset.is_some()` in `should_insert_hitbox`.
+- **Launch UX (owner bug report 23:42, fixed same hour):** double-click ran `--list` (console
+  flash + instant exit). Fix: no args ⇒ `--ui`, and `#![windows_subsystem = "windows"]` so no
+  console window ever appears from Explorer. CLI modes still work from a terminal (inherited
+  stdout). Commit after `314bad6`.
+- **Scroll verification harness (owner bug 23:48, fixed `944bf8f` + scrollbar `ad34c95`):**
+  `crates/ngtm-ui/tests/scroll_probe.rs` proves the scroll mechanism headlessly via gpui's
+  `TestApp`/`TestAppWindow` (dev-dep `gpui` feature `test-support`): open sized window →
+  replicate flex chain → assert `ScrollHandle` geometry → `simulate_scroll` → assert offset.
+  Patterns: `TestApp::new()` (NOT `TestAppContext` — that's the heavier test_context type);
+  never `window.draw()` inside `win.update` (double-lease panic — use `cx.notify()` and let
+  the executor flush); `Pixels` f32 access is `.as_f32()` (field is private);
+  `window.on_mouse_event` listeners get `(event, DispatchPhase, &mut Window, &mut App)`.
+  Scrollbar: list `track_scroll(&handle)` + 12px gutter column; thumb geometry from
+  handle `bounds()/max_offset()/offset()`; drag via thumb `on_mouse_down` + window-level
+  mouse-move/up listeners (weak entity) writing `handle.set_offset()`.
 - **Worker:** all Phase 1 chunks done (1.5a/1.5b/1.5c). Session `f88dde48` reusable via
   `sessions_send`; no chunks queued.
 - **egui contingency scaffolding (owner ask, 2026-12-10):** what carries over to a pivot —
