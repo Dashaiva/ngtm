@@ -18,8 +18,9 @@
     link.exe` and NO ARM64 CRT anywhere (um\arm64 = Win32 imports only, 439 libs; ucrt\arm64 =
     libucrt only; MSVC lib\arm64 = clang_rt/sancov only — no msvcrt.lib, no libvcruntime).
     rust-lld fallback tried with correct flags (CARGO_ENCODED_RUSTFLAGS, unit-separated) —
-    fails only on `could not open 'msvcrt.lib'`. Fix = VS Installer "ARM64 build tools"
-    component (multi-GB) — **owner approval pending; not installed unilaterally.**
+    fails only on `could not open 'msvcrt.lib'`. Fix would be the VS Installer "ARM64 build
+    tools" component (multi-GB) — **owner declined the install (22:25 UTC): ARM64 stands as
+    check-verified, no artifact.**
 
 - **S1 LANDED (owner "do s1" 21:34 UTC) — telemetry perf work COMPLETE.** Cross-tick IO handle
   cache (`IO_HANDLES`): open+close pair was 0.178 ms/tick of the 0.384 ms IO core; one handle

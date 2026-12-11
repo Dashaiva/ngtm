@@ -206,9 +206,9 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   unwrap/expect on live-data paths, all four crates), doc `docs/crash-isolation.md`; suite
   226/0/7. **ARM64:** code is ARM64-clean — workspace type-checks for
   `aarch64-pc-windows-msvc`; artifact link blocked on the un-installed VS ARM64 build-tools
-  component (no arm64 link.exe / CRT libs) — owner approval pending for the multi-GB
-  component. Grouping-parity decision LANDED as 3.5 (owner chose option (a) 20:34 UTC +
-  visual spec). Log: `.git\bench_results.txt` (invalid run 1 kept as `.run1`). Full table
+  component (no arm64 link.exe / CRT libs) — **owner declined the install (22:25 UTC): ARM64
+  stands as check-verified, no artifact.** Grouping-parity decision LANDED as 3.5 (owner chose
+  option (a) 20:34 UTC + visual spec). Log: `.git\bench_results.txt` (invalid run 1 kept as `.run1`). Full table
   reported to owner 20:25 UTC.
 - 🟡 **3.5** Grouping parity + utilization heat gradient (owner spec 2026-12-11 20:34 UTC, TM
   screenshot reference) — **code complete, suite 220/0/7, pending owner visual pass:** child rows
