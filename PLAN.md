@@ -144,7 +144,12 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   re-snapshots the sheet every sampler frame (CPU time / mem / threads / parent tick live);
   cost is two single-pid platform reads at sampler rate (~1 Hz visible), inside the idle budget.
   Vanished-selection still degrades gracefully (R6). +2 render tests, suite 182/0/7. — lead
-- ⬜ **2.c2** Services context menu (name-keyed variant of the pid-keyed `MenuState`). — lead
+- ✅ **2.c2** Services **context menu** **LANDED** (`53748e6`): right-click a service row →
+  name-keyed menu (Start/Stop/Restart gated by the row's state, unavailable greyed TM-style);
+  item click selects the row + rides the existing SCM worker path. `MenuState` refactored to a
+  `MenuTarget` enum (Process / Service) with per-target panel contents + height estimate.
+  Drive-by fix: Delete key page-guarded to Processes (pid selection used to leak across
+  pages). +2 tests, suite 184/0/7. — lead
 - ⬜ **2.c3** svchost → hosted-service name (pid→service join; first service for pid wins). — lead
 - ⬜ **2.c4** On-demand UAC for service control (access-denied → elevated retry). — lead
 - ⬜ **2.c5** Per-process Disk column (IO counters already in `ProcCounters`; UI never built). — lead
