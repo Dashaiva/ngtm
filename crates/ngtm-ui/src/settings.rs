@@ -93,6 +93,35 @@ impl Density {
     }
 }
 
+/// Whether the left nav rail shows labels (3.2: owner ask 2026-12-11 — TM-style
+/// collapsible sidebar). Icon-only when collapsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NavStyle {
+    /// Full rail with labels (the default).
+    #[default]
+    Expanded,
+    /// Icon-only rail.
+    Collapsed,
+}
+
+impl NavStyle {
+    /// Parse from the persisted token (case-insensitive); unknown → [`NavStyle::default`].
+    pub fn parse(s: &str) -> NavStyle {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "collapsed" => NavStyle::Collapsed,
+            _ => NavStyle::Expanded,
+        }
+    }
+
+    /// The persisted token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NavStyle::Expanded => "expanded",
+            NavStyle::Collapsed => "collapsed",
+        }
+    }
+}
+
 /// The user's persisted preferences.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -101,6 +130,8 @@ pub struct Settings {
     pub accent: tokens::Color,
     /// List row density (3.1b).
     pub density: Density,
+    /// Left nav rail style (3.2: owner ask 2026-12-11).
+    pub nav: NavStyle,
 }
 
 impl Default for Settings {
@@ -109,6 +140,7 @@ impl Default for Settings {
             theme_mode: ThemeMode::Dark,
             accent: tokens::accents::DEFAULT,
             density: Density::Base,
+            nav: NavStyle::Expanded,
         }
     }
 }
@@ -139,6 +171,7 @@ impl Settings {
             match key.trim().to_ascii_lowercase().as_str() {
                 "theme_mode" => s.theme_mode = ThemeMode::parse(value),
                 "density" => s.density = Density::parse(value),
+                "nav" => s.nav = NavStyle::parse(value),
                 "accent" => {
                     if let Some(color) = parse_hex(value) {
                         if tokens::accents::ALL.contains(&color) {
@@ -155,10 +188,11 @@ impl Settings {
     /// The serialized form (round-trips through [`Settings::parse`]).
     pub fn to_string_form(&self) -> String {
         format!(
-            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\n",
+            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\n",
             self.theme_mode.as_str(),
             self.accent,
-            self.density.as_str()
+            self.density.as_str(),
+            self.nav.as_str()
         )
     }
 }
@@ -205,6 +239,17 @@ mod tests {
         assert_eq!(s.theme_mode, ThemeMode::Dark);
         assert_eq!(s.accent, tokens::accents::DEFAULT);
         assert_eq!(s.density, Density::Base);
+        assert_eq!(s.nav, NavStyle::Expanded);
+    }
+
+    #[test]
+    fn nav_style_round_trips_and_degrades() {
+        for nav in [NavStyle::Expanded, NavStyle::Collapsed] {
+            assert_eq!(NavStyle::parse(nav.as_str()), nav);
+        }
+        assert_eq!(NavStyle::parse("side"), NavStyle::Expanded, "unknown -> default");
+        let s = Settings { nav: NavStyle::Collapsed, ..Settings::default() };
+        assert_eq!(Settings::parse(&s.to_string_form()), s);
     }
 
     #[test]
@@ -230,9 +275,11 @@ mod tests {
         for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System] {
             for accent in tokens::accents::ALL {
                 for density in [Density::Compact, Density::Base, Density::Comfortable] {
-                    let s = Settings { theme_mode: mode, accent, density };
-                    let parsed = Settings::parse(&s.to_string_form());
-                    assert_eq!(parsed, s, "round trip {mode:?}/{accent:#X}/{density:?}");
+                    for nav in [NavStyle::Expanded, NavStyle::Collapsed] {
+                        let s = Settings { theme_mode: mode, accent, density, nav };
+                        let parsed = Settings::parse(&s.to_string_form());
+                        assert_eq!(parsed, s, "round trip {mode:?}/{accent:#X}/{density:?}/{nav:?}");
+                    }
                 }
             }
         }
@@ -254,6 +301,9 @@ mod tests {
         // Density: unknown token -> Base; known token round-trips.
         assert_eq!(Settings::parse("density=\n").density, Density::Base);
         assert_eq!(Settings::parse("density=comfortable\n").density, Density::Comfortable);
+        // Nav: unknown token -> Expanded; known token round-trips.
+        assert_eq!(Settings::parse("nav=\n").nav, NavStyle::Expanded);
+        assert_eq!(Settings::parse("nav=collapsed\n").nav, NavStyle::Collapsed);
         // 0x-prefixed hex parses too.
         let s4 = Settings::parse("accent=0xE5484D\n");
         assert_eq!(s4.accent, tokens::accents::RED);
@@ -280,6 +330,7 @@ mod tests {
             theme_mode: ThemeMode::System,
             accent: tokens::accents::VIOLET,
             density: Density::Compact,
+            nav: NavStyle::Collapsed,
         };
         save(&path, &s).expect("save");
         assert_eq!(load(&path), s);
@@ -289,9 +340,9 @@ mod tests {
     #[test]
     fn resolve_theme_covers_every_combination() {
         // Default accent: the resolved theme is the tuned base theme, byte-for-byte.
-        let dark = Settings { theme_mode: ThemeMode::Dark, accent: tokens::accents::ORANGE, density: Density::Base }.resolve_theme();
+        let dark = Settings { theme_mode: ThemeMode::Dark, accent: tokens::accents::ORANGE, density: Density::Base, nav: NavStyle::Expanded }.resolve_theme();
         assert_eq!(dark, Theme::dark());
-        let light = Settings { theme_mode: ThemeMode::Light, accent: tokens::accents::ORANGE, density: Density::Base }.resolve_theme();
+        let light = Settings { theme_mode: ThemeMode::Light, accent: tokens::accents::ORANGE, density: Density::Base, nav: NavStyle::Expanded }.resolve_theme();
         assert_eq!(light, Theme::light());
         // Non-default accents: derived families stay valid and separable from the wash.
         for accent in tokens::accents::ALL {
@@ -299,13 +350,13 @@ mod tests {
                 continue;
             }
             for mode in [ThemeMode::Dark, ThemeMode::Light] {
-                let t = Settings { theme_mode: mode, accent, density: Density::Base }.resolve_theme();
+                let t = Settings { theme_mode: mode, accent, density: Density::Base, nav: NavStyle::Expanded }.resolve_theme();
                 assert_ne!(t.accent, t.accent_wash, "accent/wash separable {mode:?}/{accent:#X}");
                 assert_ne!(t.accent, t.accent_hover, "accent/hover separable {mode:?}/{accent:#X}");
             }
         }
         // System mode resolves to SOME valid theme (the registry value is machine state).
-        let t = Settings { theme_mode: ThemeMode::System, accent: tokens::accents::BLUE, density: Density::Base }.resolve_theme();
+        let t = Settings { theme_mode: ThemeMode::System, accent: tokens::accents::BLUE, density: Density::Base, nav: NavStyle::Expanded }.resolve_theme();
         assert!(t.window <= 0x00FF_FFFF);
     }
 }

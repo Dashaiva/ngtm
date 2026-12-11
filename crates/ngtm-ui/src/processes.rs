@@ -45,7 +45,7 @@ use crate::services as services_page;
 use crate::startup::{self as startup_page, StartupRow};
 use crate::users::{self as users_page, UserRow};
 use crate::cols::{self, ColDrag};
-use crate::settings::{self, Density, Settings, ThemeMode};
+use crate::settings::{self, Density, NavStyle, Settings, ThemeMode};
 use crate::tokens::{self, Theme};
 use crate::widgets;
 
@@ -424,6 +424,7 @@ const SETTINGS_SWATCH: f32 = 20.0;
 const SETTINGS_DLG_H: f32 = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S8
     + SETTINGS_LABEL_H + tokens::spacing::S4 + tokens::heights::CTRL_MD + tokens::spacing::S12
     + SETTINGS_LABEL_H + tokens::spacing::S4 + SETTINGS_SWATCH + tokens::spacing::S16
+    + SETTINGS_LABEL_H + tokens::spacing::S4 + tokens::heights::CTRL_MD + tokens::spacing::S12
     + SETTINGS_LABEL_H + tokens::spacing::S4 + tokens::heights::CTRL_MD + tokens::spacing::S12
     + DLG_BTN_H;
 /// Settings gear button width (px) — icon-only; appended to every page's trailing slot (3.1).
@@ -973,7 +974,10 @@ impl ProcessesView {
             measure_text(win_ref, text, size)
         });
         let viewport_w =
-            (window.bounds().size.width.as_f32() - widgets::SIDEBAR_W - SB_W).max(0.0);
+            (window.bounds().size.width.as_f32()
+                - widgets::sidebar_w_for(self.settings.nav)
+                - SB_W)
+                .max(0.0);
         let max_w = self
             .startup_cols
             .max_col_w(idx, startup_page::chrome(), viewport_w)
@@ -995,7 +999,10 @@ impl ProcessesView {
             measure_text(win_ref, text, size)
         });
         let viewport_w =
-            (window.bounds().size.width.as_f32() - widgets::SIDEBAR_W - SB_W).max(0.0);
+            (window.bounds().size.width.as_f32()
+                - widgets::sidebar_w_for(self.settings.nav)
+                - SB_W)
+                .max(0.0);
         let max_w = self
             .services_cols
             .max_col_w(idx, services_page::chrome(), viewport_w)
@@ -1017,7 +1024,10 @@ impl ProcessesView {
             measure_text(win_ref, text, size)
         });
         let viewport_w =
-            (window.bounds().size.width.as_f32() - widgets::SIDEBAR_W - SB_W).max(0.0);
+            (window.bounds().size.width.as_f32()
+                - widgets::sidebar_w_for(self.settings.nav)
+                - SB_W)
+                .max(0.0);
         let max_w = self
             .users_cols
             .max_col_w(idx, users_page::chrome(), viewport_w)
@@ -2653,6 +2663,45 @@ impl ProcessesView {
         }
         panel = panel.child(den_row);
 
+        // Nav rail (3.2: owner ask 2026-12-11 — TM-style collapsible sidebar): two segments.
+        panel = panel.child(settings_section_label(&theme, "Navigation"));
+        let mut nav_row = div().flex().gap_2().mb(px(tokens::spacing::S12));
+        for (nav, label) in [
+            (NavStyle::Expanded, "With labels"),
+            (NavStyle::Collapsed, "Icons only"),
+        ] {
+            let active = self.settings.nav == nav;
+            let mut seg = div()
+                .id(("settings-nav", nav as usize))
+                .flex_1()
+                .h(px(tokens::heights::CTRL_MD))
+                .rounded(px(tokens::radii::R8))
+                .border_1()
+                .border_color(rgb(if active {
+                    theme.accent
+                } else {
+                    theme.line_strong
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(if active {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                }))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child(label);
+            seg = seg.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.settings.nav = nav;
+                this.apply_settings(cx);
+            }));
+            nav_row = nav_row.child(seg);
+        }
+        panel = panel.child(nav_row);
+
         // Done button (right-aligned accent surface, run-dialog button metrics).
         let mut done = div()
             .id("settings-done")
@@ -2700,9 +2749,12 @@ impl Render for ProcessesView {
         let density = self.settings.density;
 
         // Viewport width of the list area (sidebar + vertical scrollbar removed). Deterministic
-        // from window bounds — same number the scrollbar geometry uses after layout.
-        let viewport_w =
-            (window.bounds().size.width.as_f32() - widgets::SIDEBAR_W - SB_W).max(0.0);
+        // from window bounds — same number the scrollbar geometry uses after layout. The rail
+        // width follows the nav style (3.2: collapsible, owner ask 2026-12-11).
+        let viewport_w = (window.bounds().size.width.as_f32()
+            - widgets::sidebar_w_for(self.settings.nav)
+            - SB_W)
+            .max(0.0);
 
         // Columns track the viewport (owner UX request 2026-12-11): Name initializes from
         // the viewport on the first frame (fills the list like the old flex layout), and
@@ -3047,7 +3099,10 @@ impl Render for ProcessesView {
 
         // --- sidebar with nav clicks (hover wash on every nav item — owner 2026-12-11:
         // clickable areas get the same under-pointer feedback as rows; glyph per section —
-        // design-language.md §1.1/§4, hand-drawn 16px icons) ---
+        // design-language.md §1.1/§4, hand-drawn 16px icons). Collapsible (owner ask
+        // 2026-12-11, TM parity): the hamburger toggle in the top bar collapses the rail to
+        // icons; the choice persists with the other settings. ---
+        let nav_collapsed = self.settings.nav == NavStyle::Collapsed;
         let mut nav = div().flex().flex_col().gap_1().flex_1();
         for (label, icon_name, _ready) in widgets::NAV_ITEMS {
             let is_active = label == self.active_page;
@@ -3069,8 +3124,14 @@ impl Render for ProcessesView {
                 .text_color(rgb(if is_active { theme.accent } else { theme.text_secondary }))
                 // The glyph + label are child elements — without them the item renders as an
                 // empty pill (owner screenshot 2026-12-11: sidebar text missing).
-                .child(icons::icon(icon_name, tokens::icons::BASE, icon_color))
-                .child(label.to_string());
+                .child(icons::icon(icon_name, tokens::icons::BASE, icon_color));
+            // Collapsed: the label drops out and the glyph centers in the narrow rail —
+            // the item stays the same height, so row geometry never shifts.
+            if !nav_collapsed {
+                item = item.child(label.to_string());
+            } else {
+                item = item.justify_center();
+            }
             if is_active {
                 item = item.bg(rgb(theme.accent_wash));
             } else {
@@ -3100,7 +3161,7 @@ impl Render for ProcessesView {
             nav = nav.child(item);
         }
         let sidebar = div()
-            .w(px(widgets::SIDEBAR_W))
+            .w(px(widgets::sidebar_w_for(self.settings.nav)))
             .flex_shrink_0() // fixed rail: a wide content strip must never squeeze it
             .bg(rgb(theme.window))
             .flex()
@@ -3114,17 +3175,21 @@ impl Render for ProcessesView {
                     .pb(px(tokens::spacing::S4))
                     .text_size(px(tokens::type_scale::WINDOW_TITLE))
                     .text_color(rgb(theme.text))
-                    .child("NGTM"),
+                    // Collapsed rail is too narrow for the wordmark; the toggle glyph in the
+                    // top bar carries the identity there.
+                    .when(!nav_collapsed, |d| d.child("NGTM")),
             )
             .child(nav)
-            .child(
-                div()
-                    .px(px(tokens::spacing::S12))
-                    .pb(px(tokens::spacing::S8))
-                    .text_size(px(tokens::type_scale::CAPTION))
-                    .text_color(rgb(theme.text_tertiary))
-                    .child("Settings — phase 3"),
-            );
+            .when(!nav_collapsed, |d| {
+                d.child(
+                    div()
+                        .px(px(tokens::spacing::S12))
+                        .pb(px(tokens::spacing::S8))
+                        .text_size(px(tokens::type_scale::CAPTION))
+                        .text_color(rgb(theme.text_tertiary))
+                        .child("Settings — phase 3"),
+                )
+            });
 
         // --- status bar text ---
         let (total, apps, bg) = self.counts;
@@ -3263,6 +3328,32 @@ impl Render for ProcessesView {
                 cx.notify();
             },
         ));
+        // Nav-rail toggle (owner ask 2026-12-11, TM parity): collapses/expands the left rail.
+        // Leads the top bar so it stays reachable in both states; the choice persists with
+        // the other settings (apply_settings writes the ini).
+        let mut nav_toggle = div()
+            .id("btn-nav-toggle")
+            .w(px(TB_BTN_SETTINGS_W))
+            .h(px(tokens::heights::CTRL_MD))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(theme.line_strong))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child(icons::icon(IconName::NavToggle, tokens::icons::BASE, theme.text));
+        nav_toggle = nav_toggle.on_mouse_down(MouseButton::Left, cx.listener(
+            |this, _, _, cx| {
+                this.settings.nav = match this.settings.nav {
+                    NavStyle::Expanded => NavStyle::Collapsed,
+                    NavStyle::Collapsed => NavStyle::Expanded,
+                };
+                this.apply_settings(cx);
+            },
+        ));
+
         let trailing = if self.active_page == "Services" {
             // Services actions (2.6b): Start/Stop gated by the selected service's state —
             // TM's services toolbar is text-only too. Disabled-look follows the End-task rule.
@@ -3351,6 +3442,7 @@ impl Render for ProcessesView {
                         theme,
                         &self.query,
                         !self.query.is_empty(),
+                        Some(nav_toggle),
                         Some(trailing),
                     ))
                     .child(content)
@@ -3674,6 +3766,20 @@ mod test_harness {
             |_, cx| ProcessesView::new(cx),
         );
         app.run_until_parked();
+        // Determinism rule (owner machine, 2026-12-11): `new` loads the persisted
+        // %APPDATA% settings, and geometry tests are written against the DEFAULTS — pin
+        // density Base + nav Expanded so a saved preference can never shift test geometry
+        // (the comfort-density incident broke the scroll-extent test exactly this way).
+        // Applied BEFORE the first frame: the initial render computes column widths from
+        // the viewport, and a non-default density would bake wrong heights into col_w.
+        win.update(|v, _, _| {
+            v.settings.density = Density::Base;
+            v.settings.nav = NavStyle::Expanded;
+            v.theme = v.settings.resolve_theme();
+        });
+        // Force one layout pass with the pinned settings before any geometry is read.
+        win.update(|_, _, cx| cx.notify());
+        app.run_until_parked();
         // Pump sampler frames into the view until rows exist (the sampler ticks at 1 Hz).
         win.update(|v, _, cx| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
@@ -3789,12 +3895,14 @@ mod menu_tests {
 /// Run-new-task dialog + persistent toolbar tests (chunk 2.4b): real view, real frames,
 /// simulated input — the owner verification standard ("it compiles" is never the checkpoint).
 ///
-/// Geometry for the 900×600 test window: top bar spans [200, 900]; the actions wrapper is
-/// 288 wide (pr 12 + run 124 + gap 8 + end 100 + gap 8 + settings gear 36 — 3.1 appended the
-/// gear) → run [612, 736], end [744, 844], gear [852, 888], y center 24. Dialog panel: 440
-/// wide, est height 162 (no error) → x (900-440)/2 = 230, y (600-162)/2 = 219; rows: title
-/// 236-256, input 264-296, checkbox 304-324 (box x 247-263), buttons 336-366 (run w 88
-/// right-aligned: [565, 653]; cancel ends at 557).
+/// Geometry for the 900×600 test window (MEASURED, not derived — gpui 0.3's `gap_2()`
+/// contributes no inter-child spacing; see the nav-toggle test notes): top bar spans [200,
+/// 900]; the nav-rail toggle (3.2) leads the bar at [208, 244] (pl 8 + 36), center 226.
+/// Trailing actions wrapper is 288 wide (pr 12 + run 124 + end 100 + gear 36 + 16 leading
+/// slack) → run [612, 736] center 674, end [744, 844] center 794, gear [852, 888] center
+/// 870, y center 24. Dialog panel: 440 wide, est height 162 (no error) → x (900-440)/2 =
+/// 230, y (600-162)/2 = 219; rows: title 236-256, input 264-296, checkbox 304-324 (box x
+/// 247-263), buttons 336-366 (run w 88 right-aligned: [565, 653]; cancel ends at 557).
 #[cfg(test)]
 mod run_dialog_tests {
     use super::test_harness::{open_view, WIN_H};
@@ -4346,12 +4454,15 @@ mod disk_tests {
     }
 }
 
-/// Settings dialog (3.1): gear entry point, live theme/accent/density application, persistence,
-/// dismissal. Geometry: the toolbar wrapper grew by gear 36 + gap 8 (see run_dialog_tests
-/// header) → gear [852, 888], center 870, y 24. Settings panel: 380 wide × 276 est (3.1b
-/// added the density section) → x (900-380)/2 = 260, y (600-276)/2 = 162. Theme segments
-/// y 228-258 (centers 331/450/569); accent swatches y 292-312 (centers 286 + 28·i);
-/// density segments y 350-380 (same centers); Done (580, 407).
+/// Settings dialog (3.1 + 3.2): gear entry point, live theme/accent/density/nav application,
+/// persistence, dismissal. Geometry (MEASURED — gpui 0.3's `gap_2()` contributes no
+/// inter-child spacing): the nav toggle (3.2) leads the top bar at [208, 244], center 226;
+/// the trailing gear stays at [852, 888], center 870, y 24 (see run_dialog_tests notes).
+/// Settings panel: 380 wide × 332 est (3.1b added density, 3.2 added the nav section:
+/// label 18 + S4 + ctrl 30 + S12 = 64) → x (900-380)/2 = 260, y (600-332)/2 = 134. Theme
+/// segments y 200-230 (centers 331/450/569); accent swatches y 264-284 (centers 286 +
+/// 28·i → 258 + 28·i); density segments y 322-352 (same centers); nav segments y 388-418
+/// (centers 331/569); Done (580, 455).
 #[cfg(test)]
 mod settings_tests {
     use super::test_harness::open_view;
@@ -4359,14 +4470,20 @@ mod settings_tests {
 
     const GEAR_X: f32 = 870.0;
     const TB_Y: f32 = 24.0;
+    const NAV_TOGGLE_X: f32 = 226.0;
+    // The toggle LEADS the top bar, so collapsing the rail (200px -> 56px) shifts it left:
+    // left edge 56 + pl S8 = 64, center = 64 + 18 = 82.
+    const NAV_TOGGLE_X_COLLAPSED: f32 = 82.0;
     const SEG_LIGHT_X: f32 = 450.0;
-    const SEG_Y: f32 = 243.0;
+    const SEG_Y: f32 = 215.0;
     const SW_BLUE_X: f32 = 314.0;
-    const SW_Y: f32 = 302.0;
+    const SW_Y: f32 = 274.0;
     const DEN_COMFORT_X: f32 = 569.0;
-    const DEN_Y: f32 = 365.0;
+    const DEN_Y: f32 = 337.0;
+    const NAV_COLLAPSED_X: f32 = 569.0;
+    const NAV_Y: f32 = 403.0;
     const DONE_X: f32 = 580.0;
-    const DONE_Y: f32 = 407.0;
+    const DONE_Y: f32 = 440.0;
 
     /// Keep test writes out of the real %APPDATA% (the gear test changes nothing, so it
     /// needs no override; the change test redirects the path BEFORE any change).
@@ -4443,6 +4560,77 @@ mod settings_tests {
         let on_disk = settings::load(&path);
         assert_eq!(on_disk.density, Density::Comfortable);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 3.2 (owner ask: TM-style collapsible nav): the dialog's Navigation section flips the
+    /// rail style, the viewport width follows immediately, and the choice persists.
+    #[test]
+    fn nav_toggle_applies_persists_and_widens_the_viewport() {
+        let (_app, mut win) = open_view();
+        let path = temp_settings_path("nav");
+        let _ = std::fs::remove_file(&path);
+        win.update(|v, _, _| v.settings_path = Some(path.clone()));
+        // Baseline: expanded rail -> 200px sidebar, viewport 688.
+        let vp0 = win.read(|v, _| v.last_viewport);
+        assert!((vp0 - 688.0).abs() < 1.0, "baseline viewport: {vp0}");
+        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.settings_open), "setup: dialog must be open");
+        // "Icons only" is the second nav segment.
+        win.simulate_mouse_down(point(px(NAV_COLLAPSED_X), px(NAV_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.settings.nav), NavStyle::Collapsed);
+        // The sidebar width contract follows the setting.
+        assert_eq!(
+            widgets::sidebar_w_for(NavStyle::Collapsed),
+            widgets::SIDEBAR_COLLAPSED_W
+        );
+        let on_disk = settings::load(&path);
+        assert_eq!(on_disk.nav, NavStyle::Collapsed);
+        let _ = std::fs::remove_file(&path);
+        // The top-bar toggle flips the same state and the viewport refits on the next frame.
+        // Close the dialog first: while it is open its dismiss layer covers the whole window
+        // (clicks outside the panel close it), so a toggle click would only dismiss.
+        win.simulate_keystroke("escape");
+        assert!(!win.read(|v, _| v.settings_open), "setup: dialog must be closed");
+        // The collapsed rail is 56px wide, so the toggle (which LEADS the top bar) moved
+        // left of the expanded 226 position. Click its collapsed center to re-expand.
+        win.simulate_mouse_down(point(px(NAV_TOGGLE_X_COLLAPSED), px(TB_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.settings.nav), NavStyle::Expanded);
+        win.update(|_, _, cx| cx.notify());
+        win.draw();
+        let vp1 = win.read(|v, _| v.last_viewport);
+        assert!(
+            (vp1 - 688.0).abs() < 1.0,
+            "viewport must refit after re-expand: {vp1}"
+        );
+    }
+
+    /// The top-bar toggle collapses the expanded rail (owner ask 2026-12-11): clicking the
+    /// leading toggle at its expanded position narrows the sidebar 200 -> 56 and widens the
+    /// list viewport; clicking again at the collapsed position re-expands it.
+    #[test]
+    fn nav_toggle_collapses_the_expanded_rail() {
+        let (_app, mut win) = open_view();
+        // Expanded baseline: the toggle LEADS the top bar at x=226.
+        win.simulate_mouse_down(point(px(NAV_TOGGLE_X), px(TB_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.settings.nav), NavStyle::Collapsed);
+        win.update(|_, _, cx| cx.notify());
+        win.draw();
+        // Collapsed rail frees 144px: viewport 688 -> 832.
+        let vp = win.read(|v, _| v.last_viewport);
+        assert!(
+            (vp - 832.0).abs() < 1.0,
+            "viewport must widen when collapsed: {vp}"
+        );
+        // Toggle again at the collapsed position (x=82) to re-expand.
+        win.simulate_mouse_down(point(px(NAV_TOGGLE_X_COLLAPSED), px(TB_Y)), MouseButton::Left);
+        assert_eq!(win.read(|v, _| v.settings.nav), NavStyle::Expanded);
+        win.update(|_, _, cx| cx.notify());
+        win.draw();
+        let vp2 = win.read(|v, _| v.last_viewport);
+        assert!(
+            (vp2 - 688.0).abs() < 1.0,
+            "viewport must refit after re-expand: {vp2}"
+        );
     }
 
     #[test]

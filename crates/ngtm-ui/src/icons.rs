@@ -33,11 +33,14 @@ pub enum IconName {
     /// extractable (protected/system processes), so every row shows an icon
     /// (owner ask 2026-12-11).
     GenericApp,
+    /// Nav rail toggle (collapsible sidebar, owner ask 2026-12-11): three stacked bars —
+    /// the same affordance Task Manager uses for its nav.
+    NavToggle,
 }
 
 impl IconName {
     /// Every glyph in the set — the builder test walks this list.
-    pub const ALL: [IconName; 9] = [
+    pub const ALL: [IconName; 10] = [
         IconName::Processes,
         IconName::Performance,
         IconName::Startup,
@@ -47,6 +50,7 @@ impl IconName {
         IconName::Run,
         IconName::EndTask,
         IconName::GenericApp,
+        IconName::NavToggle,
     ];
 }
 
@@ -132,6 +136,13 @@ pub fn build_path(name: IconName, size: f32, ox: f32, oy: f32) -> Option<Path> {
             b.line_to(p(2.5, 3.5));
             b.move_to(p(2.5, 6.5));
             b.line_to(p(13.5, 6.5));
+        }
+        IconName::NavToggle => {
+            // Three stacked bars (hamburger) — the nav-rail toggle affordance.
+            for y in [4.0f32, 8.0, 12.0] {
+                b.move_to(p(2.5, y));
+                b.line_to(p(13.5, y));
+            }
         }
     }
     b.build().ok()

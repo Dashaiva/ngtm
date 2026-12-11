@@ -10,6 +10,16 @@ use crate::tokens::{self, Theme};
 
 /// Sidebar width in px.
 pub const SIDEBAR_W: f32 = 200.0;
+/// Collapsed nav-rail width in px (owner ask 2026-12-11, TM-style): glyph-only items with
+/// breathing room. Every viewport computation goes through `sidebar_w_for`.
+pub const SIDEBAR_COLLAPSED_W: f32 = 56.0;
+/// The rail's current width for a nav style.
+pub fn sidebar_w_for(nav: crate::settings::NavStyle) -> f32 {
+    match nav {
+        crate::settings::NavStyle::Expanded => SIDEBAR_W,
+        crate::settings::NavStyle::Collapsed => SIDEBAR_COLLAPSED_W,
+    }
+}
 /// Status-bar height in px.
 pub const STATUS_H: f32 = 26.0;
 /// Top-bar height in px.
@@ -39,6 +49,7 @@ pub fn top_bar(
     theme: Theme,
     query: &str,
     has_focus: bool,
+    leading: Option<impl IntoElement>,
     trailing: Option<impl IntoElement>,
 ) -> impl IntoElement {
     let placeholder = query.is_empty() && !has_focus;
@@ -67,18 +78,28 @@ pub fn top_bar(
         .border_b_1()
         .border_color(rgb(theme.line))
         .flex()
-        .items_center()
-        .child(
+        .items_center();
+    if let Some(l) = leading {
+        bar = bar.child(
             div()
-                .flex_1()
-                .min_w(px(0.))
-                .h_full()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .justify_center()
-                .px(px(tokens::spacing::S12))
-                .child(pill),
+                .pl(px(tokens::spacing::S8))
+                .child(l),
         );
+    }
+    bar = bar.child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(tokens::spacing::S12))
+            .child(pill),
+    );
     if let Some(t) = trailing {
         bar = bar.child(
             div()
