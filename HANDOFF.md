@@ -12,10 +12,11 @@
   (docs) · `d380007` (2.1 bootstrap + footprint gate) · `6016302` (2.2a tokens) · `ad34c95`
   (scrollbar) · `b21b307` (sortable/resizable columns) · `23d0565` (docs) · `95bee7a`
   (TM-style grouping + owner interaction batch) · `7dbbcf0` (docs) · `7201aee`
-  (nav labels + collapsible sections) · `da9b00f` (docs) · **`29f2fec`**
-  (hover repaint immediate — id fix; current).
-- **Builds/tests:** `cargo test --workspace` → **63 passed, 2 ignored** (18 core, 21 platform,
-  21 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
+  (nav labels + collapsible sections) · `da9b00f` (docs) · `29f2fec`
+  (hover repaint immediate — id fix) · `29b1b5d` (docs) · **`f072a14`**
+  (tiny-window resize crash fixed; current).
+- **Builds/tests:** `cargo test --workspace` → **64 passed, 2 ignored** (18 core, 21 platform,
+  22 ui lib, 3 scroll_probe), zero warnings. Release bench (220–225 procs, Toolhelp +
   EnumWindows): **tick p50 ~3.5–3.8 ms / p99 ~3.9–4.2 ms**. Session lookups are on-demand
   (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in 1.5c review). The NT bulk path
   (1.1b) that would cut this is **blocked** on a build-26100-verified struct (R3); Toolhelp is
@@ -163,12 +164,12 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on pid 17872** (fixed build, relaunched 2026-12-11 ~05:00 UTC): hover
-   highlight now tracks the cursor immediately (id fix `29f2fec` — see GPUI API map), nav
-   labels render, Apps/Background sections collapse on header click. Hover lag was owner's top
-   complaint across two rounds; it is ROOT-CAUSED and FIXED, headlessly verified (4 regression
-   tests in `hover_repaint_tests`). If lag persists on his machine, suspect the vsync/frame
-   path next, not the notify path.
+1. **Owner test pass on pid 14568** (fixed build, relaunched 2026-12-11 ~05:15 UTC): hover fix
+   CONFIRMED by owner ("This is exactly what I was looking for"). His follow-up report —
+   shrinking the window too far on either axis crashed the app — is FIXED in `f072a14`
+   (panic-safe clamps + OS min size 640×420 via `window_min_size`); headless repro
+   `resize_to_tiny_does_not_crash` proves 60×60 renders. Ask him to re-test shrink-to-tiny on
+   the new instance. Nav labels + section collapse still await his confirmation.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
