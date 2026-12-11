@@ -210,8 +210,9 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   stands as check-verified, no artifact.** Grouping-parity decision LANDED as 3.5 (owner chose
   option (a) 20:34 UTC + visual spec). Log: `.git\bench_results.txt` (invalid run 1 kept as `.run1`). Full table
   reported to owner 20:25 UTC.
-- 🟡 **3.5** Grouping parity + utilization heat gradient (owner spec 2026-12-11 20:34 UTC, TM
-  screenshot reference) — **code complete, suite 220/0/7, pending owner visual pass:** child rows
+- ✅ **3.5** Grouping parity + utilization heat gradient (owner spec 2026-12-11 20:34 UTC, TM
+  screenshot reference) — **LANDED + owner visual pass DONE (22:30 UTC: "3.5 looks great");**
+  suite 226/0/7. Child rows
   visibly indented (INDENT_STEP 24, depth-based); hovering any app-group row washes the whole
   group (root + members) in the hover shade (`row_group` pid→root map + `hover_group` state;
   gpui 0.3 `InteractiveElement::on_mouse_move` is by-value/fluent — `x = x.on_mouse_move(...)`);
@@ -245,6 +246,30 @@ Review: `docs/telemetry-perf-review.md` (`c3cd9e4`). Chunked P1→P2→P3, re-be
   `sample_system_core`/`sample_net`. Suite 224/0/7; sampler tick 1.82 → 1.60 ms.
   Net graph updates at 0.5 Hz (honest averages); CPU/mem/disk per-tick unchanged.
   **PERF ARC COMPLETE: tick ~3.4 → ~1.6 ms; --bench p50 2.76 → 1.19 ms.**
+
+## TM feature parity (gaps recorded 2026-12-11 22:30 UTC — UNSCHEDULED, owner decision pending)
+
+Owner visual-passed 3.5 and asked when old-TM feature parity lands (e.g. Processes has no Net
+column; the Performance tab is far from TM's). Honest map — most of it is NOT currently on the
+board:
+
+- **Per-process Net column (Processes)** — ETW Kernel-Network. **Phase 4 (deferred)** —
+  genuinely hard (ETW session + per-flow aggregation; some providers need admin).
+- **GPU (machine-wide tile + detail pane)** — Phase 4 lists only per-process GPU counters; the
+  machine-wide tile (util %, dedicated/shared VRAM via DXGI, driver/DirectX info) is adjacent
+  but unscheduled. The detail pane (3D/Copy/Encode/Decode graphs) needs ETW/PDH GPU counters —
+  heavy. Temperature is vendor/WMI-dependent and the least reliable.
+- **Per-disk tiles (media type HDD/SSD + NVMe/SATA, per-disk %)** — not on the board. Per-disk
+  IO is queryable; media type via storage property/registry. New scope, medium.
+- **Per-adapter Net tiles (friendly name + S/R Kbps)** — not on the board. **Cheapest:**
+  `GetIfTable2` already returns per-interface octets every 2nd tick — keep per-interface rows +
+  names and the tiles become display work.
+- **CPU current clock (GHz next to %)** — not on the board. New small data source (ACPI/NT clock
+  query).
+- Memory tile is already at parity (used/total + %).
+
+Recommended parity order (cost/value): per-adapter Net tiles → per-disk tiles → CPU GHz →
+machine-wide GPU → GPU detail pane (ETW) → per-process Net (ETW, Phase 4).
 
 ## Phase 4 — Later (deferred)
 

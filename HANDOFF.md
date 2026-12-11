@@ -2,6 +2,13 @@
 
 ## Current state (2026-12-11)
 
+- **3.5 visual pass DONE (owner 22:30 UTC: "3.5 looks great").** Grouping parity + heat gradient
+  confirmed. Owner then asked when old-TM **feature parity** lands (Processes has no Net column;
+  the Performance tab is far from TM's screenshot). Gaps recorded on the PLAN board as an
+  **UNSCHEDULED "TM feature parity" section** pending owner ordering; per-process net + GPU were
+  already Phase 4 (deferred), the rest (per-disk tiles, per-adapter Net tiles, CPU GHz) were not
+  on the board at all. Answered + awaiting steer: schedule parity as its own phase vs leave it.
+
 - **3.4 COMPLETE (owner "finish 3.4" 21:42 UTC).** Both remaining sub-items landed; benchmark
   round 1 was already reported 20:25 UTC. Suite **226/0/7** throughout.
   - **Crash isolation (`740030b`):** posture audit kept unwind (panic=abort would defeat
