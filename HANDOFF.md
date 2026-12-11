@@ -5,8 +5,9 @@
 - **Overnight session (owner asleep ~06:50 UTC, autonomy granted, ~6h window):** building
   toward the final vision solo; defer-not-block on anything owner-input; per-chunk commits.
   Landed: **2.4b Run new task** (`1beb3d1`) + **2.4c pass 1 glyph icons** (`3da6035`) +
-  **2.5 Performance page** (`3a84429`). Suite 115/3 green. In progress next: app identity
-  icons (HICON→PNG→`img()`), then 2.6/2.7. Clean-exit mystery CLOSED by owner ("don't hunt").
+  **2.5 Performance page** (`3a84429`) + **app identity icons** (`ce75e80`). Suite 124/4
+  green. Next: 2.6 (Startup/Services/Details), then 2.7. Clean-exit mystery CLOSED by owner
+  ("don't hunt").
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -27,11 +28,13 @@
   below 10 MiB) · `b69ff89` (adaptive Mem precision — no false 0) · `29834ad`
   (NT bulk path primary — protected processes show real memory/CPU) · `0beb065` (docs) ·
   **`1beb3d1`** (2.4b Run new task — dialog + persistent toolbar) · `3da6035` (2.4c pass 1
-  glyph icons) · `d97e02f` (docs) · **`3a84429`** (2.5 Performance page — current).
-- **Builds/tests:** `cargo test --workspace` → **115 passed, 3 ignored** (19 core, 30 platform,
-  63 ui lib, 3 scroll_probe), zero warnings. The 3 ignored: the NT offset-discovery probe
-  (re-derive only on a Windows layout shift) + the real-launch smoke (`launch_smoke_direct_
-  creates_process`, run manually when a live check is wanted; verified once at 2.4b). Release bench (212 procs, NT bulk +
+  glyph icons) · `d97e02f` (docs) · `3a84429` (2.5 Performance page) · **`ce75e80`** (app
+  identity icons — current).
+- **Builds/tests:** `cargo test --workspace` → **124 passed, 4 ignored** (19 core, 34 platform,
+  68 ui lib, 3 scroll_probe), zero warnings. The 4 ignored: the NT offset-discovery probe
+  (re-derive only on a Windows layout shift), the real-launch smoke (`launch_smoke_direct_
+  creates_process`; verified once at 2.4b), and the live explorer icon check (verified once at
+  `ce75e80`). Release bench (212 procs, NT bulk +
   EnumWindows): **tick p50 ~3.4 ms / p99 ~3.9 ms** (Toolhelp era was ~3.5–3.8 / ~3.9–4.2).
   Session lookups are on-demand (per-tick ProcessIdToSessionId cost ~0.5 ms — rejected in
   1.5c review). The NT bulk path (1.1b) is now **primary and verified** (`29834ad`): record
@@ -41,11 +44,13 @@
   record decode + per-process IO/friendly-name extras + EnumWindows visibility; Toolhelp
   fallback); `sample_system()` (CPU/mem/network); `list_services()`/start/stop;
   `list_startup_apps()`; `list_sessions()` + `session_of_pid()`; `terminate_process`/`set_efficiency_mode`;
-  `run_new_task()` (CreateProcessW / ShellExecuteW runas); `Sampler` (adaptive tick +
+  `run_new_task()` (CreateProcessW / ShellExecuteW runas); `app_icon_for_pid`/`encode_bmp32`
+  (shell-icon extraction → 32bpp BMP, exe-path cache); `Sampler` (adaptive tick +
   ring-buffer history); `ngtm-core` delta math + process tree/grouping; `ngtm-ui::run()` GPUI
   window (dark charcoal) with the live Processes page (grouping, sort/resize columns,
   virtualization, context menu, search) + persistent toolbar (Run new task dialog / End task) +
-  Performance page (sparkline cards from the ring buffer);
+  Performance page (sparkline cards from the ring buffer) + app identity icons (worker thread,
+  reserved row slot, extension-drop naming rule);
   `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`, `--hist`, `--ui`).
 - **2.1 footprint gate (R9 — flagged to owner):** release exe **9.7 MB** (≤20 target ✅). Idle GUI:
   **WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles** — bare gpui spike identical →
@@ -184,9 +189,9 @@
 
 ## Next task (exact, in order)
 
-1. **Owner test pass on the current build** (overnight build: `3a84429` — NT bulk path plus
-   2.4b toolbar/dialog, nav/toolbar glyph icons, and the 2.5 Performance page; a live instance
-   is left running for the owner): hover fix +
+1. **Owner test pass on the current build** (overnight build: `ce75e80` — NT bulk path plus
+   2.4b toolbar/dialog, nav/toolbar glyph icons, 2.5 Performance page, and app identity icons;
+   a live instance is left running for the owner): hover fix +
    tiny-window crash CONFIRMED ("Working great at the limits"). Landed since: **friendly process
    names** (`6232d52`, TM-style FileDescription display, cached, display-only — search matches
    friendly AND raw exe name; `9b3707b` truncates long labels), **double-click column
@@ -217,7 +222,10 @@
    toolbar icon+label buttons render cleanly at the default window size; (i) **Performance
    page** — click the nav's Performance entry: four stacked cards (CPU/Memory/Disk/Network),
    values filling in as the ~1 Hz history accumulates, lines growing left→right, no layout jump
-   while switching pages back and forth.
+   while switching pages back and forth; (j) **app identity icons** — process rows show their
+   exe's shell icon in a reserved slot (names don't shift as icons trickle in); rows whose exe
+   has no friendly name show the name WITHOUT the .exe extension ("cmd", not "cmd.exe") once
+   the icon arrives; protected/system rows without an extractable icon keep an empty slot.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable
@@ -228,10 +236,12 @@
    `paint_path` — gpui 0.3 has no `svg()`), nav glyphs (accent when active), toolbar
    icon+label buttons; persistent toolbar (Run new task / End task) in the top bar's trailing
    slot. **Deferred with rationale:** status glyphs (eco readback broken on 26100; no
-   suspended-state query). **Still open:** app identity icons (platform chunk: HICON
-   extraction → RGBA → PNG → gpui `img(ImageSource::Image(Arc<Image::from_bytes(...)))` —
-   verified the raw-bytes path; worker `f88dde48` optional, lead can do it), owner naming rule:
-   **with an icon, drop the file extension from the displayed name**. LANDED earlier: columns
+   suspended-state query). **LANDED pass 2 (`ce75e80`):** app identity icons — platform
+   `app_icons.rs` (SHGetFileInfo → GetDIBits 32bpp top-down → RGBA, exe-path cache; build-26100
+   finding: GetDIBits needs a real DC — NULL fails err 87) + dependency-free top-down BMP
+   encoder + UI icon worker thread + reserved 16+6px row slot + owner naming rule (with an icon,
+   drop the exe extension — `row_label()` shared by renderer and autofit). Worker `f88dde48`
+   stays parked (not revived). LANDED earlier: columns
    sort/resize/shift + double-click auto-fit `d22fb7c` + refit-on-resize `6061cd7`, interaction
    batch `95bee7a`, carets, virtualization, hover layer, nav labels + collapsible sections
    `7201aee`, hover repaint fix `29f2fec`.

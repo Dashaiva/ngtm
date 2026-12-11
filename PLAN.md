@@ -66,8 +66,10 @@ recorded here before moving on.
 - ✅ **2.4** Actions: End task (tree-aware, `8e4e1d5` + context menu/Delete `e84b34b`),
   Efficiency mode (EcoQoS, `8e4e1d5`; toolbar toggle deferred — readback broken on 26100),
   **Run new task** dialog (`1beb3d1`: CreateProcessW direct + ShellExecuteW `runas` elevated,
-  toolbar slot, dialog owns keyboard). Remaining under 2.4c: sidebar/toolbar SVG icons, status
-  glyphs, app identity icons. — lead
+  toolbar slot, dialog owns keyboard). **2.4c UI-basics:** pass 1 glyph icons (`3da6035`: nav +
+  toolbar, hand-drawn PathBuilder) + app identity icons (tonight: shell-icon extraction →
+  dependency-free BMP → icon worker thread → reserved row slot + extension-drop naming rule).
+  Status glyphs deferred with rationale (no trustworthy state source). — lead
 - ✅ **2.5** Performance page: sparkline graphs from ring buffers (CPU/mem/disk/net) — landed
   `3a84429` (stacked TM-style cards, pure-tested scaling math, units follow the data layer).
   — lead
@@ -96,10 +98,10 @@ names** (`6232d52`, TM-style FileDescription display) + **double-click column au
 (`d22fb7c`) + **columns refit to window width on resize** (`6061cd7`) + **2.4b Run new task**
 (`1beb3d1` — dialog + persistent toolbar slot: Run new task / End task) + **2.4c pass 1 glyph
 icons** (`3da6035`: hand-drawn 16px PathBuilder glyphs, nav + toolbar) + **2.5 Performance page**
-(`3a84429` — sparkline cards from the ring buffer). Overnight 2026-12-11 (owner asleep, autonomy
-granted): done tonight — 2.4b, 2.4c pass 1, 2.5. Next: app identity icons (2.4c platform chunk —
-HICON→RGBA→PNG cache→gpui `img()`; owner rule: **with an icon, drop the file extension from the
-displayed name**), then 2.6/2.7.
+(`3a84429` — sparkline cards from the ring buffer) + **app identity icons** (tonight: shell-icon
+extraction → dependency-free BMP → icon worker thread → reserved row slot; owner rule **with an
+icon, drop the file extension from the displayed name**). Overnight 2026-12-11 (owner asleep,
+autonomy granted): done tonight — 2.4b, 2.4c pass 1, 2.5, app identity icons. Next: 2.6/2.7.
 
 ## Worker log (running)
 
