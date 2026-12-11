@@ -6,7 +6,7 @@
   closed with "Looks good" (15:46 UTC). Owner directive (15:48 UTC): **"Keep going until
   you're ready to start 3.4"** — working the Phase 2c polish queue (Details live-refresh ✅
   `2662f23` → Services context menu ✅ `53748e6` → svchost service name ✅ `864bf01` →
-  on-demand UAC → Disk column),
+  on-demand UAC ✅ `b11efec` → Disk column),
   then 3.1 themes, stopping at 3.4's starting line to report (3.4 needs owner input:
   benchmark methodology, TM baseline confirmation, Process Explorer availability). Release
   rebuild + schtasks relaunch + smoke at the end of the polish queue and after 3.1 (natural
@@ -25,9 +25,10 @@
   mystery CLOSED by owner ("don't hunt") — operational note: owner-delivered instances must be
   launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
   reaped when the session ends (verified: detached instance survives, session children vanish
-  clean — no crash artifacts either way). **Current instance: pid 15080** (scrollbar build
-  `3ca9d8e`, detached schtasks launch, WS 76.5 MB, 70 threads, 0 stderr bytes, window title
-  "NGTM" verified via MainWindowTitle). Predecessor 7456 (2.9 build) was already closed when
+  clean — no crash artifacts either way). **Current instance: none** — pid 15080 (scrollbar
+  build `3ca9d8e`) exited cleanly around 16:2x UTC (0 stderr bytes, no Application-error event;
+  almost certainly the owner exiting from the tray). It will be relaunched detached (schtasks)
+  on the next release build. Predecessor 7456 (2.9 build) was already closed when
   this build landed.
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
@@ -58,10 +59,10 @@
   (test: render-level 2.9 coverage) · `4329bc5` (docs suite counts) · **`3ca9d8e`** (visible
   scrollbars on every page + scroll-extent fix) · `991d1da` (docs scrollbar state) ·
   `6795046` (docs plan-board hygiene) · `2662f23` (2.c1 Details live-refresh) ·
-  **`53748e6`** (2.c2 Services context menu) · `767611b` (docs 2.c2) ·
-  **`864bf01`** (2.c3 svchost hosted-service name — current).
-- **Builds/tests:** `cargo test --workspace` → **187 passed, 7 ignored** (19 core, 47 platform,
-  125 ui lib, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
+  **`53748e6`** (2.c2 Services context menu) · `767611b` (docs 2.c2) · `864bf01` (2.c3 svchost
+  hosted-service name) · `9473b3c` (docs 2.c3) · **`b11efec`** (2.c4 on-demand UAC — current).
+- **Builds/tests:** `cargo test --workspace` → **193 passed, 7 ignored** (19 core, 49 platform,
+  127 ui lib, 2 app, 3 scroll_probe), zero warnings. The 7 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), `nt_matches_toolhelp_baseline` (AV-crashes on
   this harness — known), the real-launch smoke (`launch_smoke_direct_creates_process`;
   verified once at 2.4b), the live explorer icon check (verified once at `ce75e80`), the

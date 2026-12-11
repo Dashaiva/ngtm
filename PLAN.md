@@ -156,7 +156,12 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   first svchost frame + refreshed by `load_services` (zero extra SCM pass). Row `name` stays
   `svchost.exe` (search/sort identity intact); unknown pids fall back (R6). Test fix: Name-sort
   check now mirrors the comparator (display + pid tie-break). +3 tests, suite 187/0/7. — lead
-- ⬜ **2.c4** On-demand UAC for service control (access-denied → elevated retry). — lead
+- ✅ **2.c4** On-demand UAC for service control **LANDED** (`b11efec`): access-denied direct
+  attempts retry through an elevated NGTM child (`--svc <start|stop|restart> <name>` headless
+  CLI mode — no window/mutex contention) via ShellExecuteW runas; the child's exit code is the
+  confirmation channel (GUI subsystem = no console). UAC prompt = consent gate; declining maps
+  to an error; other errors never elevate. Elevated successes read "(with administrator
+  rights)". +6 tests across platform/app/ui, suite 193/0/7; real-binary exit-code verified. — lead
 - ⬜ **2.c5** Per-process Disk column (IO counters already in `ProcCounters`; UI never built). — lead
 
 ## Phase 3 — Polish & release
