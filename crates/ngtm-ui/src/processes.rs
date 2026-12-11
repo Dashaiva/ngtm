@@ -22,9 +22,10 @@ use gpui::{
 };
 use ngtm_core::{cpu_pct, group_processes, ProcCounters};
 use ngtm_platform::{
-    app_icon_for_pid, encode_bmp32, set_efficiency_mode, terminate_process, efficiency_mode,
-    SampleFrame, Sampler, TerminateOutcome,
+    app_icon_for_path, app_icon_for_pid, encode_bmp32, set_efficiency_mode, terminate_process,
+    efficiency_mode, SampleFrame, Sampler, TerminateOutcome,
 };
+use ngtm_platform::startup::list_startup_apps;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -33,6 +34,7 @@ use std::thread;
 use crate::icons::{self, IconName};
 use crate::performance;
 use crate::run_dialog::RunDialog;
+use crate::startup::{self as startup_page, StartupRow};
 use crate::tokens::{self, Theme};
 use crate::widgets;
 
@@ -130,14 +132,20 @@ pub struct ProcessesView {
     /// App identity icon worker (chunk 2.4c): requests go out on this channel, replies come
     /// back on `icon_rx`. One background thread owns all GDI shell-icon extraction — the UI
     /// thread never blocks on it.
-    icon_req_tx: Sender<u32>,
-    icon_rx: Receiver<(u32, Option<Vec<u8>>)>,
+    icon_req_tx: Sender<IconKey>,
+    icon_rx: Receiver<(IconKey, Option<Vec<u8>>)>,
     /// pids with a request in flight (dedupe).
     icon_pending: HashSet<u32>,
     /// pid → decoded gpui image (`None` = definitively no icon). Pruned to live pids every
     /// frame: pids get reused, and a stale entry would permanently show the previous owner's
     /// icon (the pump never re-requests cached pids).
     icons: HashMap<u32, Option<Arc<Image>>>,
+    /// Startup page (2.6a): the one-shot snapshot, re-fetched on every page activation.
+    startup: Option<Vec<StartupRow>>,
+    /// exe path (lowercased) → icon, fed by the same worker via [`IconKey::Path`].
+    startup_icons: HashMap<String, Option<Arc<Image>>>,
+    /// exe paths with a request in flight (dedupe).
+    path_pending: HashSet<String>,
     /// Test-only render counter: how many times `render()` actually ran (cached prepaints do
     /// not call it). Used by `hover_repaint_tests` to prove pointer-driven repaints happen
     /// independently of the sampler tick — owner report 2026-12-11: hover highlight only
@@ -206,6 +214,13 @@ const INDENT_STEP: f32 = 16.0;
 /// names never shift when the icon worker delivers — or definitively finds nothing.
 const ICON_SIZE: f32 = 16.0;
 const ICON_GAP: f32 = 6.0;
+
+/// Icon request key: a running process pid, or an exe path (Startup page rows, 2.6a). The
+/// reply carries the same key back so the pump can route to the right cache.
+enum IconKey {
+    Pid(u32),
+    Path(String),
+}
 /// Breathing room added to the widest content when double-click auto-fits a column, so the
 /// longest label doesn't sit flush against the boundary strip.
 const AUTOFIT_BUFFER: f32 = 4.0;
@@ -374,14 +389,17 @@ impl ProcessesView {
         // shell-icon extraction. Requests: pids; replies: encoded BMP bytes (None = no
         // icon). If the thread ever dies, requests silently stop arriving and rows keep
         // their reserved empty slot (R6 graceful).
-        let (icon_req_tx, icon_req_rx) = mpsc::channel::<u32>();
+        let (icon_req_tx, icon_req_rx) = mpsc::channel::<IconKey>();
         let (icon_res_tx, icon_rx) = mpsc::channel();
         thread::Builder::new()
             .name("ngtm-icons".into())
             .spawn(move || {
-                while let Ok(pid) = icon_req_rx.recv() {
-                    let encoded = app_icon_for_pid(pid).as_ref().map(encode_bmp32);
-                    if icon_res_tx.send((pid, encoded)).is_err() {
+                while let Ok(key) = icon_req_rx.recv() {
+                    let encoded = match &key {
+                        IconKey::Pid(pid) => app_icon_for_pid(*pid).as_ref().map(encode_bmp32),
+                        IconKey::Path(p) => app_icon_for_path(p).as_ref().map(encode_bmp32),
+                    };
+                    if icon_res_tx.send((key, encoded)).is_err() {
                         break; // view gone
                     }
                 }
@@ -420,6 +438,9 @@ impl ProcessesView {
             icon_rx,
             icon_pending: HashSet::new(),
             icons: HashMap::new(),
+            startup: None,
+            startup_icons: HashMap::new(),
+            path_pending: HashSet::new(),
             #[cfg(test)]
             render_count: 0,
         }
@@ -533,18 +554,25 @@ impl ProcessesView {
         }
     }
 
-    /// Pump the app identity icon pipeline (chunk 2.4c): collect finished extractions, then
-    /// request the missing ones for every process row. Returns true when at least one icon
+    /// Pump the app identity icon pipeline (chunk 2.4c + 2.6a): collect finished
+    /// extractions, then request the missing ones — process rows (pid keys) and, while the
+    /// Startup list is loaded, its rows (exe-path keys). Returns true when at least one icon
     /// arrived (the caller repaints). The extraction itself runs on the icon worker thread —
     /// this only moves channel traffic and decides what to request next.
     fn pump_icons(&mut self) -> bool {
         let mut arrived = false;
-        while let Ok((pid, bytes)) = self.icon_rx.try_recv() {
-            self.icon_pending.remove(&pid);
-            self.icons.insert(
-                pid,
-                bytes.map(|b| Arc::new(Image::from_bytes(ImageFormat::Bmp, b))),
-            );
+        while let Ok((key, bytes)) = self.icon_rx.try_recv() {
+            let img = bytes.map(|b| Arc::new(Image::from_bytes(ImageFormat::Bmp, b)));
+            match key {
+                IconKey::Pid(pid) => {
+                    self.icon_pending.remove(&pid);
+                    self.icons.insert(pid, img);
+                }
+                IconKey::Path(p) => {
+                    self.path_pending.remove(&p);
+                    self.startup_icons.insert(p, img);
+                }
+            }
             arrived = true;
         }
         let want: Vec<u32> = self
@@ -557,9 +585,35 @@ impl ProcessesView {
         for pid in want {
             self.icon_pending.insert(pid);
             // Send failure = worker dead: icons just never arrive (R6 graceful).
-            let _ = self.icon_req_tx.send(pid);
+            let _ = self.icon_req_tx.send(IconKey::Pid(pid));
+        }
+        if let Some(rows) = &self.startup {
+            for row in rows {
+                if let Some(key) = row.exe_path.clone() {
+                    if !self.startup_icons.contains_key(&key) && !self.path_pending.contains(&key) {
+                        self.path_pending.insert(key.clone());
+                        let _ = self.icon_req_tx.send(IconKey::Path(key));
+                    }
+                }
+            }
         }
         arrived
+    }
+
+    /// Load the Startup snapshot (2.6a), fresh on every page activation: the registry can
+    /// change while the app runs, and the call is a handful of keys plus two folder
+    /// listings. Icon-cache entries no row references are dropped on reload.
+    fn load_startup(&mut self) {
+        let apps = list_startup_apps();
+        self.startup = Some(startup_page::build_rows(&apps));
+        let live: HashSet<String> = self
+            .startup
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.exe_path.clone())
+            .collect();
+        self.startup_icons.retain(|k, _| live.contains(k));
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut gpui::Context<Self>) {
@@ -1781,9 +1835,20 @@ impl Render for ProcessesView {
                     .p(px(tokens::spacing::S16))
                     .child(performance::page(theme, &history, self.num_cpus)),
             );
+        } else if self.active_page == "Startup" {
+            // Chunk 2.6a: precomputed rows from the activation-time snapshot; icons render
+            // from the shared worker cache. Same scroll-wrapper pattern as Performance.
+            let rows: &[StartupRow] = self.startup.as_deref().unwrap_or(&[]);
+            content = content.child(
+                div()
+                    .id("startup-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(startup_page::page(theme, rows, &self.startup_icons)),
+            );
         } else {
             let when = match self.active_page.as_str() {
-                "Startup" => "chunk 2.6",
                 "Services" => "chunk 2.6",
                 "Details" => "chunk 2.6",
                 "Users" => "chunk 2.7",
@@ -1826,6 +1891,10 @@ impl Render for ProcessesView {
             let target = label.to_string();
             item = item.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                 this.active_page = target.clone();
+                // 2.6a: the Startup list is a one-shot snapshot — refresh it on activation.
+                if target == "Startup" {
+                    this.load_startup();
+                }
                 cx.notify();
             }));
             nav = nav.child(item);
@@ -3557,5 +3626,88 @@ mod app_icon_tests {
         // And the row keeps rendering after a resize (icon slot is layout-stable).
         win.simulate_resize(gpui::size(px(500.0), px(300.0)));
         win.draw();
+    }
+}
+
+/// Startup page (2.6a): activation loads the snapshot, the page renders headlessly, and the
+/// exe-path icon route drains through the shared worker. Row counts are machine-dependent —
+/// the tests assert structure and termination, never specific entries.
+#[cfg(test)]
+mod startup_page_tests {
+    use super::test_harness::open_view;
+
+    #[test]
+    fn activation_loads_and_page_renders() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.load_startup();
+            v.active_page = "Startup".to_string();
+            cx.notify();
+        });
+        assert!(win.read(|v, _| v.startup.is_some()), "load_startup produced no snapshot");
+        // Full render (header + rows or the empty caption) must not panic; the harness's
+        // noop text system keeps measurement out of it.
+        win.draw();
+        // Re-activation reloads cleanly (the nav handler does this on every click).
+        win.update(|v, _, _| v.load_startup());
+        assert!(win.read(|v, _| v.startup.is_some()));
+        win.draw();
+    }
+
+    #[test]
+    fn startup_icons_route_through_the_worker() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.load_startup();
+            v.active_page = "Startup".to_string();
+            cx.notify();
+        });
+        // Pump: requests go out for every row exe path; replies drain into startup_icons.
+        // Poll until every path has an entry (Some or None) or the deadline hits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            let pending = win.update(|v, _, _| {
+                v.pump_icons();
+                let rows: Vec<Option<String>> = v
+                    .startup
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|r| r.exe_path.clone())
+                    .collect();
+                let all_done = rows
+                    .iter()
+                    .flatten()
+                    .all(|k| v.startup_icons.contains_key(k))
+                    && v.path_pending.is_empty();
+                (rows.iter().flatten().count(), all_done)
+            });
+            if pending.1 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        let (paths, pending_left) = win.read(|v, _| {
+            let n = v
+                .startup
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|r| r.exe_path.as_ref())
+                .count();
+            (n, v.path_pending.len())
+        });
+        assert_eq!(pending_left, 0, "path requests stuck pending — worker stalled?");
+        // Every path row got a definitive answer (icon or cached None).
+        let resolved = win.update(|v, _, _| {
+            v.startup
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|r| r.exe_path.as_ref())
+                .filter(|k| v.startup_icons.contains_key(*k))
+                .count()
+        });
+        assert_eq!(resolved, paths, "some path icons never resolved");
     }
 }

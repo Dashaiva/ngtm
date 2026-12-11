@@ -439,7 +439,10 @@ fn file_description_of(path_w: &[u16]) -> Option<String> {
 }
 
 /// Friendly name for an exe path, cached. `None` when unknown/failed (cached too).
-fn friendly_name_for_path(path: &str) -> Option<String> {
+///
+/// Public for the Startup page (2.6a): startup entries carry exe paths, and TM shows the
+/// FileDescription there too. Same cache as the per-tick friendly-name path.
+pub fn friendly_name_for_path(path: &str) -> Option<String> {
     let key = path.to_lowercase();
     if let Some(hit) = friendly_cache().lock().ok()?.get(&key) {
         return hit.clone();

@@ -7,7 +7,9 @@
 pub mod windows;
 
 #[cfg(windows)]
-pub use windows::{sample_system, session_of_pid, snapshot_processes, visible_pids};
+pub use windows::{
+    friendly_name_for_path, sample_system, session_of_pid, snapshot_processes, visible_pids,
+};
 
 #[cfg(windows)]
 pub mod services;

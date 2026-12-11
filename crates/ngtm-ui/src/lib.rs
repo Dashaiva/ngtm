@@ -13,6 +13,7 @@ pub mod icons;
 pub mod performance;
 pub mod processes;
 pub mod run_dialog;
+pub mod startup;
 pub mod tokens;
 pub mod widgets;
 
