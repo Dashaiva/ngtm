@@ -189,6 +189,19 @@ fn content_w(col_w: &[f32; 4]) -> f32 {
     col_w.iter().sum::<f32>() + LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 4.0
 }
 
+/// Mem-column formatting (owner request 2026-12-11: "go to 0.1 level since showing 0 doesn't
+/// say much"). Below 10 MiB a value gets one decimal so a process using 0.3 MiB reads "0.3M"
+/// instead of rounding to "0M"; at/above 10 MiB it stays whole so large working sets (e.g.
+/// "19088M") don't carry a meaningless fraction. Shared by the row renderer and [`col_content`]
+/// so the auto-fit width measures exactly what gets painted.
+fn fmt_mem(mib: f64) -> String {
+    if mib < 10.0 {
+        format!("{:.1}M", mib)
+    } else {
+        format!("{:.0}M", mib)
+    }
+}
+
 /// The text a data row renders in column `idx`, the font size it uses, and any left indent
 /// (Name column, app-member rows). Kept in lockstep with [`ProcessesView::proc_row`] so the
 /// double-click auto-fit measures exactly what gets painted.
@@ -209,7 +222,7 @@ fn col_content(row: &Row, idx: usize) -> (String, f32, f32) {
         }
         1 => (row.pid.to_string(), tokens::type_scale::SECONDARY, 0.0),
         2 => (format!("{:.1}%", row.cpu), tokens::type_scale::SECONDARY, 0.0),
-        _ => (format!("{:.0}M", row.mem_mib), tokens::type_scale::SECONDARY, 0.0),
+        _ => (fmt_mem(row.mem_mib), tokens::type_scale::SECONDARY, 0.0),
     }
 }
 
@@ -992,7 +1005,7 @@ impl ProcessesView {
                 .text_right()
                 .text_size(px(tokens::type_scale::SECONDARY))
                 .text_color(rgb(theme.text))
-                .child(format!("{:.0}M", row.mem_mib)),
+                .child(fmt_mem(row.mem_mib)),
         );
         inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
         inner = inner.child(div().w(px(RIGHT_PAD)).flex_shrink_0());
@@ -1873,6 +1886,44 @@ mod column_tests {
             (max_y - expected).abs() < 2.0,
             "scroll extent wrong: max_y={max_y}, expected {expected}"
         );
+    }
+}
+
+/// Mem formatting (owner request 2026-12-11: "go to 0.1 level since showing 0 doesn't say
+/// much"): one decimal below 10 MiB, whole numbers at/above; and the auto-fit measure
+/// ([`col_content`]) must render the exact same string as the row.
+#[cfg(test)]
+mod fmt_mem_tests {
+    use super::*;
+
+    #[test]
+    fn small_values_get_one_decimal_large_stay_whole() {
+        assert_eq!(fmt_mem(0.0), "0.0M");
+        assert_eq!(fmt_mem(0.3), "0.3M", "the fix: 0.3 MiB must not round to 0M");
+        assert_eq!(fmt_mem(0.96), "1.0M");
+        assert_eq!(fmt_mem(2.4), "2.4M");
+        assert_eq!(fmt_mem(9.94), "9.9M");
+        assert_eq!(fmt_mem(10.0), "10M", "threshold is inclusive of whole");
+        assert_eq!(fmt_mem(23.0), "23M");
+        assert_eq!(fmt_mem(19088.4), "19088M", "large working sets stay clean");
+    }
+
+    #[test]
+    fn col_content_mem_matches_render_format() {
+        // col_content drives the auto-fit width; it must paint the same text as the row.
+        let row = Row {
+            kind: RowKind::Proc,
+            pid: 1,
+            depth: 0,
+            name: "x.exe".to_string(),
+            friendly: None,
+            cpu: 0.0,
+            mem_mib: 0.34,
+            count: 0,
+        };
+        let (text, _, _) = col_content(&row, 3);
+        assert_eq!(text, fmt_mem(0.34), "auto-fit must measure the rendered string");
+        assert_eq!(text, "0.3M");
     }
 }
 
