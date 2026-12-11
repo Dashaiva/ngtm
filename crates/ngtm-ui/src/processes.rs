@@ -95,6 +95,11 @@ pub struct ProcessesView {
     col_drag: Option<ColDrag>,
     /// Expanded app groups (root pids). Collapsed by default, like Task Manager.
     expanded: HashSet<u32>,
+    /// Section-level collapse (owner request 2026-12-11): clicking a section header hides its
+    /// rows (headers stay). Expanded by default. Ignored while a search query is active, so a
+    /// search never hides matches inside a collapsed section.
+    collapsed_apps: bool,
+    collapsed_bg: bool,
 }
 
 /// Sortable columns of the process list (design-language.md §5).
@@ -221,6 +226,8 @@ impl ProcessesView {
             col_w: [0.0, 64.0, 64.0, 80.0],
             col_drag: None,
             expanded: HashSet::new(),
+            collapsed_apps: false,
+            collapsed_bg: false,
         }
     }
 
@@ -413,6 +420,15 @@ impl ProcessesView {
                     i += 1;
                 }
                 RowKind::AppRoot => {
+                    // Section collapsed while browsing (no query): hide the root and every
+                    // member, then continue past the whole block.
+                    if q_empty && self.collapsed_apps {
+                        i += 1;
+                        while i < self.rows.len() && self.rows[i].kind == RowKind::AppMember {
+                            i += 1;
+                        }
+                        continue;
+                    }
                     // Lookahead: does any member match?
                     let mut j = i + 1;
                     let mut member_match = false;
@@ -441,7 +457,8 @@ impl ProcessesView {
                     i += 1; // handled under its root
                 }
                 RowKind::Proc => {
-                    if m(row) {
+                    // Background section collapsed while browsing: hide the row.
+                    if !(q_empty && self.collapsed_bg) && m(row) {
                         out.push(row);
                     }
                     i += 1;
@@ -451,8 +468,27 @@ impl ProcessesView {
         out
     }
 
-    fn group_header(&self, label: &str, count: usize) -> gpui::Div {
+    /// Section header ("Apps" / "Background processes"). Clicking it collapses/expands the
+    /// whole section (owner request 2026-12-11); the caret mirrors the row-caret glyphs
+    /// (▸ collapsed / ▾ expanded) and the caret zone aligns with the row caret column.
+    fn group_header(
+        &self,
+        kind: RowKind,
+        count: usize,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::Div {
         let t = self.theme;
+        let collapsed = match kind {
+            RowKind::AppsHeader => self.collapsed_apps,
+            RowKind::BackgroundHeader => self.collapsed_bg,
+            _ => false,
+        };
+        let label = match kind {
+            RowKind::AppsHeader => "Apps",
+            RowKind::BackgroundHeader => "Background processes",
+            _ => "",
+        };
+        let glyph = if collapsed { "\u{25B8}" } else { "\u{25BE}" };
         div()
             .w_full()
             .h(px(tokens::density::COMPACT))
@@ -463,7 +499,27 @@ impl ProcessesView {
             .bg(rgb(t.sheet))
             .text_size(px(tokens::type_scale::SECONDARY))
             .text_color(rgb(t.text_secondary))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(t.wash)))
+            .child(
+                div()
+                    .w(px(CARET_W))
+                    .flex_shrink_0()
+                    .text_size(px(tokens::type_scale::CAPTION))
+                    .child(glyph),
+            )
             .child(format!("{label} ({count})"))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    match kind {
+                        RowKind::AppsHeader => this.collapsed_apps = !this.collapsed_apps,
+                        RowKind::BackgroundHeader => this.collapsed_bg = !this.collapsed_bg,
+                        _ => {}
+                    }
+                    cx.notify();
+                }),
+            )
     }
 
     /// Widest column `idx` may grow to: the viewport minus fixed chrome (pads, caret zone,
@@ -994,10 +1050,11 @@ impl Render for ProcessesView {
         for row in &vis[start..end] {
             match row.kind {
                 RowKind::AppsHeader => {
-                    list = list.child(self.group_header("Apps", row.count));
+                    list = list.child(self.group_header(RowKind::AppsHeader, row.count, cx));
                 }
                 RowKind::BackgroundHeader => {
-                    list = list.child(self.group_header("Background processes", row.count));
+                    list = list
+                        .child(self.group_header(RowKind::BackgroundHeader, row.count, cx));
                 }
                 _ => {
                     list = list.child(self.proc_row(row, cx));
@@ -1058,7 +1115,10 @@ impl Render for ProcessesView {
                 .rounded(px(tokens::radii::R8))
                 .cursor_pointer()
                 .text_size(px(tokens::type_scale::BODY))
-                .text_color(rgb(if is_active { theme.accent } else { theme.text_secondary }));
+                .text_color(rgb(if is_active { theme.accent } else { theme.text_secondary }))
+                // The label is a child element — without it the item renders as an empty pill
+                // (owner screenshot 2026-12-11: sidebar text missing).
+                .child(label.to_string());
             if is_active {
                 item = item.bg(rgb(theme.accent_wash));
             } else {
@@ -1690,6 +1750,74 @@ mod grouping_tests {
         win.simulate_mouse_down(point(px(CARET_X), px(ROOT_Y)), MouseButton::Left);
         assert!(!win.read(|v, _| v.expanded.contains(&100)), "caret re-click did not collapse");
         assert_eq!(vis_kinds(&win).len(), 4, "collapsed display wrong");
+    }
+
+    /// Section-header collapse (owner request 2026-12-11): clicking "Apps" or "Background
+    /// processes" hides that section's rows (headers stay); a search query overrides it so
+    /// matches are never hidden inside a collapsed section.
+    #[test]
+    fn section_headers_collapse_and_expand() {
+        let (_app, mut win) = open_view();
+        // One app group (shell + member) and one background proc, so both sections have rows.
+        win.update(|v, _, cx| {
+            v.apply_frame(synthetic_frame(vec![
+                sproc(100, 1, "shell.exe", true),
+                sproc(101, 100, "helper.exe", false),
+                sproc(200, 1, "bg-service.exe", false),
+            ]));
+            cx.notify();
+        });
+        // Layout (list top 73): Apps hdr [73,99] · shell root [99,131] · Bg hdr [131,157] ·
+        // bg proc [157,189].
+        const APPS_HDR_Y: f32 = 86.0;
+        const BG_HDR_Y: f32 = 144.0;
+
+        // Baseline: both headers + root + background proc.
+        assert_eq!(
+            vis_kinds(&win),
+            vec![
+                RowKind::AppsHeader,
+                RowKind::AppRoot,
+                RowKind::BackgroundHeader,
+                RowKind::Proc
+            ],
+            "baseline display wrong"
+        );
+
+        // Collapse Apps: root hidden, both headers stay.
+        win.simulate_mouse_down(point(px(400.0), px(APPS_HDR_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.collapsed_apps), "Apps header click did not collapse");
+        assert_eq!(
+            vis_kinds(&win),
+            vec![RowKind::AppsHeader, RowKind::BackgroundHeader, RowKind::Proc],
+            "collapsed Apps should hide the root, keep headers + background"
+        );
+
+        // Expand Apps again.
+        win.simulate_mouse_down(point(px(400.0), px(APPS_HDR_Y)), MouseButton::Left);
+        assert!(!win.read(|v, _| v.collapsed_apps), "Apps re-click did not expand");
+        assert_eq!(vis_kinds(&win).len(), 4, "expanded Apps display wrong");
+
+        // Collapse Background: proc hidden, rows + headers stay.
+        win.simulate_mouse_down(point(px(400.0), px(BG_HDR_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.collapsed_bg), "Bg header click did not collapse");
+        assert_eq!(
+            vis_kinds(&win),
+            vec![RowKind::AppsHeader, RowKind::AppRoot, RowKind::BackgroundHeader],
+            "collapsed Background should hide the proc, keep headers + apps"
+        );
+
+        // A search query overrides the collapse: the matching bg proc reappears even though
+        // the Background section is still collapsed.
+        win.update(|v, _, cx| {
+            v.query = "bg-service".to_string();
+            cx.notify();
+        });
+        assert!(win.read(|v, _| v.collapsed_bg), "collapse state should persist under query");
+        assert!(
+            vis_kinds(&win).contains(&RowKind::Proc),
+            "query must override section collapse so matches are visible"
+        );
     }
 
     #[test]
