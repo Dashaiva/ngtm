@@ -194,7 +194,16 @@ service name → on-demand UAC → Disk column. Then Phase 3 (3.1 themes, …) u
   900w). Suite 214/0/7. — lead
 - ⬜ **3.2** Keyboard-first + remappable shortcuts; layout editor (hide toolbar buttons). — lead/worker
 - ⬜ **3.3** Installer + Scoop bucket + portable exe + signed updates (mirror Arke model). — worker
-- ⬜ **3.4** Benchmarks vs TM / Process Explorer; ARM64 build; crash-isolation review. — lead
+- 🟡 **3.4** Benchmarks vs TM / Process Explorer; ARM64 build; crash-isolation review. — lead.
+  **Benchmark round 1 DONE (2026-12-11 20:23 UTC):** 5-round cold-start protocol (alternating
+  launch order, kill-verified, new-pid guards; footprint/WS/private bytes + idle/startup CPU +
+  threads/handles; medians of 5, identical counters for both apps). **NGTM footprint 23.0 MB vs
+  TM 71.7 MB (3.1x smaller — the <=40 MB internal target is MET on footprint), window-ready
+  0.21 s vs 0.38 s, idle CPU 0.09% vs 0.17% of machine, tick p50 2.76 / p99 3.24 ms
+  (`--bench 200`).** Process Explorer not installed → scripted Windows counters (identical
+  treatment both apps). Remaining: grouping-parity decision (TM folds child processes into app
+  groups), ARM64, crash-isolation. Log: `.git\bench_results.txt` (invalid run 1 kept as `.run1`).
+  Full table reported to owner 20:25 UTC.
 
 ## Phase 4 — Later (deferred)
 
@@ -222,8 +231,10 @@ Processes tabs had no scrollbars; fixed the missing bar AND the dead wheel-scrol
 **Owner visual pass CLOSED 2026-12-11 ("Looks good").** Owner directive (15:48 UTC): **"Keep going
 until you're ready to start 3.4"** — working the Phase 2c polish queue (Details live-refresh ✅
 `2662f23` → Services context menu → svchost service name → on-demand UAC → Disk column), then
-3.1 themes, stopping at 3.4's starting line to report (3.4 needs owner input: benchmark
-methodology, TM baseline confirmation, Process Explorer availability). Owner feedback round
+3.1 themes, stopping at 3.4's starting line to report. **Update 2026-12-11 evening:** owner
+engaged on methodology ("do it" 20:02 UTC), benchmark round 1 ran to completion 20:23 UTC and
+was reported — gates cleared (methodology agreed, TM baseline re-measured same-method, ProcExp
+N/A → scripted counters). See the 3.4 board line + HANDOFF. Owner feedback round
 (16:18 UTC) landed as `03f28f4` (Disk "MB/s" unit, generic icon for icon-less rows, no DOS
 window on launch — direct-exe schtasks pattern); live instance pid 15308 on `03f28f4`.
 

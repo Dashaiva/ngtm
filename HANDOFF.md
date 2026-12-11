@@ -2,6 +2,25 @@
 
 ## Current state (2026-12-11)
 
+- **3.4 benchmark round 1 (owner engaged 20:02 UTC "do it"; run complete 20:23 UTC) DONE —
+  methodology agreed, measured, reported.** Protocol: 5 cold-start rounds, alternating launch
+  order, kill-verified before each launch; metrics = window-ready time, footprint
+  (`Working Set - Private` — TM's own column metric) + WS + private bytes at t+5/15/60 s, idle
+  CPU (delta processor-time over t+15..60), startup CPU burst (0..15 s), threads/handles;
+  medians of 5, identical counters for both apps. **Results: NGTM footprint 23.0 MB vs TM
+  71.7 MB (3.1x smaller — the <=40 MB internal target is MET on footprint; WS 71.6 vs 163.5);
+  window-ready 0.21 s vs 0.38 s; idle CPU 0.09% vs 0.17% of machine; startup CPU 0.27% vs
+  0.77%. Honest deltas: NGTM private commit 138.7 vs 123.4 MB (+12%), threads 67 vs 48 (gpui
+  runtime); handles ~696 vs ~1131.** Tick bench (`--bench 200`, 206 procs): **p50 2.76 ms /
+  p99 3.24 ms** — sub-5 ms owner bar met, p50 meets the <=3 ms internal target (prior release
+  bench was ~3.4/~3.9). Run 1 was INVALID: TM resisted Stop-Process/taskkill on this build
+  (Access Denied), so "cold" launches re-focused the warm instance (see Gotchas). Log:
+  `.git\bench_results.txt` (run 1 kept as `.run1`). Delivered instances relaunched at the end:
+  NGTM pid 2104 (schtasks, responding); TM pid 19148 was up at 14:23 machine time, closed
+  since (owner likely closed it). Process-count mystery closed: the machine really has ~214
+  processes (Get-Process agrees with NGTM; TM's screenshot view was partial). Next 3.4
+  candidates awaiting owner steer: grouping parity, further reduction, ARM64, crash-isolation.
+
 - **Nav-rail round (16:48 UTC owner ask + TM screenshot, refined 17:11 UTC owner feedback) LANDED
   (`7a6bd34` + `b75666e`):** collapsible left nav rail. The top bar spans the FULL WIDTH above
   the rail; the hamburger toggle leads it at the TOP-LEFT corner and no longer shifts when the
@@ -292,17 +311,18 @@
 
 ## Next task (exact, in order)
 
-1. **REPORT to the owner — nav-rail feedback round landed; 3.4 still gated on owner input.**
-   The 16:48 UTC collapsible-rail ask shipped as `7a6bd34`; the 17:11 UTC owner feedback
-   ("button placement needs to move … NGTM still visible") shipped as `b75666e`: the top bar now
-   spans the full width above the rail, the hamburger toggle sits at the top-left corner (fixed
-   x=26, no longer shifts on collapse), and the NGTM wordmark moved into the top bar beside the
-   toggle so the brand stays visible in both rail states. Suite 214/0/7, zero warnings; live
-   instance pid 1780 on this build. The owner should do a quick visual pass (toggle at the
-   top-left, NGTM visible in both rail states, collapse/expand, persistence). 3.4 (benchmarks
-   vs TM / Process Explorer, ARM64 build, crash-isolation review) still needs owner input
-   before starting: benchmark methodology, TM baseline confirmation (94.8 MB / 0.3% CPU),
-   Process Explorer availability. WAIT — do not start 3.4 unilaterally.
+1. **3.4 benchmark round 1 REPORTED (20:25 UTC) — gates cleared, results in hand.** Owner
+   engaged on methodology ("do it" 20:02 UTC), the 5-round cold-start benchmark executed and
+   the medians table + verdict reported. Gates: methodology ✅ agreed protocol; TM baseline ✅
+   re-measured same-method (footprint ~71.7 MB / idle 0.15-0.22% machine — supersedes the
+   94.8 MB / 0.3% figure, a different-session TM-UI reading); Process Explorer ✅ N/A (not
+   installed — scripted Windows counters, identical treatment both apps). Headline: NGTM
+   footprint 23.0 MB vs TM 71.7 MB (3.1x — the <=40 MB internal target is MET on the footprint
+   metric), window 0.21 s vs 0.38 s, idle CPU 0.09% vs 0.17% machine, tick p50 2.76 / p99
+   3.24 ms (sub-5 ms bar met). **Awaiting owner steer on the next 3.4 chunk:** grouping parity
+   (TM folds child processes into app groups — explains NGTM's 153-vs-69 background look),
+   further footprint/idle-CPU work, ARM64 build, crash-isolation review. Owner visual state:
+   nav toggle approved ("looks great", 20:02 UTC); delivered instance pid 2104.
 2. **Owner visual pass on `03f28f4` — DONE (16:18 UTC round):** theme switches + density
    confirmed good; the three fixes (Disk "MB/s", generic icon, no DOS window) shipped and the
    owner moved on to the nav-rail ask. Current visual ask: the nav rail (collapse/expand,
@@ -393,4 +413,15 @@
   `mem::forget` on a Copy raw-pointer HANDLE warns no-op — just don't CloseHandle.
 - **GPUI version churn** (Phase 2): `gpui` 0.3.0 just landed; Arke pins a weekly Zed snapshot
   (`gpui-pre` 0.3.14) + patched Windows crates. Pin exact; vendor patches only if a Windows gap forces.
+- **Taskmgr resists `Stop-Process`/`taskkill /F` on this build (Access Denied — even for a TM
+  the same shell just launched: medium integrity, same user, same session).** What works: WMI
+  `Get-CimInstance Win32_Process -Filter "ProcessId=N" | Invoke-CimMethod -MethodName Terminate`
+  (rc=0, verified). NGTM kills fine via Stop-Process. Automation lesson: **single-instance apps
+  silently invalidate cold-start measurements** — launching TM/NGTM while one runs just
+  re-focuses the old window (same pid, stale CPU); always kill-verify (process actually gone)
+  and assert the measured pid is NEW before trusting the numbers.
+- **`ngtm.exe` is a `windows`-subsystem exe: CLI output from exec sessions needs
+  `Start-Process -FilePath ... -ArgumentList '--bench','200' -RedirectStandardOutput file
+  -NoNewWindow -Wait`** — a bare `& .\ngtm.exe --list` captures nothing (no console to attach
+  to). `--bench [n]` prints tick p50/p99; `--list` prints the process table.
 - Keep this file, VISION.md, PLAN.md, docs/ current at the end of every task. Commit before reporting.
