@@ -4586,3 +4586,243 @@ mod users_page_tests {
         win.draw();
     }
 }
+
+/// Chunk 2.9: render-level tests for the tabular column machinery. Synthetic rows only —
+/// never machine-dependent data. What they prove: each tab renders with the new header/row
+/// layout without panicking (default + tiny window), the flexible column derives from the
+/// viewport on the first frame, the sort toggle reorders the displayed rows (up -> down ->
+/// default), and the drag-catcher applies a column drag to the ACTIVE page's widths.
+#[cfg(test)]
+mod tab_column_tests {
+    use super::test_harness::{open_view, WIN_W};
+    use super::*;
+
+    /// The list viewport the tests compute against: window minus sidebar minus v-scrollbar.
+    fn viewport() -> f32 {
+        WIN_W - widgets::SIDEBAR_W - SB_W
+    }
+
+    fn synthetic_startup() -> Vec<StartupRow> {
+        vec![
+            StartupRow {
+                name: "Zedo".to_string(),
+                command: r"C:\z\zedo.exe".to_string(),
+                status: "Enabled",
+                disabled: false,
+                exe_path: None,
+            },
+            StartupRow {
+                name: "acrobat".to_string(),
+                command: r"C:\a\acrobat.exe".to_string(),
+                status: "Disabled",
+                disabled: true,
+                exe_path: None,
+            },
+        ]
+    }
+
+    fn synthetic_services() -> Vec<services_page::ServiceRow> {
+        vec![
+            services_page::ServiceRow {
+                name: "EventLog".to_string(),
+                display_name: "Zedo Service".to_string(),
+                state_label: "Running",
+                start_type_label: "Automatic",
+                process_id: 100,
+                stoppable: true,
+                startable: false,
+                restartable: true,
+                disabled: false,
+            },
+            services_page::ServiceRow {
+                name: "SpSS".to_string(),
+                display_name: "Adobe Service".to_string(),
+                state_label: "Stopped",
+                start_type_label: "Manual",
+                process_id: 0,
+                stoppable: false,
+                startable: true,
+                restartable: false,
+                disabled: false,
+            },
+        ]
+    }
+
+    fn synthetic_users() -> Vec<UserRow> {
+        vec![
+            UserRow {
+                user: "zedo".to_string(),
+                session: "Console".to_string(),
+                state_label: "Active",
+                state_bright: true,
+                proc_count: 12,
+                cpu: 3.5,
+                mem_mib: 1024.0,
+            },
+            UserRow {
+                user: "Ada".to_string(),
+                session: "RDP-Tcp#0".to_string(),
+                state_label: "Disconnected",
+                state_bright: false,
+                proc_count: 3,
+                cpu: 0.1,
+                mem_mib: 512.0,
+            },
+        ]
+    }
+
+    #[test]
+    fn startup_tab_renders_refits_and_sorts() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Startup".to_string();
+            let rows = synthetic_startup();
+            v.startup_natural = rows.clone();
+            v.startup = Some(rows);
+            cx.notify();
+        });
+        win.draw();
+        // First frame: the flex column (Command) derives from the viewport.
+        let (flex_w, last_vp) = win.read(|v, _| (v.startup_cols.w[2], v.startup_cols.last_viewport));
+        assert!(flex_w > 0.0, "flex column refits on the first frame");
+        assert!((last_vp - viewport()).abs() < 0.5, "viewport tracked: {last_vp}");
+        // Sort cycle through the view's toggle (the header click path): asc -> desc -> default.
+        win.update(|v, _, cx| {
+            v.toggle_startup_sort(startup_page::SortCol::Name);
+            cx.notify();
+        });
+        let first = win.read(|v, _| v.startup.as_ref().unwrap()[0].name.clone());
+        assert_eq!(first, "acrobat", "ascending, case-insensitive");
+        win.update(|v, _, cx| {
+            v.toggle_startup_sort(startup_page::SortCol::Name);
+            cx.notify();
+        });
+        let first = win.read(|v, _| v.startup.as_ref().unwrap()[0].name.clone());
+        assert_eq!(first, "Zedo", "descending flips");
+        win.update(|v, _, cx| {
+            v.toggle_startup_sort(startup_page::SortCol::Name);
+            cx.notify();
+        });
+        let first = win.read(|v, _| v.startup.as_ref().unwrap()[0].name.clone());
+        assert_eq!(first, "Zedo", "default restores the natural (source) order");
+        win.draw();
+        // Tiny window: refit + overflow paths must not panic.
+        win.simulate_resize(gpui::size(px(150.0), px(120.0)));
+        win.draw();
+    }
+
+    #[test]
+    fn services_tab_renders_and_sorts() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Services".to_string();
+            let rows = synthetic_services();
+            v.services_natural = rows.clone();
+            v.services = Some(rows);
+            cx.notify();
+        });
+        win.draw();
+        let (name_w, last_vp) = win.read(|v, _| (v.services_cols.w[0], v.services_cols.last_viewport));
+        assert!(name_w > 0.0, "Name (flex) refits on the first frame");
+        assert!((last_vp - viewport()).abs() < 0.5);
+        // Sort by display name: asc -> Adobe first; desc -> Zedo first.
+        win.update(|v, _, cx| {
+            v.toggle_services_sort(services_page::SortCol::Name);
+            cx.notify();
+        });
+        let first = win.read(|v, _| v.services.as_ref().unwrap()[0].display_name.clone());
+        assert_eq!(first, "Adobe Service");
+        win.update(|v, _, cx| {
+            v.toggle_services_sort(services_page::SortCol::Name);
+            cx.notify();
+        });
+        let first = win.read(|v, _| v.services.as_ref().unwrap()[0].display_name.clone());
+        assert_eq!(first, "Zedo Service");
+        win.draw();
+        win.simulate_resize(gpui::size(px(150.0), px(120.0)));
+        win.draw();
+    }
+
+    #[test]
+    fn users_tab_renders_and_sorts() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Users".to_string();
+            let rows = synthetic_users();
+            v.users_natural = rows.clone();
+            v.users = Some(rows);
+            cx.notify();
+        });
+        win.draw();
+        let (user_w, last_vp) = win.read(|v, _| (v.users_cols.w[0], v.users_cols.last_viewport));
+        assert!(user_w > 0.0, "User (flex) refits on the first frame");
+        assert!((last_vp - viewport()).abs() < 0.5);
+        // Text column: asc -> Ada first. Numeric column: asc -> fewest processes first.
+        win.update(|v, _, cx| {
+            v.toggle_users_sort(users_page::SortCol::User);
+            cx.notify();
+        });
+        let first = win.read(|v, _| v.users.as_ref().unwrap()[0].user.clone());
+        assert_eq!(first, "Ada");
+        win.update(|v, _, cx| {
+            v.toggle_users_sort(users_page::SortCol::Procs);
+            cx.notify();
+        });
+        let first = win.read(|v, _| v.users.as_ref().unwrap()[0].proc_count);
+        assert_eq!(first, 3, "numeric ascending: 3 < 12");
+        win.draw();
+        win.simulate_resize(gpui::size(px(150.0), px(120.0)));
+        win.draw();
+    }
+
+    /// The drag catcher applies a column drag to the ACTIVE page's widths: arm the drag
+    /// directly (header geometry is headless-unreliable), move the pointer anywhere (the
+    /// catcher's hitbox is hovered window-wide), release.
+    #[test]
+    fn catcher_applies_column_drags_per_active_page() {
+        let (_app, mut win) = open_view();
+        // Startup: resize the Command column (handle 2) +100px.
+        win.update(|v, _, cx| {
+            v.active_page = "Startup".to_string();
+            v.col_drag = Some(ColDrag { handle: 2, start_x: 300.0, start_w: 200.0 });
+            cx.notify();
+        });
+        win.draw();
+        win.simulate_mouse_move(point(px(400.0), px(300.0)));
+        win.simulate_mouse_up(point(px(400.0), px(300.0)), MouseButton::Left);
+        let w = win.read(|v, _| v.startup_cols.w[2]);
+        assert!((w - 300.0).abs() < 0.5, "startup col drag: {w} (expected 300)");
+        assert!(win.read(|v, _| v.col_drag.is_none()), "mouse-up clears the drag");
+
+        // Services: resize Name (handle 0) +50px.
+        win.update(|v, _, cx| {
+            v.active_page = "Services".to_string();
+            v.col_drag = Some(ColDrag { handle: 0, start_x: 300.0, start_w: 200.0 });
+            cx.notify();
+        });
+        win.draw();
+        win.simulate_mouse_move(point(px(350.0), px(300.0)));
+        win.simulate_mouse_up(point(px(350.0), px(300.0)), MouseButton::Left);
+        let w = win.read(|v, _| v.services_cols.w[0]);
+        assert!((w - 250.0).abs() < 0.5, "services col drag: {w} (expected 250)");
+
+        // Users: resize User (handle 0) far past the viewport max -> clamped, never panics.
+        let max_user = win.read(|v, _| {
+            v.users_cols
+                .max_col_w(0, users_page::chrome(), viewport())
+        });
+        win.update(|v, _, cx| {
+            v.active_page = "Users".to_string();
+            v.col_drag = Some(ColDrag { handle: 0, start_x: 300.0, start_w: 200.0 });
+            cx.notify();
+        });
+        win.draw();
+        win.simulate_mouse_move(point(px(890.0), px(300.0)));
+        win.simulate_mouse_up(point(px(890.0), px(300.0)), MouseButton::Left);
+        let w = win.read(|v, _| v.users_cols.w[0]);
+        assert!(
+            (w - max_user).abs() < 0.5 && w >= users_page::MIN_USER,
+            "users col drag clamped to max: {w} (expected {max_user})"
+        );
+    }
+}
