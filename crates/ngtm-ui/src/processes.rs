@@ -35,12 +35,24 @@ struct Row {
     pid: u32,
     /// 0 for roots/headers; ≥1 for app members (relative to the root).
     depth: usize,
+    /// Raw exe name (identity; also what pid-level actions target).
     name: String,
+    /// Human-friendly display name (exe FileDescription) when known — shown instead of
+    /// `name` (TM-style). Search and sort match/display on [`Row::display`].
+    friendly: Option<String>,
     /// AppRoot rows carry the **aggregated** CPU/Mem of the whole group.
     cpu: f64,
     mem_mib: f64,
     /// AppRoot: group size (root included). Group headers: block count.
     count: usize,
+}
+
+impl Row {
+    /// Name to show the user: friendly display name when known, else the raw exe name.
+    #[inline]
+    fn display(&self) -> &str {
+        self.friendly.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -270,6 +282,7 @@ impl ProcessesView {
             pid: 0,
             depth: 0,
             name: String::new(),
+            friendly: None,
             cpu: 0.0,
             mem_mib: 0.0,
             count: g.apps.len(),
@@ -284,6 +297,7 @@ impl ProcessesView {
                 pid: root.pid,
                 depth: 0,
                 name: root.name.clone(),
+                friendly: root.friendly_name.clone(),
                 cpu: agg_cpu,
                 mem_mib: agg_mem,
                 count: group.members.len(),
@@ -297,6 +311,7 @@ impl ProcessesView {
                     pid: m.proc.pid,
                     depth: m.depth,
                     name: m.proc.name.clone(),
+                    friendly: m.proc.friendly_name.clone(),
                     cpu: cpu_map[&m.proc.pid],
                     mem_mib: m.proc.mem_mib(),
                     count: 0,
@@ -308,6 +323,7 @@ impl ProcessesView {
             pid: 0,
             depth: 0,
             name: String::new(),
+            friendly: None,
             cpu: 0.0,
             mem_mib: 0.0,
             count: g.background.len(),
@@ -318,6 +334,7 @@ impl ProcessesView {
                 pid: p.pid,
                 depth: 0,
                 name: p.name.clone(),
+                friendly: p.friendly_name.clone(),
                 cpu: cpu_map[&p.pid],
                 mem_mib: p.mem_mib(),
                 count: 0,
@@ -416,7 +433,10 @@ impl ProcessesView {
         let q_empty = self.query.is_empty();
         let q = self.query.to_lowercase();
         let m = |r: &Row| {
-            q_empty || r.name.to_lowercase().contains(&q) || r.pid.to_string().contains(&q)
+            q_empty
+                || r.name.to_lowercase().contains(&q)
+                || r.friendly.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                || r.pid.to_string().contains(&q)
         };
         let mut out: Vec<&Row> = Vec::with_capacity(self.rows.len());
         let mut i = 0;
@@ -800,9 +820,9 @@ impl ProcessesView {
             name_cell = name_cell.pl(px(indent_extra));
         }
         let label = if row.count > 1 {
-            format!("{} ({})", row.name, row.count)
+            format!("{} ({})", row.display(), row.count)
         } else {
-            row.name.clone()
+            row.display().to_string()
         };
         inner = inner.child(name_cell.child(label));
         inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
@@ -846,7 +866,7 @@ impl ProcessesView {
             cx.notify();
         }));
         // Right-click: select + open the context menu at the cursor (TM behavior).
-        let row_name = row.name.clone();
+        let row_name = row.display().to_string();
         outer = outer.on_mouse_down(MouseButton::Right, cx.listener(
             move |this, event: &MouseDownEvent, _, cx| {
                 this.selected = Some(pid);
@@ -1331,7 +1351,7 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
 type SortKey = (String, u32, f64, f64);
 
 fn row_key(r: &Row) -> SortKey {
-    (r.name.to_lowercase(), r.pid, r.cpu, r.mem_mib)
+    (r.display().to_lowercase(), r.pid, r.cpu, r.mem_mib)
 }
 
 fn cmp_keys(a: &SortKey, b: &SortKey, col: SortColumn) -> std::cmp::Ordering {
@@ -1447,6 +1467,20 @@ mod test_harness {
             visible,
             working_set: 100 * 1024 * 1024,
             ..Default::default()
+        }
+    }
+
+    /// Fixture row with a friendly display name (TM-style "Google Chrome" label).
+    pub fn sproc_friendly(
+        pid: u32,
+        ppid: u32,
+        name: &str,
+        friendly: &str,
+        visible: bool,
+    ) -> ProcCounters {
+        ProcCounters {
+            friendly_name: Some(friendly.to_string()),
+            ..sproc(pid, ppid, name, visible)
         }
     }
 
@@ -1704,7 +1738,7 @@ mod column_tests {
 /// synthetic frames — no dependence on what happens to be running.
 #[cfg(test)]
 mod grouping_tests {
-    use super::test_harness::{open_view, sproc, synthetic_frame};
+    use super::test_harness::{open_view, sproc, sproc_friendly, synthetic_frame};
     use super::*;
 
     // Geometry: list top = 73 (top bar 48 + header 24 + line 1). Apps header (COMPACT 26)
@@ -1883,6 +1917,52 @@ mod grouping_tests {
         });
         assert_eq!(names, vec!["helper.exe".to_string()]);
     }
+
+    #[test]
+    fn friendly_names_display_and_search() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.apply_frame(synthetic_frame(vec![
+                sproc_friendly(100, 1, "browser.exe", "My Browser", true),
+                sproc(101, 100, "helper.exe", false),
+            ]));
+            cx.notify();
+        });
+        // Row labels show the friendly name, not the raw exe name (TM-style).
+        let labels: Vec<String> = win.read(|v, _| {
+            v.display_rows()
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect()
+        });
+        assert!(
+            labels.iter().any(|l| l == "My Browser"),
+            "app root must show the friendly name: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|l| l == "browser.exe"),
+            "raw exe name must not be shown when a friendly name exists: {labels:?}"
+        );
+
+        // Search matches the friendly name...
+        win.update(|v, _, cx| {
+            v.query = "my browser".to_string();
+            cx.notify();
+        });
+        assert!(
+            win.read(|v, _| v.display_rows().iter().any(|r| r.pid == 100)),
+            "friendly-name search must match the row"
+        );
+        // ...and still matches the raw exe name.
+        win.update(|v, _, cx| {
+            v.query = "browser.exe".to_string();
+            cx.notify();
+        });
+        assert!(
+            win.read(|v, _| v.display_rows().iter().any(|r| r.pid == 100)),
+            "raw-name search must still match the row"
+        );
+    }
 }
 
 /// Pure-data sort tests (no window): group-aware re-ordering keeps member subtrees intact.
@@ -1896,10 +1976,19 @@ mod sort_tests {
             pid,
             depth: if kind == RowKind::AppMember { 1 } else { 0 },
             name: name.to_string(),
+            friendly: None,
             cpu,
             mem_mib: 0.0,
             count: 0,
         }
+    }
+
+    #[test]
+    fn row_display_prefers_friendly_name() {
+        let mut r = row(RowKind::Proc, 1, "chrome.exe", 0.0);
+        assert_eq!(r.display(), "chrome.exe", "no friendly name -> raw exe name");
+        r.friendly = Some("Google Chrome".to_string());
+        assert_eq!(r.display(), "Google Chrome", "friendly name wins when present");
     }
 
     #[test]

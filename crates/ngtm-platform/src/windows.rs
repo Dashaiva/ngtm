@@ -14,12 +14,16 @@
 //! the tick (docs/risks.md R6).
 
 use ngtm_core::{ProcCounters, SystemCounters};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -33,7 +37,7 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::Win32::System::Threading::{
     GetProcessIoCounters, GetProcessTimes, GetSystemTimes, OpenProcess, IO_COUNTERS,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
 /// True when a returned handle is unusable (null or the invalid sentinel).
@@ -228,6 +232,7 @@ fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
                 pid,
                 ppid,
                 name,
+                friendly_name: None, // NT bulk path is gated off (R3); Toolhelp fills friendly names.
                 threads: rec.number_of_threads,
                 user_ticks: rec.user_time.max(0) as u64,
                 kernel_ticks: rec.kernel_time.max(0) as u64,
@@ -287,6 +292,7 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
                 let mut write_bytes = 0u64;
                 let mut working_set = 0u64;
                 let mut private_bytes = 0u64;
+                let mut friendly: Option<String> = None;
 
                 let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                 if !bad_handle(h) {
@@ -313,6 +319,9 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
                         working_set = pmc.WorkingSetSize as u64;
                         private_bytes = pmc.PrivateUsage as u64;
                     }
+                    // Friendly display name: exe path -> cached FileDescription (None when
+                    // unavailable — protected processes, description-less exes).
+                    friendly = process_image_path(h).and_then(|p| friendly_name_for_path(&p));
                     CloseHandle(h);
                 }
 
@@ -320,6 +329,7 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
                     pid,
                     ppid,
                     name,
+                    friendly_name: friendly,
                     threads,
                     user_ticks,
                     kernel_ticks,
@@ -338,6 +348,115 @@ pub fn snapshot_processes_toolhelp() -> Vec<ProcCounters> {
 
         CloseHandle(snap);
         out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Friendly display names (owner ask 2026-12-11)
+// ---------------------------------------------------------------------------
+//
+// Task Manager shows human names ("Google Chrome", "Windows Terminal") instead of raw exe
+// names. The source of truth is the exe's version resource: the `FileDescription` string.
+// Looked up once per distinct exe path and cached — failures (protected processes, exes
+// without a description) cache `None` so a failed lookup is never retried per tick.
+
+/// Lowercased exe path -> friendly name (`None` = lookup failed or no description).
+static FRIENDLY_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+fn friendly_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    FRIENDLY_CACHE.get_or_init(Default::default)
+}
+
+/// Read the `FileDescription` string from a PE file's version resource.
+///
+/// Uses the documented version APIs with the `\VarFileInfo\Translation` lookup so the
+/// string block matches the file's own language/codepage (falls back to neutral
+/// `000004B0`). Returns `None` on any failure — never panics, never surfaces errors
+/// (R6: one bad PID never fails a tick).
+fn file_description_of(path_w: &[u16]) -> Option<String> {
+    // SAFETY: plain version.dll APIs with documented contracts. Buffers are sized by the
+    // API itself; `VerQueryValueW` subblock strings are NUL-terminated wide literals.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(path_w.as_ptr(), std::ptr::null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(path_w.as_ptr(), 0, size, buf.as_mut_ptr() as *mut c_void) == 0 {
+            return None;
+        }
+
+        // Language/codepage pairs from the translation table.
+        let mut langs: Vec<(u16, u16)> = Vec::new();
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        let sub: Vec<u16> = "\\VarFileInfo\\Translation"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        if VerQueryValueW(buf.as_ptr() as *const c_void, sub.as_ptr(), &mut p, &mut len) != 0
+            && len >= 8
+        {
+            let pairs = &*(p as *const [u16; 4]);
+            langs.push((pairs[0], pairs[1]));
+            let mut i = 2;
+            while i + 1 < len as usize / 2 {
+                langs.push((pairs[i], pairs[i + 1]));
+                i += 2;
+            }
+        }
+        if langs.is_empty() {
+            langs.push((0, 0x4B0)); // neutral fallback
+        }
+
+        for (lang, codepage) in langs {
+            let sub: Vec<u16> = format!("\\StringFileInfo\\{lang:04X}{codepage:04X}\\FileDescription")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut p: *mut c_void = std::ptr::null_mut();
+            let mut len = 0u32;
+            if VerQueryValueW(buf.as_ptr() as *const c_void, sub.as_ptr(), &mut p, &mut len) != 0
+                && len > 0
+            {
+                let s = std::slice::from_raw_parts(p as *const u16, (len - 1) as usize);
+                let text = String::from_utf16_lossy(s).trim().to_string();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Friendly name for an exe path, cached. `None` when unknown/failed (cached too).
+fn friendly_name_for_path(path: &str) -> Option<String> {
+    let key = path.to_lowercase();
+    if let Some(hit) = friendly_cache().lock().ok()?.get(&key) {
+        return hit.clone();
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let result = file_description_of(&wide);
+    if let Ok(mut cache) = friendly_cache().lock() {
+        cache.insert(key, result.clone());
+    }
+    result
+}
+
+/// Full image path of a process (extended-length capable), via the already-open handle.
+///
+/// Caller must hold a handle with at least `PROCESS_QUERY_LIMITED_INFORMATION`.
+fn process_image_path(h: HANDLE) -> Option<String> {
+    // SAFETY: QueryFullProcessImageNameW writes at most `buf.len()` wide chars and reports
+    // the needed length on failure; a too-small buffer just means None (R6 graceful).
+    unsafe {
+        let mut buf = vec![0u16; 2048];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 }
 
@@ -545,6 +664,41 @@ mod tests {
         // Roots exist and depths are sane.
         assert!(tree.iter().any(|r| r.depth == 0), "no root in tree");
         assert!(tree.iter().all(|r| r.depth < 32), "implausible depth");
+    }
+
+    #[test]
+    fn friendly_name_is_none_for_missing_and_cached_for_known() {
+        // A path that cannot be opened yields None (never a panic, never an error — R6).
+        let bogus = r"C:\__ngtm_test_missing__\no_such_exe.exe";
+        assert_eq!(friendly_name_for_path(bogus), None, "missing exe must be None");
+        // Second call hits the cache and still returns None (no panic, no retry storm).
+        assert_eq!(friendly_name_for_path(bogus), None, "cached miss must stay None");
+    }
+
+    #[test]
+    fn friendly_names_populate_for_real_processes() {
+        // On a live desktop, essentially every user-session process has an exe with a
+        // FileDescription. At least one snapshot entry must carry a friendly name; the raw
+        // name is always present regardless.
+        let snap = snapshot_processes();
+        assert!(!snap.is_empty(), "snapshot empty");
+        assert!(
+            snap.iter().all(|p| !p.name.is_empty()),
+            "every process must keep its raw exe name"
+        );
+        let with_friendly = snap.iter().filter(|p| p.friendly_name.is_some()).count();
+        assert!(
+            with_friendly > 0,
+            "expected at least one friendly name on a live system, got {with_friendly}/{}",
+            snap.len()
+        );
+        // A friendly name must never be empty/whitespace.
+        assert!(
+            snap.iter()
+                .filter_map(|p| p.friendly_name.as_deref())
+                .all(|f| !f.trim().is_empty()),
+            "friendly name must be non-empty"
+        );
     }
 
     /// The NT struct is undocumented — verify its layout empirically against the documented

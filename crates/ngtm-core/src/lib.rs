@@ -16,6 +16,11 @@ pub struct ProcCounters {
     pub pid: u32,
     pub ppid: u32,
     pub name: String,
+    /// Human-friendly display name (exe FileDescription, e.g. "Google Chrome"), or `None`
+    /// when unavailable (protected processes, no description). The UI shows this when
+    /// present and falls back to `name`. Pure display sugar — never affects grouping,
+    /// identity, or actions (pid is always the identity).
+    pub friendly_name: Option<String>,
     pub threads: u32,
     pub user_ticks: u64,
     pub kernel_ticks: u64,
@@ -34,6 +39,12 @@ impl ProcCounters {
     #[inline]
     pub fn mem_mib(&self) -> f64 {
         self.working_set as f64 / (1024.0 * 1024.0)
+    }
+
+    /// Name to show the user: the friendly display name when known, else the raw exe name.
+    #[inline]
+    pub fn display_name(&self) -> &str {
+        self.friendly_name.as_deref().unwrap_or(&self.name)
     }
 }
 
@@ -252,9 +263,9 @@ fn tree_over_subset(procs: &[ProcCounters], subset: &[usize]) -> Vec<(usize, usi
     for v in children.values_mut() {
         v.sort_by(|&a, &b| {
             procs[a]
-                .name
+                .display_name()
                 .to_lowercase()
-                .cmp(&procs[b].name.to_lowercase())
+                .cmp(&procs[b].display_name().to_lowercase())
                 .then(procs[a].pid.cmp(&procs[b].pid))
         });
     }
@@ -266,9 +277,9 @@ fn tree_over_subset(procs: &[ProcCounters], subset: &[usize]) -> Vec<(usize, usi
         .collect();
     roots.sort_by(|&a, &b| {
         procs[a]
-            .name
+            .display_name()
             .to_lowercase()
-            .cmp(&procs[b].name.to_lowercase())
+            .cmp(&procs[b].display_name().to_lowercase())
             .then(procs[a].pid.cmp(&procs[b].pid))
     });
 
@@ -377,9 +388,9 @@ pub fn group_processes(procs: &[ProcCounters]) -> ProcessGroups<'_> {
     let mut roots: Vec<usize> = groups.keys().copied().collect();
     roots.sort_by(|&a, &b| {
         procs[a]
-            .name
+            .display_name()
             .to_lowercase()
-            .cmp(&procs[b].name.to_lowercase())
+            .cmp(&procs[b].display_name().to_lowercase())
             .then(procs[a].pid.cmp(&procs[b].pid))
     });
     let mut apps = Vec::with_capacity(roots.len());
@@ -405,9 +416,9 @@ pub fn group_processes(procs: &[ProcCounters]) -> ProcessGroups<'_> {
         });
     }
     background.sort_by(|a, b| {
-        a.name
+        a.display_name()
             .to_lowercase()
-            .cmp(&b.name.to_lowercase())
+            .cmp(&b.display_name().to_lowercase())
             .then(a.pid.cmp(&b.pid))
     });
     ProcessGroups { apps, background }
@@ -469,6 +480,35 @@ mod tests {
         // Roots are name-sorted ('-' sorts before '.').
         assert_eq!(g.apps[0].root.name, "app-child.exe");
         assert_eq!(g.apps[1].root.name, "app.exe");
+    }
+
+    #[test]
+    fn display_name_and_sorting_use_friendly_names() {
+        // display_name falls back to the raw exe name...
+        let plain = proc(1, 0, "chrome.exe", false);
+        assert_eq!(plain.display_name(), "chrome.exe");
+        // ...and prefers the friendly name when present.
+        let mut named = proc(2, 0, "chrome.exe", false);
+        named.friendly_name = Some("Google Chrome".to_string());
+        assert_eq!(named.display_name(), "Google Chrome");
+
+        // App roots sort by DISPLAY name: "zz.exe" with friendly "Beta App" sorts after
+        // "aa.exe" (no friendly), even though its raw name sorts last.
+        let mut zz = proc(10, 0, "zz.exe", true);
+        zz.friendly_name = Some("Beta App".to_string());
+        let aa = proc(20, 0, "aa.exe", true);
+        let procs = vec![zz, aa];
+        let g = group_processes(&procs);
+        assert_eq!(g.apps[0].root.pid, 20, "aa.exe must sort before 'Beta App'");
+        assert_eq!(g.apps[1].root.pid, 10);
+
+        // Background sorts by display name too.
+        let mut svc = proc(30, 0, "zzsvc.exe", false);
+        svc.friendly_name = Some("Alpha Service".to_string());
+        let other = proc(40, 0, "beta.exe", false);
+        let procs = vec![svc, other];
+        let g = group_processes(&procs);
+        assert_eq!(g.background[0].pid, 30, "'Alpha Service' must sort before beta.exe");
     }
 
     #[test]
