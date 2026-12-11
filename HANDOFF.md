@@ -5,9 +5,12 @@
 - **Overnight session (owner asleep ~06:50 UTC, autonomy granted, ~6h window):** building
   toward the final vision solo; defer-not-block on anything owner-input; per-chunk commits.
   Landed: **2.4b Run new task** (`1beb3d1`) + **2.4c pass 1 glyph icons** (`3da6035`) +
-  **2.5 Performance page** (`3a84429`) + **app identity icons** (`ce75e80`). Suite 124/4
-  green. Next: 2.6 (Startup/Services/Details), then 2.7. Clean-exit mystery CLOSED by owner
-  ("don't hunt").
+  **2.5 Performance page** (`3a84429`) + **app identity icons** (`ce75e80`) + **2.6a Startup
+  page** (`d75b29a`). Suite 130/4 green. Next: 2.6b Services, then 2.6c/2.7. Clean-exit
+  mystery CLOSED by owner ("don't hunt") — operational note: owner-delivered instances must be
+  launched **detached** (schtasks one-shot task); Start-Process children of exec sessions get
+  reaped when the session ends (verified: detached instance survives, session children vanish
+  clean — no crash artifacts either way).
 
 - **Phase:** 2 — UI shell. Phase 1 data layer COMPLETE (1.1–1.5c); **2.1 bootstrap + 2.2a tokens
   done**. Owner decision 2026-12-10: **keep GPUI, leave egui-fallback scaffolding**.
@@ -28,10 +31,10 @@
   below 10 MiB) · `b69ff89` (adaptive Mem precision — no false 0) · `29834ad`
   (NT bulk path primary — protected processes show real memory/CPU) · `0beb065` (docs) ·
   **`1beb3d1`** (2.4b Run new task — dialog + persistent toolbar) · `3da6035` (2.4c pass 1
-  glyph icons) · `d97e02f` (docs) · `3a84429` (2.5 Performance page) · **`ce75e80`** (app
-  identity icons — current).
-- **Builds/tests:** `cargo test --workspace` → **124 passed, 4 ignored** (19 core, 34 platform,
-  68 ui lib, 3 scroll_probe), zero warnings. The 4 ignored: the NT offset-discovery probe
+  glyph icons) · `d97e02f` (docs) · `3a84429` (2.5 Performance page) · `ce75e80` (app
+  identity icons) · **`d75b29a`** (2.6a Startup page — current).
+- **Builds/tests:** `cargo test --workspace` → **130 passed, 4 ignored** (19 core, 34 platform,
+  74 ui lib, 3 scroll_probe), zero warnings. The 4 ignored: the NT offset-discovery probe
   (re-derive only on a Windows layout shift), the real-launch smoke (`launch_smoke_direct_
   creates_process`; verified once at 2.4b), and the live explorer icon check (verified once at
   `ce75e80`). Release bench (212 procs, NT bulk +
@@ -50,7 +53,8 @@
   window (dark charcoal) with the live Processes page (grouping, sort/resize columns,
   virtualization, context menu, search) + persistent toolbar (Run new task dialog / End task) +
   Performance page (sparkline cards from the ring buffer) + app identity icons (worker thread,
-  reserved row slot, extension-drop naming rule);
+  reserved row slot, extension-drop naming rule) + Startup page (activation-time snapshot,
+  Name/Status/Command columns);
   `ngtm.exe` CLI (`--list`, `--watch`, `--bench`, `--sys`, `--tree`, `--hist`, `--ui`).
 - **2.1 footprint gate (R9 — flagged to owner):** release exe **9.7 MB** (≤20 target ✅). Idle GUI:
   **WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles** — bare gpui spike identical →
@@ -225,7 +229,9 @@
    while switching pages back and forth; (j) **app identity icons** — process rows show their
    exe's shell icon in a reserved slot (names don't shift as icons trickle in); rows whose exe
    has no friendly name show the name WITHOUT the .exe extension ("cmd", not "cmd.exe") once
-   the icon arrives; protected/system rows without an extractable icon keep an empty slot.
+   the icon arrives; protected/system rows without an extractable icon keep an empty slot;
+   (k) **Startup page** — sidebar "Startup": the sign-in list (Name/Status/Command), icons on
+   rows that have an exe, disabled entries dimmed, empty list shows a caption.
 2. **Optional follow-up (values-aligned, not blocking):** the `on_next_frame` busy pump is
    vsync-paced on Windows (not a self-driven spin), but an event-driven sampler wake would still
    match "~0% idle CPU" better. Before planning: re-verify `App::spawn`/`AsyncFnOnce` on stable

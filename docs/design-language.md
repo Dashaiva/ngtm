@@ -83,6 +83,17 @@ or all-zero history flattens to a bottom line. Units follow the data layer: disk
 panic (R6). The scroll wrapper reuses the Processes-page pattern (flex_1 + min_h(0) + id-bearing
 `overflow_y_scroll` — gpui 0.3 only exposes the scroll overflow methods on `Stateful<Div>`).
 
+**Startup page (landed 2.6a):** one-shot snapshot from the platform (`list_startup_apps`),
+re-fetched on **every nav activation** (the registry can change while the app runs; the call is
+a handful of keys + two folder listings). TM-style fixed columns **[Name | Status | Command]**:
+name = FileDescription when known, else the source name (parity with the Processes page); status
+= "Disabled" only when StartupApproved says so (no blob = enabled by default); command dimmed.
+Row derivation is pure + unit-tested: icon/friendly-name qualification = **absolute + existing**
+exe (relative paths would resolve against the GUI app's CWD — meaningless; `%var%` commands stay
+unresolved until environment expansion lands). Icons reuse the Processes worker via
+`IconKey::Path` (same reserved-slot, no-jump rule). v1 is source-ordered with no sort/resize —
+the list is short; interaction parity is a follow-up.
+
 ## 4. Iconography
 
 - **Chrome/nav/toolbar glyphs:** hand-drawn SVG geometry via `gpui::svg()` — clean-room by

@@ -73,8 +73,10 @@ recorded here before moving on.
 - ✅ **2.5** Performance page: sparkline graphs from ring buffers (CPU/mem/disk/net) — landed
   `3a84429` (stacked TM-style cards, pure-tested scaling math, units follow the data layer).
   — lead
-- ⬜ **2.6** Startup page + Services page (start/stop/restart, on-demand UAC) + Details page
-  (command line, CPU time, handles, threads). — lead (services data from 1.5a)
+- 🔶 **2.6** **2.6a Startup page LANDED** (tonight `d75b29a`: activation-time snapshot,
+  TM-style Name/Status/Command, worker icons via path keys, pure-tested derivation). Remaining:
+  Services page (start/stop/restart, on-demand UAC) + Details page (command line, CPU time,
+  handles, threads — needs a platform data chunk first). — lead (services data from 1.5a)
 - ⬜ **2.7** Users page + tray icon + global hotkey (Ctrl+Alt+T) + takeover-style integration. — lead
 
 ## Phase 3 — Polish & release
