@@ -38,6 +38,7 @@ fn main() {
         "--tree" => tree(),
         "--ui" => ui(),
         "--svc" => svc_cli(&args),
+        "--net-worker" => net_worker_cli(&args),
         "--hist" => {
             let ticks = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
             hist(ticks);
@@ -167,6 +168,25 @@ fn ui() {
         std::process::exit(0);
     }
     ngtm_ui::run();
+}
+
+/// Headless net-collection mode (4.1b on-demand UAC): `ngtm --net-worker <outfile> <parent-pid>`.
+/// The elevated child that streams per-pid network counters to `outfile` for the parent UI.
+/// Like [`svc_cli`]: never a window, never the single-instance mutex; 0 = clean stop,
+/// 1 = the ETW session could not start (mapped NETERR line in the file), 2 = usage error.
+fn net_worker_cli(args: &[String]) {
+    let code = match (args.get(2), args.get(3)) {
+        (Some(out), Some(pid)) => match pid.parse::<u32>() {
+            Ok(p) => ngtm_platform::net_worker::run_net_worker_child(
+                std::path::Path::new(out),
+                p,
+                None,
+            ),
+            Err(_) => 2,
+        },
+        _ => 2,
+    };
+    std::process::exit(code);
 }
 
 /// Headless service-control mode (2.c4 on-demand UAC): `ngtm --svc <action> <name>`.

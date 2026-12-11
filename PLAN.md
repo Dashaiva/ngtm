@@ -304,9 +304,15 @@ the tab that owns each item.
   "↑x ↓y Mbps" (unit next to the number, owner rule). AppRoot rows aggregate member
   readings; `net_map` prunes against live pids every frame (pid-reuse guard). Rows show
   "—" until the net worker lands — live plumbing, never a fake zero (R7).
-- ⬜ **Net worker (4.1b)**: ETW Kernel-Network consumer behind the owner's privilege
-  decision; empirical payload decode first (R3), `catch_unwind`-isolated, degrades to "—"
-  on any failure (R6/R7).
+- ✅ **Net worker (4.1b) LANDED (owner picked A, 23:27 UTC):** on-demand UAC elevated
+  child (`ngtm --net-worker`): the ETW Kernel-Network consumer streams cumulative per-pid
+  counters to a temp file ~1 Hz; a tail thread turns deltas into `NetRates` snapshots.
+  Orphan safety (child self-exits when the parent is gone), terminate-on-disable, mapped
+  errors (R7). UI: **"Net: off/on" chip pinned to the status-bar right edge** (Processes
+  page) — one UAC prompt per enable, never automatic. **Owner first-run pending (R3):**
+  the community payload map is still unverified — the first enable on this machine is the
+  empirical decode; a "NETERR no kernel-network events seen yet" status means the layout
+  needs re-deriving (the probe harness shows how).
 
 ### Parity inventory (sequenced per tab)
 

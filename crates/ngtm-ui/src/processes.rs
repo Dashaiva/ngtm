@@ -21,6 +21,7 @@ use gpui::{
     TextRun, Window, px, rgb,
 };
 use ngtm_core::{cpu_pct, disk_mbps, group_processes, NetRates, ProcCounters};
+use ngtm_platform::net_worker::{NetUpdate, NetWorker};
 use ngtm_platform::{
     app_icon_for_path, app_icon_for_pid, details_of_pid, encode_bmp32, exe_path_of_pid,
     set_efficiency_mode, terminate_process, efficiency_mode, SampleFrame, Sampler, TerminateOutcome,
@@ -219,6 +220,11 @@ pub struct ProcessesView {
     /// until the worker attaches; rows render "—" for pids with no entry (R7: unknown is
     /// rendered as unknown, never a guessed zero). Pruned against live pids every frame.
     net_map: HashMap<u32, NetRates>,
+    /// Phase 4.1b: the elevated net worker while it runs (None = off; Net shows "—").
+    /// Owner chose option A (23:27 UTC): one UAC prompt per enable, terminate on disable.
+    net_worker: Option<NetWorker>,
+    /// Latest rate snapshot from the worker's tail thread (replaced wholesale per drain).
+    net_snapshot: Vec<(u32, NetRates)>,
     /// pid → app-group root pid (3.5 grouping parity, owner spec 2026-12-11): drives the
     /// whole-group hover wash — hovering any row highlights its root + every member.
     row_group: HashMap<u32, u32>,
@@ -845,6 +851,8 @@ impl ProcessesView {
             details: None,
             last_cpu_map: HashMap::new(),
         net_map: HashMap::new(),
+        net_worker: None,
+        net_snapshot: Vec::new(),
         row_group: HashMap::new(),
         hover_group: None,
         mem_total_mib: 0.0,
@@ -864,6 +872,27 @@ impl ProcessesView {
 
     /// Fold one sampler frame into display rows.
     fn apply_frame(&mut self, frame: SampleFrame) {
+        // Phase 4.1b: drain the net worker's tail-thread updates; an unexpectedly dead
+        // child degrades to the "—" fallback with a status line (R6/R7).
+        let worker_died = self
+            .net_worker
+            .as_ref()
+            .map(ngtm_platform::net_worker::net_worker_exited)
+            .unwrap_or(false);
+        if worker_died {
+            if let Some(w) = self.net_worker.take() {
+                ngtm_platform::net_worker::stop_net_worker(w);
+            }
+            self.net_snapshot.clear();
+            self.status_msg = Some("net worker ended unexpectedly; Net is off".to_string());
+        } else if let Some(w) = self.net_worker.as_ref() {
+            while let Ok(ev) = w.rx.try_recv() {
+                match ev {
+                    NetUpdate::Rates(rates) => self.net_snapshot = rates,
+                    NetUpdate::Status(m) => self.status_msg = Some(m),
+                }
+            }
+        }
         // 2.c3: the svchost display map is built once, lazily, on the first frame that
         // contains an svchost (a one-time ~100 ms SCM pass, cached; `load_services`
         // refreshes it from its own snapshot afterwards).
@@ -942,6 +971,16 @@ impl ProcessesView {
             })
             .collect();
 
+        // Phase 4.1b: net_map is the worker snapshot. Worker off -> empty map -> every row
+        // reads "—" ([`Self::net_cell`]). Worker on -> a pid with no entry has simply
+        // produced no traffic yet (observed idle) and fills with zeros.
+        self.net_map.clear();
+        if self.net_worker.is_some() {
+            for (pid, n) in &self.net_snapshot {
+                self.net_map.insert(*pid, *n);
+            }
+        }
+
         let mut rows = Vec::with_capacity(frame.procs.len() + 2);
         // 2.c3 display map (read-only for the row builders below).
         let empty_svchost: HashMap<u32, Vec<String>> = HashMap::new();
@@ -964,21 +1003,33 @@ impl ProcessesView {
             let agg_cpu: f64 = group.members.iter().map(|m| cpu_map[&m.proc.pid]).sum();
             let agg_mem: f64 = group.members.iter().map(|m| m.proc.mem_mib()).sum();
             let agg_disk: f64 = group.members.iter().map(|m| disk_map[&m.proc.pid]).sum();
-            // Phase 4.1: aggregate the members' net readings for the root row; None when no
-            // member has a reading (the net worker has not delivered) → the root shows "—".
-            let agg_net = group
-                .members
-                .iter()
-                .filter_map(|m| self.net_map.get(&m.proc.pid).copied())
-                .fold(None, |acc: Option<NetRates>, n| {
-                    Some(match acc {
-                        Some(a) => NetRates {
-                            sent_mbps: a.sent_mbps + n.sent_mbps,
-                            recv_mbps: a.recv_mbps + n.recv_mbps,
-                        },
-                        None => n,
+            // Phase 4.1: aggregate the members' net readings for the root row. Worker off:
+            // None when no member has a reading (the root shows "—"). Worker on: every
+            // member contributes (missing = observed idle), so the root total always exists.
+            let agg_net = if self.net_worker.is_some() {
+                let mut acc = NetRates::default();
+                for m in &group.members {
+                    if let Some(n) = self.net_map.get(&m.proc.pid) {
+                        acc.sent_mbps += n.sent_mbps;
+                        acc.recv_mbps += n.recv_mbps;
+                    }
+                }
+                Some(acc)
+            } else {
+                group
+                    .members
+                    .iter()
+                    .filter_map(|m| self.net_map.get(&m.proc.pid).copied())
+                    .fold(None, |acc: Option<NetRates>, n| {
+                        Some(match acc {
+                            Some(a) => NetRates {
+                                sent_mbps: a.sent_mbps + n.sent_mbps,
+                                recv_mbps: a.recv_mbps + n.recv_mbps,
+                            },
+                            None => n,
+                        })
                     })
-                });
+            };
             rows.push(Row {
                 kind: RowKind::AppRoot,
                 pid: root.pid,
@@ -1004,7 +1055,7 @@ impl ProcessesView {
                     cpu: cpu_map[&m.proc.pid],
                     mem_mib: m.proc.mem_mib(),
                     disk: disk_map[&m.proc.pid],
-                    net: self.net_map.get(&m.proc.pid).copied(),
+                    net: self.net_cell(m.proc.pid),
                     count: 0,
                 });
             }
@@ -1031,7 +1082,7 @@ impl ProcessesView {
                 cpu: cpu_map[&p.pid],
                 mem_mib: p.mem_mib(),
                 disk: disk_map[&p.pid],
-                net: self.net_map.get(&p.pid).copied(),
+                net: self.net_cell(p.pid),
                 count: 0,
             });
         }
@@ -1066,6 +1117,92 @@ impl ProcessesView {
         if let Some(spec) = self.sort {
             resort_rows_impl(&mut self.rows, spec);
         }
+    }
+
+    /// Phase 4.1b: the Net cell for a pid. Worker on: the snapshot reading, or observed
+    /// idle (zeros) when the pid has produced no traffic yet. Worker off: unknown ("—").
+    fn net_cell(&self, pid: u32) -> Option<NetRates> {
+        match self.net_map.get(&pid) {
+            Some(&n) => Some(n),
+            None if self.net_worker.is_some() => Some(NetRates::default()),
+            None => None,
+        }
+    }
+
+    /// Phase 4.1b (owner option A, 23:27 UTC): enable/disable the elevated net worker.
+    /// Enabling is the UAC consent gate (one prompt per enable); disabling terminates the
+    /// child and returns the column to "—". Every failure surfaces as a status-bar
+    /// message (R7); the enable prompt is the user's decision, never automatic.
+    fn toggle_net_worker(&mut self) {
+        if let Some(w) = self.net_worker.take() {
+            ngtm_platform::net_worker::stop_net_worker(w);
+            self.net_snapshot.clear();
+            self.status_msg = Some("net collection off".to_string());
+            return;
+        }
+        match ngtm_platform::net_worker::start_net_worker() {
+            Ok(w) => {
+                self.net_worker = Some(w);
+                self.status_msg = Some("net collection on (administrator)".to_string());
+            }
+            Err(e) => {
+                self.status_msg = Some(e);
+            }
+        }
+    }
+
+    /// Bottom status bar. The Processes page carries the Net worker toggle as a chip
+    /// pinned to the RIGHT EDGE of the bar (fixed hit geometry: the chip is the last
+    /// element and anchored, so a stable x hits it regardless of the right text's width).
+    /// Other pages keep the plain shared widget.
+    fn status_row(
+        &self,
+        theme: Theme,
+        left: &str,
+        right: &str,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::AnyElement {
+        if self.active_page != "Processes" {
+            return widgets::status_bar(theme, left, right).into_any_element();
+        }
+        let net_on = self.net_worker.is_some();
+        let mut chip = div()
+            .id("btn-net-toggle")
+            .px(px(tokens::spacing::S8))
+            .rounded(px(tokens::radii::R8))
+            .cursor_pointer()
+            .text_color(rgb(if net_on {
+                theme.text
+            } else {
+                theme.text_tertiary
+            }))
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child(if net_on { "Net: on" } else { "Net: off" });
+        chip = chip.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            this.toggle_net_worker();
+            cx.notify();
+        }));
+        div()
+            .h(px(widgets::STATUS_H))
+            .bg(rgb(theme.window))
+            .border_t_1()
+            .border_color(rgb(theme.line))
+            .px(px(tokens::spacing::S12))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(tokens::type_scale::CAPTION))
+            .text_color(rgb(theme.text_tertiary))
+            .child(div().child(left.to_string()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().child(right.to_string()))
+                    .child(chip),
+            )
+            .into_any_element()
     }
 
     // --- chunk 2.9: tab column state (Startup / Services / Users) ---
@@ -3995,7 +4132,7 @@ impl Render for ProcessesView {
                             .flex()
                             .flex_col()
                             .child(content)
-                            .child(widgets::status_bar(theme, &left, &right)),
+                            .child(self.status_row(theme, &left, &right, cx)),
                     ),
             );
         // Drag catcher: while a column-resize, vertical-thumb, or horizontal-thumb drag is
@@ -5924,6 +6061,7 @@ mod grouping_tests {
 /// Pure-data sort tests (no window): group-aware re-ordering keeps member subtrees intact.
 #[cfg(test)]
 mod sort_tests {
+    use super::test_harness::{open_view, sproc, synthetic_frame};
     use super::*;
 
     fn row(kind: RowKind, pid: u32, name: &str, cpu: f64) -> Row {
@@ -6006,6 +6144,78 @@ mod sort_tests {
         // Switching mid-cycle restarts the new column at up.
         let s5 = toggle_sort(Some(SortSpec { column: SortColumn::Cpu, desc: true }), SortColumn::Name);
         assert_eq!(s5, Some(SortSpec { column: SortColumn::Name, desc: false }));
+    }
+
+    /// Phase 4.1b: the Net column's worker plumbing — snapshot fill, observed idle while
+    /// the worker runs, and the "—" fallback when it is off. Deterministic; the test
+    /// double (`net_worker_for_test`) spawns nothing and never touches UAC or ETW.
+    #[test]
+    fn net_column_dashes_when_off_and_fills_when_worker_runs() {
+        let (_app, mut win) = open_view();
+        let frame = || {
+            synthetic_frame(vec![
+                sproc(300, 1, "net-a.exe", false),
+                sproc(301, 1, "net-b.exe", false),
+            ])
+        };
+        win.update(|v, _, cx| {
+            v.apply_frame(frame());
+            cx.notify();
+        });
+        // Worker off: every row is unknown ("—"), never a guessed zero.
+        let nets: Vec<Option<NetRates>> = win.read(|v, _| {
+            v.rows
+                .iter()
+                .filter(|r| matches!(r.kind, RowKind::Proc))
+                .map(|r| r.net)
+                .collect()
+        });
+        assert_eq!(nets.len(), 2);
+        assert!(nets.iter().all(|n| n.is_none()), "worker off -> unknown: {nets:?}");
+
+        // Worker on + one reading: the reading shows; the other live pid is observed idle.
+        win.update(|v, _, cx| {
+            v.net_worker = Some(ngtm_platform::net_worker::net_worker_for_test());
+            v.net_snapshot = vec![(300, NetRates { sent_mbps: 2.5, recv_mbps: 1.5 })];
+            v.apply_frame(frame());
+            cx.notify();
+        });
+        let nets: Vec<Option<NetRates>> = win.read(|v, _| {
+            v.rows
+                .iter()
+                .filter(|r| matches!(r.kind, RowKind::Proc))
+                .map(|r| r.net)
+                .collect()
+        });
+        assert!(
+            nets.contains(&Some(NetRates { sent_mbps: 2.5, recv_mbps: 1.5 })),
+            "the reading shows: {nets:?}"
+        );
+        assert!(
+            nets.contains(&Some(NetRates::default())),
+            "idle pids read as observed zero while the worker runs: {nets:?}"
+        );
+    }
+
+    /// The toggle's stop path: clears the worker + snapshot and reports (the start path
+    /// spawns a UAC prompt — owner-verified only, never in the headless suite).
+    #[test]
+    fn net_toggle_stop_path_clears_and_reports() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| {
+            v.net_worker = Some(ngtm_platform::net_worker::net_worker_for_test());
+            v.net_snapshot = vec![(300, NetRates { sent_mbps: 1.0, recv_mbps: 0.0 })];
+        });
+        win.update(|v, _, cx| {
+            v.toggle_net_worker();
+            cx.notify();
+        });
+        let (worker, snapshot, status) = win.read(|v, _| {
+            (v.net_worker.is_some(), v.net_snapshot.len(), v.status_msg.clone())
+        });
+        assert!(!worker, "toggle off clears the worker");
+        assert_eq!(snapshot, 0, "snapshot cleared");
+        assert_eq!(status.as_deref(), Some("net collection off"));
     }
 
     /// Phase 4.1: Net sorts on the combined (sent + recv) total; rows with no reading

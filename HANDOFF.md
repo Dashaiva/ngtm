@@ -23,11 +23,23 @@
     Suite **242/0/8**; bench `--bench 200` p50 **1.07 ms** / p99 1.43 (hot path fine);
     clippy adds zero new warnings. Delivered instance redeployed: **pid 10468** (WS 73 MB,
     70 threads, 773 handles, responding).
-  - **OWNER DECISION NEEDED (asked in the 4.1 report):** net-worker privilege strategy —
-    A) on-demand UAC elevated child (established 2.c4 pattern; prompt per enable) /
-    B) add the account to Performance Log Users (no prompts; one-time admin change +
-    verification) / C) elevated scheduled task. Plus: is the interim "—" fallback +
-    (later) enable affordance acceptable UX until the data source attaches?
+  - **OWNER DECISION RESOLVED (23:27 UTC): option A** — on-demand UAC elevated child.
+  - **4.1b NET WORKER LANDED:** `crates/ngtm-platform/src/net_worker.rs` — the elevated
+    child `ngtm --net-worker <outfile> <parent-pid>` runs the ETW Kernel-Network consumer
+    and appends cumulative `NET <pid> <sent> <recv>` lines ~1 Hz; a `ngtm-net-tail`
+    thread turns deltas into `NetRates` snapshots (first-seen pids = honest zero).
+    Orphan safety: the child self-exits when the parent pid is gone; stop = terminate +
+    cleanup; unexpected child death degrades to "—" + a status line (R6/R7). UI: the
+    **"Net: off/on" chip is pinned to the status-bar right edge** (Processes page;
+    fixed hit x regardless of the right text) — one UAC prompt per enable, never
+    automatic (option A). Suite **252/0/8** (+10: 8 platform decode/protocol/rate tests
+    + 2 UI wiring tests; the enable path is UAC-gated = owner-verified only); bench p50
+    1.07 ms; delivered pid 17344 (WS 73 MB, 70 threads, responding).
+  - **OWNER FIRST-RUN PENDING (R3):** the community payload map (send ids 10/26/42/58,
+    recv 11/27/43/59; pid u32 + size u32 LE @0/@4) is **unverified** — the first enable
+    on this machine is the empirical decode. If numbers don't track reality, or a
+    "NETERR no kernel-network events seen yet (payload layout unverified?)" status
+    appears, re-derive the offsets with the probe harness before trusting anything.
 
 - **PHASE 3 COMPLETE (owner 22:32 UTC "add to p4 and finish p3").** Parity gaps folded into
   Phase 4 (`58c34af`); 3.2 and 3.3 landed this session.
@@ -463,10 +475,10 @@
 ## Next task (exact, in order)
 
 1. **Phase 4 — feature parity, tab by tab (owner go given 23:10 UTC).** Processes tab
-   first (4.1 Net column): UI + core model landed; **the net worker (4.1b) is blocked on
-   the owner's privilege decision (A/B/C above)** — when it lands: empirical payload decode
-   first (R3), then the ETW consumer feeding `net_map` (catch_unwind-isolated, degrades to
-   "—"). Then **Performance tab parity**, then the remaining tabs in turn (inventory on
+   first: 4.1 Net column + 4.1b net worker LANDED (owner picked privilege option A).
+   **Waiting on the owner's first enable** (UAC) to empirically verify the payload layout
+   (R3) — if the numbers look wrong or NETERR appears, re-derive the offsets before
+   anything else. Then **Performance tab parity**, then the remaining tabs (inventory on
    the PLAN board).
 2. **After Phase 4 sign-off: Phase 5+ per `docs/post_parity_roadmap.md`** (activation gate
    forbids starting while Phase 4 work is open). Follow the spec's chunk discipline

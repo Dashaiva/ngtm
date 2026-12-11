@@ -220,6 +220,14 @@ pub fn run_elevated_wait(command: &str, timeout: Duration) -> Result<(), String>
     outcome
 }
 
+/// Fire-and-forget `runas` launch that hands the caller the child process handle without
+/// waiting (4.1b net worker: the parent must keep observing the child, so it needs the
+/// handle itself rather than [`run_elevated_wait`]'s bounded wait). The caller owns the
+/// handle and must `CloseHandle` it.
+pub fn launch_runas(app: &str, params: &str) -> Result<HANDLE, String> {
+    shell_execute_runas(app, params)
+}
+
 /// The `runas` shell launch behind [`run_elevated`] / [`run_elevated_wait`]: returns the
 /// child process handle (`SEE_MASK_NOCLOSEPROCESS`; possibly null on shells that decline to
 /// hand one back). The caller owns the handle and must `CloseHandle` it.
