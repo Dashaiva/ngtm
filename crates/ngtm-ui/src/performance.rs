@@ -622,7 +622,7 @@ fn caption_row(theme: Theme, left: &str, right: &str) -> gpui::Div {
 /// Dense stat block: inline "label: value" rows in two columns (TM info-column style) —
 /// tight and dense so pages stay short enough to avoid scrolling.
 fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Div {
-    stat_block_tail(theme, rows, None, None, None)
+    stat_block_tail(theme, rows, None, None, None, 0.0)
 }
 
 /// stat_block card + an optional third column inside the same card (mem hw stats).
@@ -635,6 +635,7 @@ fn stat_block_tail(
     tail: Option<gpui::Div>,
     scroll: Option<&ScrollHandle>,
     hstrip: Option<gpui::Div>,
+    shift_x: f32,
 ) -> gpui::Div {
     let packed = tail.is_some();
     let half = rows.len().div_ceil(2);
@@ -670,19 +671,25 @@ fn stat_block_tail(
             .child(col(left))
             .child(col(right));
     }
-    let mut rw = div()
-        .id("perf-mem-stats-scroll")
+    let mut inner = div()
         .flex()
         .flex_shrink_0()
         .gap(px(tokens::spacing::S8))
         .child(col(left))
         .child(col(right));
     if let Some(t) = tail {
-        rw = rw.child(t);
+        inner = inner.child(t);
     }
+    // owner 19:47: same technique as proc_row — state-driven shift; gpui's
+    // set_offset never stuck for these handles in the harness.
+    if shift_x > 0.0 {
+        inner = inner.ml(px(-shift_x));
+    }
+    let mut rw = div().id("perf-mem-stats-scroll").flex().flex_shrink_0();
     if let Some(sc) = scroll {
         rw = rw.overflow_x_scroll().track_scroll(sc);
     }
+    rw = rw.child(inner);
     let mut d = base.flex_col().gap(px(tokens::spacing::S8));
     d = d.child(rw);
     if let Some(s) = hstrip {
@@ -746,6 +753,7 @@ pub fn page(
     hover: Option<&PerfHover>,
     geoms: &mut std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<GraphGeom>>>,
     hstrip: Option<gpui::Div>,
+    mem_shift_x: f32,
 ) -> impl IntoElement {
     let em = "—".to_string();
     match sel {
@@ -1008,7 +1016,7 @@ pub fn page(
                                 .child(div().text_color(rgb(theme.text)).child(v.clone()))
                         }))
                 });
-                el = el.child(stat_block_tail(theme, rows, hw_col, Some(stats_scroll), hstrip));
+                el = el.child(stat_block_tail(theme, rows, hw_col, Some(stats_scroll), hstrip, mem_shift_x));
             }
             el
         }
@@ -1376,12 +1384,14 @@ mod tests {
         let empty = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::Total, &ScrollHandle::new(),
             None,
             &mut std::collections::HashMap::new(),
-            None);
+            None,
+            0.0);
         let _ = empty.into_element();
         let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore, &ScrollHandle::new(),
             None,
             &mut std::collections::HashMap::new(),
-            None);
+            None,
+            0.0);
         let _ = percore.into_element();
         let snap = snap_fixture();
         let mut h2 = PerfHist::default();
@@ -1397,7 +1407,8 @@ mod tests {
                 let el = page(theme, sel, Some(&snap), &h2, None, view, &ScrollHandle::new(),
             None,
             &mut std::collections::HashMap::new(),
-            None);
+            None,
+            0.0);
                 let _ = el.into_element();
             }
         }

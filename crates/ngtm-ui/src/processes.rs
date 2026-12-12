@@ -153,6 +153,8 @@ pub struct ProcessesView {
     thumb_drag: Option<ThumbDrag>,
     /// Active horizontal thumb drag.
     h_thumb_drag: Option<ThumbDrag>,
+    /// Mem stat row horizontal offset (state-driven shift, owner 19:47).
+    perf_stats_scroll_x: f32,
     /// round 15: graph hover readout (tooltip + circle) for the Performance graphs.
     perf_hover: Option<performance::PerfHover>,
     /// round 15: per-graph geometry registry, refreshed by the graph painters each
@@ -887,6 +889,7 @@ impl ProcessesView {
             users_scroll: ScrollHandle::new(),
             thumb_drag: None,
             h_thumb_drag: None,
+        perf_stats_scroll_x: 0.0,
             perf_hover: None,
             perf_graph_geoms: Default::default(),
             scroll_x: 0.0,
@@ -4063,9 +4066,19 @@ impl Render for ProcessesView {
             let stats_off = self.perf_stats_scroll.max_offset().x.as_f32().abs();
             let stats_x = -self.perf_stats_scroll.offset().x.as_f32();
             let is_mem = self.perf_sel == performance::PerfSel::Mem;
+            if self.perf_stats_scroll_x > stats_off {
+                self.perf_stats_scroll_x = stats_off;
+            }
             // owner 19:20: the mem stat strip rides INSIDE the card, not the page bottom.
             let hstrip = if is_mem && stats_off > 0.5 {
-                Some(self.h_scrollbar(theme, cx, stats_x, stats_off, stats_w, "Performance"))
+                Some(self.h_scrollbar(
+                    theme,
+                    cx,
+                    self.perf_stats_scroll_x,
+                    stats_off,
+                    stats_w,
+                    "Performance",
+                ))
             } else {
                 None
             };
@@ -4130,6 +4143,7 @@ impl Render for ProcessesView {
                                     hover.as_ref(),
                                     &mut geoms,
                                     hstrip,
+                                    self.perf_stats_scroll_x,
                                 );
                                 self.perf_graph_geoms = geoms;
                                 el
@@ -4884,11 +4898,7 @@ impl Render for ProcessesView {
                                 this.perf_sidebar_scroll
                                     .set_offset(point(px(new_off), px(cur_y)));
                             }
-                            "Performance" => {
-                                let cur_y = this.perf_stats_scroll.offset().y.as_f32();
-                                this.perf_stats_scroll
-                                    .set_offset(point(px(new_off), px(cur_y)));
-                            }
+                            "Performance" => this.perf_stats_scroll_x = new_off,
                             "Processes" => this.scroll_x = new_off,
                             "Startup" => this.startup_cols.scroll_x = new_off,
                             "Services" => this.services_cols.scroll_x = new_off,
@@ -7273,6 +7283,36 @@ mod performance_tests {
             ff == "DIMM" || ff == "SODIMM" || ff == "Unknown",
             "bad form factor {ff}"
         );
+    }
+
+    #[test]
+    fn perf_mem_stats_strip_drag_shifts_row() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Performance".to_string();
+            v.perf_sel = performance::PerfSel::Mem;
+            v.apply_frame(synthetic_frame(vec![sproc(999_104, 4, "perf-drive.exe", false)]));
+            cx.notify();
+        });
+        win.draw();
+        // Grab the mem strip thumb (page "Performance") and drag right +120px.
+        win.update(|v, _, cx| {
+            v.h_thumb_drag = Some(ThumbDrag {
+                start_mouse: 400.0,
+                start_offset: 0.0,
+                track_len: 432.0,
+                content_len: 624.0,
+                max_off: 192.0,
+                page: "Performance".to_string(),
+            });
+            cx.notify();
+        });
+        win.draw();
+        win.simulate_mouse_move(point(px(520.0), px(300.0)));
+        let x = win.read(|v, _| v.perf_stats_scroll_x);
+        assert!(x > 0.5, "mem strip drag must shift the stat row, got {x}");
+        win.simulate_mouse_up(point(px(520.0), px(300.0)), MouseButton::Left);
+        assert!(win.read(|v, _| v.h_thumb_drag.is_none()), "mouse-up clears the drag");
     }
 
     #[test]
