@@ -3845,12 +3845,16 @@ impl Render for ProcessesView {
                             .gap(px(1.))
                             .child(
                                 div()
+                                    // owner round 11: no wordwrap — clip behind the card
+                                    // edge instead (text column carries overflow_hidden).
+                                    .whitespace_nowrap()
                                     .text_size(px(tokens::type_scale::SECONDARY))
                                     .text_color(rgb(if active { theme.text } else { theme.text_secondary }))
                                     .child(item.label),
                             )
                             .child(
                                 div()
+                                    .whitespace_nowrap()
                                     .text_size(px(tokens::type_scale::CAPTION))
                                     .text_color(rgb(theme.text_tertiary))
                                     .child(item.detail),
@@ -3864,8 +3868,8 @@ impl Render for ProcessesView {
             }
             // Scrollable sidebar (owner 2026-12-12: on short windows the NIC/GPU rows
             // clipped out of view — the "ethernet adapter is missing" report).
-            // Boundary strip (owner round 10: "should be to the left of the scroll bar
-            // next to it") lives INSIDE the sidebar, between the cards and the scrollbar.
+            // Boundary strip (owner round 11: "swap blue and red line positions" — the
+            // scrollbar sits LEFT of it): row sibling right of the sidebar, drag to resize.
             let boundary = div()
                 .id("perf-sidebar-boundary")
                 .w(px(6.))
@@ -3897,7 +3901,6 @@ impl Render for ProcessesView {
                         .track_scroll(&self.perf_sidebar_scroll)
                         .child(sidebar_rows),
                 )
-                .child(boundary)
                 .child(self.scrollbar_for(theme, "PerformanceSidebar", cx));
             // CPU page: Total <-> Logical-processors toggle chips (TM parity).
             let chips = if self.perf_sel == performance::PerfSel::Cpu {
@@ -3937,6 +3940,7 @@ impl Render for ProcessesView {
                     .min_h(px(0.))
                     .flex()
                     .child(sidebar)
+                    .child(boundary)
                     // Page column: scroll box above, horizontal scrollbar strip at the
                     // BOTTOM (owner round 7: "put on the bottom").
                     .child(
