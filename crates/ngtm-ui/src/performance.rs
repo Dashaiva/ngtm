@@ -622,11 +622,17 @@ fn caption_row(theme: Theme, left: &str, right: &str) -> gpui::Div {
 /// Dense stat block: inline "label: value" rows in two columns (TM info-column style) —
 /// tight and dense so pages stay short enough to avoid scrolling.
 fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Div {
-    stat_block_tail(theme, rows, None)
+    stat_block_tail(theme, rows, None, 0.0)
 }
 
 /// stat_block card + an optional third column inside the same card (mem hw stats).
-fn stat_block_tail(theme: Theme, rows: Vec<(&str, String)>, tail: Option<gpui::Div>) -> gpui::Div {
+/// `col_min` floors each big-stat column so narrow windows scroll instead of overlap.
+fn stat_block_tail(
+    theme: Theme,
+    rows: Vec<(&str, String)>,
+    tail: Option<gpui::Div>,
+    col_min: f32,
+) -> gpui::Div {
     let half = rows.len().div_ceil(2);
     let (left, right) = rows.split_at(half.min(rows.len()));
     let col = |rs: &[(&str, String)]| {
@@ -635,7 +641,7 @@ fn stat_block_tail(theme: Theme, rows: Vec<(&str, String)>, tail: Option<gpui::D
             .flex_col()
             .gap(px(2.))
             .flex_1()
-            .min_w(px(0.))
+            .min_w(px(col_min))
             .children(rs.iter().map(|(l, v)| {
                 div()
                     .flex()
@@ -966,7 +972,7 @@ pub fn page(
                     ];
                     div()
                         .flex_grow(0.75)
-                        .min_w(px(0.))
+                        .min_w(px(200.))
                         .flex()
                         .flex_col()
                         .gap(px(tokens::spacing::S8))
@@ -989,7 +995,14 @@ pub fn page(
                                 )
                         }))
                 });
-                el = el.child(stat_block_tail(theme, rows, hw_col));
+                el = el.child(
+                    div()
+                        .id("perf-mem-stats-scroll")
+                        .w_full()
+                        .overflow_x_scroll()
+                        .track_scroll(stats_scroll)
+                        .child(stat_block_tail(theme, rows, hw_col, 270.0)),
+                );
             }
             el
         }
