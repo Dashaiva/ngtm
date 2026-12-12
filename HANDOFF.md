@@ -1,6 +1,16 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 11 (swap + nowrap)
+## Current state (2026-12-12) — Performance tab parity round 12 (auto-hide bars + card h-scroll)
+
+- **Round 12 (owner 16:09 UTC):** (1a) sidebar v-scrollbar only on overflow — round 5/6
+  always-visible groove retired, hidden strip = zero width; (1b) card area scrolls
+  horizontally: scroll box gains overflow_x_scroll, text column no longer clips (rows
+  floor at min-content), bottom h-strip inside the sidebar column, only on x-overflow;
+  (2) boundary invisible at rest (transparent, hover tint + drag kept);
+  (3) page h-strip (stat row) only when it overflows. Suite 181/0, pid 15900.
+  Terminology aligned: sidebar scrollbar / resize boundary / page h-scroll.
+
+## Previous state — round 11 (swap + nowrap)
 
 - **Round 11:** owner swapped the blue/red lines: boundary is back RIGHT of the sidebar
   scrollbar ([cards | scrollbar | boundary | page]) — undoes round 10's inside-left move.

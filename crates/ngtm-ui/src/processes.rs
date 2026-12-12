@@ -2410,9 +2410,9 @@ impl ProcessesView {
             "Users" => self.users_scroll.clone(),
             _ => self.scroll_handle.clone(),
         };
-        // The sidebar's track gets a groove tone so the scrollbar is visible even when
-        // nothing overflows yet (owner round 5); other pages keep the subtle wash.
-        let track_bg = if page == "PerformanceSidebar" { theme.line } else { theme.wash };
+        // owner round 12: bars appear only on overflow (round 5/6 always-visible
+        // groove retired); every track keeps the subtle wash.
+        let track_bg = theme.wash;
         let mut sb = div()
             .w(px(SB_W))
             .flex_shrink_0()
@@ -2421,10 +2421,7 @@ impl ProcessesView {
             .bg(rgb(track_bg));
         let track_h = handle.bounds().size.height.as_f32();
         let max_y = handle.max_offset().y.as_f32();
-        // The sidebar shows its scrollbar even before content overflows (owner round 6);
-        // other pages keep bar-only-on-overflow.
-        let always = page == "PerformanceSidebar";
-        if track_h > 0.0 && (max_y > 0.0 || always) {
+        if track_h > 0.0 && max_y > 0.0 {
             let content_h = track_h + max_y.abs();
             // clamp() panics when min > max — a window shrunk below SB_MIN_THUMB would
             // otherwise crash the render (owner report 2026-12-11). Cap the floor at the
@@ -2468,8 +2465,14 @@ impl ProcessesView {
                     cx.notify();
                 }));
             sb = sb.child(div().h(px(spacer_h))).child(thumb);
+            sb
+        } else if page == "PerformanceSidebar" {
+            // owner round 12: no vertical overflow — hide the strip entirely (zero
+            // width) instead of painting an empty track.
+            div().w(px(0.)).flex_shrink_0()
+        } else {
+            sb
         }
-        sb
     }
 
     /// Horizontal scrollbar (only when the column strip overflows the viewport): same slim
@@ -3836,10 +3839,9 @@ impl Render for ProcessesView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(0.))
-                            // Clip: at narrow sidebar widths the label/detail would
-                            // otherwise paint past the card edge (owner round 9).
-                            .overflow_hidden()
+                            // owner round 12: no min_w(0)/clip — the column floors at
+                            // min-content so rows outgrow narrow sidebars and the card
+                            // area scrolls horizontally (bottom strip) instead.
                             .flex()
                             .flex_col()
                             .gap(px(1.))
@@ -3875,7 +3877,8 @@ impl Render for ProcessesView {
                 .w(px(6.))
                 .flex_shrink_0()
                 .cursor_col_resize()
-                .bg(rgb(theme.line_strong))
+                // owner round 12: invisible at rest — keep the drag hit-area and the
+                // hover tint so resizing stays discoverable without painting a bar.
                 .hover(|d| d.bg(rgb(theme.text_tertiary)))
                 .on_mouse_down(MouseButton::Left, cx.listener(
                     move |this, event: &MouseDownEvent, _, cx| {
@@ -3883,25 +3886,48 @@ impl Render for ProcessesView {
                         cx.notify();
                     },
                 ));
+            // owner round 12: scrollbars appear only on overflow; the card area also
+            // scrolls horizontally (bottom strip) when names outgrow the sidebar.
+            // Sidebar = column: [scrollbox | v-scroll] over [h-strip].
+            let side_handle = self.perf_sidebar_scroll.clone();
+            let side_v_needed = side_handle.max_offset().y.as_f32() > 0.0;
+            let side_x_off = side_handle.max_offset().x.as_f32().abs();
+            let side_x = -side_handle.offset().x.as_f32();
+            let strip_w = self.perf_sidebar_w
+                - if side_v_needed { SB_W + tokens::spacing::S4 } else { 0.0 };
             let sidebar = div()
                 .w(px(self.perf_sidebar_w))
                 .flex_shrink_0()
                 .flex()
-                .gap(px(tokens::spacing::S4))
+                .flex_col()
                 .child(
                     div()
-                        .id("perf-sidebar")
+                        .flex()
                         .flex_1()
                         .min_h(px(0.))
-                        // min_w(0): the row content's min-content must NOT floor the
-                        // scroll box — otherwise long NIC names widen it past the fixed
-                        // sidebar and cards paint over the page column (owner round 9).
-                        .min_w(px(0.))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.perf_sidebar_scroll)
-                        .child(sidebar_rows),
+                        .gap(px(tokens::spacing::S4))
+                        .child(
+                            div()
+                                .id("perf-sidebar")
+                                .flex_1()
+                                .min_h(px(0.))
+                                // min_w(0): the scroll box keeps the fixed sidebar width;
+                                // rows floor at min-content INSIDE it and overflow, so
+                                // the h-strip appears instead of widening the sidebar
+                                // (round-9 overlap fix kept).
+                                .min_w(px(0.))
+                                .overflow_y_scroll()
+                                .overflow_x_scroll()
+                                .track_scroll(&side_handle)
+                                .child(sidebar_rows)
+                        )
+                        .child(self.scrollbar_for(theme, "PerformanceSidebar", cx))
                 )
-                .child(self.scrollbar_for(theme, "PerformanceSidebar", cx));
+                .child(if side_x_off > 0.5 {
+                    self.h_scrollbar(theme, cx, side_x, side_x_off, strip_w)
+                } else {
+                    div()
+                });
             // CPU page: Total <-> Logical-processors toggle chips (TM parity).
             let chips = if self.perf_sel == performance::PerfSel::Cpu {
                 let total_active = self.cpu_view == performance::CpuView::Total;
@@ -3976,7 +4002,11 @@ impl Render for ProcessesView {
                                 &self.perf_stats_scroll,
                             ))),
                             )
-                            .child(if stats_w > 0.0 {
+                            // owner round 12: page h-strip only when the stat row
+                            // actually overflows (was painted always -> "always
+                            // visible" complaint).
+                            .child(if stats_off > 0.5 {
+
                                 self.h_scrollbar(theme, cx, stats_x, stats_off, stats_w)
                             } else {
                                 div()
