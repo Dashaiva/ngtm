@@ -7241,6 +7241,38 @@ mod performance_tests {
     /// round 16 regression: the memory page resolves WMI hardware statics
     /// (installed / speed / slots / form factor) and the Mem arm renders with the
     /// composition bar without panicking.
+    /// owner round 18: the disk card carries the TM-parity statics (formatted,
+    /// system-disk / page-file flags, media type) and renders without panicking.
+    #[test]
+    fn perf_disk_page_tm_statics_render() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Performance".to_string();
+            v.perf_sel = performance::PerfSel::Disk(0);
+            cx.notify();
+        });
+        for _ in 0..2 {
+            win.update(|v, _, cx| {
+                v.apply_frame(synthetic_frame(vec![sproc(999_105, 4, "perf-drive.exe", false)]));
+                cx.notify();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        win.draw();
+        let d0 = win
+            .read(|v, _| {
+                v.perf_data
+                    .as_ref()
+                    .and_then(|d| d.disks.iter().find(|x| x.index == 0).cloned())
+            })
+            .expect("no disk 0 statics");
+        assert!(d0.formatted_bytes > 0, "formatted size not resolved");
+        // This machine: C: lives on disk 3, the page file on disk 4 (F:).
+        assert!(!d0.is_system, "disk 0 must not be the system disk");
+        assert!(!d0.has_pagefile, "disk 0 must not host the page file");
+        assert!(d0.media == "HDD" || d0.media.is_empty(), "bad media {}", d0.media);
+    }
+
     #[test]
     fn perf_mem_page_hw_statics_and_composition() {
         let (_app, mut win) = open_view();

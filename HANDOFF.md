@@ -1,6 +1,29 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — round 17 (mem strip scroll fix)
+## Current state (2026-12-12) — round 18 (disk card parity)
+
+- **Round 18 (owner 19:57):** disk card TM parity. Missing elements were:
+  Average response time, Formatted, System disk, Page file, Type as "HDD (SATA)".
+  - **Avg response time:** new PDH counter `\PhysicalDisk(*)\Avg. Disk sec/Transfer`
+    (Key::DiskResp), ×1000 → `DiskLive.resp_ms`.
+  - **Formatted / System disk / Page file / media:** `disk_extras()` in perf_data.rs —
+    WMI one-shot: SystemDirectory letter; PageFileUsage(+Setting fallback); association
+    chain Win32_DiskDriveToDiskPartition → Win32_LogicalDiskToPartition (Antecedent/
+    Dependent arrive as `Variant::String` paths — probe-verified); Win32_LogicalDisk.Size
+    summed per disk; MSFT_PhysicalDisk (ROOT\Microsoft\Windows\Storage namespace, via
+    `with_namespace_path`) DeviceId=index, MediaType UI2: 3=HDD, 4=SSD, 0=unspecified.
+    Any failed query degrades to defaults (R6/R7).
+  - **Layout:** packed rows [Active time, Read speed | Average response time, Write
+    speed] + kv column right of Active time (Capacity/Formatted/System disk/Page file/
+    Type). Volume row dropped (header carries the letter). Via stat_block_tail packed.
+- **Gotchas:** `if let Ok(x): Result<..> =` is illegal (pattern ascription) — use
+  turbofish `raw_query::<T>(...)`; r#".."# content ending in `"` before the `"#`
+  terminator collides; PS 5.1 mangles inline `$`/quotes (always .py scripts).
+- Suite platform **61/0**, UI **184/0**, commit **ceec613**, pid **8704** (WS 73 MB,
+  responding). WMI statics test now takes ~60s (association queries) — normal.
+- **Next:** owner visual test of disk cards.
+
+## Previous state — round 17 (mem strip scroll fix)
 
 - **Round 17 (owner 19:44):** strip placement was right but dragging did not scroll.
   Headless probes proved `ScrollHandle::set_offset` never sticks for these wrappers
