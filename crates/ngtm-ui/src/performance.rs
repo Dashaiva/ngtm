@@ -622,6 +622,11 @@ fn caption_row(theme: Theme, left: &str, right: &str) -> gpui::Div {
 /// Dense stat block: inline "label: value" rows in two columns (TM info-column style) —
 /// tight and dense so pages stay short enough to avoid scrolling.
 fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Div {
+    stat_block_tail(theme, rows, None)
+}
+
+/// stat_block card + an optional third column inside the same card (mem hw stats).
+fn stat_block_tail(theme: Theme, rows: Vec<(&str, String)>, tail: Option<gpui::Div>) -> gpui::Div {
     let half = rows.len().div_ceil(2);
     let (left, right) = rows.split_at(half.min(rows.len()));
     let col = |rs: &[(&str, String)]| {
@@ -640,7 +645,7 @@ fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Div {
                     .child(div().text_color(rgb(theme.text)).child(v.clone()))
             }))
     };
-    div()
+    let mut d = div()
         .flex()
         .gap(px(tokens::spacing::S16))
         .flex_shrink_0()
@@ -650,7 +655,11 @@ fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Div {
         .border_1()
         .border_color(rgb(theme.line))
         .child(col(left))
-        .child(col(right))
+        .child(col(right));
+    if let Some(t) = tail {
+        d = d.child(t);
+    }
+    d
 }
 
 /// Big-number stat (TM CPU page style): caption over a large value.
@@ -922,12 +931,7 @@ pub fn page(
                 })
                 .child(comp_bar);
             if !rows.is_empty() {
-                let mut stats = div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(tokens::spacing::S16))
-                    .child(div().flex_grow(4.0).min_w(px(0.)).child(stat_block(theme, rows)));
-                if let Some(h) = hw {
+                let hw_col = hw.map(|h| {
                     let reserved =
                         snap.map(|s| h.installed_bytes.saturating_sub(s.mem.total)).unwrap_or(0);
                     let hw_rows: Vec<(&str, String)> = vec![
@@ -960,34 +964,32 @@ pub fn page(
                             if reserved > 0 { fmt_bytes(reserved) } else { em.clone() },
                         ),
                     ];
-                    stats = stats.child(
-                        div()
-                            .flex_grow(2.0)
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(tokens::spacing::S8))
-                            .children(hw_rows.iter().map(|(l, v)| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(tokens::type_scale::CAPTION))
-                                            .text_color(rgb(theme.text_tertiary))
-                                            .child(l.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(tokens::type_scale::CAPTION))
-                                            .text_color(rgb(theme.text_secondary))
-                                            .child(v.clone()),
-                                    )
-                            })),
-                    );
-                }
-                el = el.child(stats);
+                    div()
+                        .flex_grow(0.75)
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(tokens::spacing::S8))
+                        .children(hw_rows.iter().map(|(l, v)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(tokens::type_scale::CAPTION))
+                                        .text_color(rgb(theme.text_tertiary))
+                                        .child(l.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(tokens::type_scale::CAPTION))
+                                        .text_color(rgb(theme.text_secondary))
+                                        .child(v.clone()),
+                                )
+                        }))
+                });
+                el = el.child(stat_block_tail(theme, rows, hw_col));
             }
             el
         }
