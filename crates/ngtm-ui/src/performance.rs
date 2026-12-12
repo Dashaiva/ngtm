@@ -704,45 +704,34 @@ pub fn page(
                         .into_any_element()
                 }
             };
-            let left = match snap {
-                Some(s) => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(tokens::spacing::S12))
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(tokens::spacing::S24))
-                            .flex_shrink_0()
-                            .child(big_stat(theme, "Utilization", format!("{:.0}%", s.cpu_total_pct)))
-                            .child(big_stat(theme, "Speed", if mhz > 0.0 { fmt_ghz(mhz) } else { em.clone() })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(tokens::spacing::S24))
-                            .flex_shrink_0()
-                            .child(big_stat(theme, "Processes", s.procs.to_string()))
-                            .child(big_stat(theme, "Threads", s.threads.to_string()))
-                            .child(big_stat(theme, "Handles", s.handles.to_string())),
-                    )
-                    .child(big_stat(theme, "Up time", fmt_uptime(s.uptime_ms)))
-                    .into_any_element(),
-                None => div().into_any_element(),
-            };
-            let right_rows: Vec<(&str, String)> = match data {
-                Some(d) => {
-                    let mut v = vec![
-                        ("Base speed", fmt_ghz(d.cpu.base_mhz as f64)),
-                        ("Sockets", d.cpu.sockets.to_string()),
-                        ("Cores", d.cpu.cores.to_string()),
-                        ("Logical processors", d.cpu.logical.to_string()),
-                        (
-                            "Virtualization",
-                            if d.cpu.virtualization { "Enabled".into() } else { "Disabled".into() },
-                        ),
-                    ];
+            // owner round 13: compact label/value rows (the memory/disk pattern) instead
+            // of big stats + a wide detail card — narrow panes read without scrolling.
+            let rows: Vec<(&str, String)> = {
+                let mut v: Vec<(&str, String)> = Vec::new();
+                if let Some(s) = snap {
+                    v.push(("Utilization", format!("{:.0}%", s.cpu_total_pct)));
+                    v.push((
+                        "Speed",
+                        if mhz > 0.0 { fmt_ghz(mhz) } else { em.clone() },
+                    ));
+                    v.push(("Processes", s.procs.to_string()));
+                    v.push(("Threads", s.threads.to_string()));
+                    v.push(("Handles", s.handles.to_string()));
+                    v.push(("Up time", fmt_uptime(s.uptime_ms)));
+                }
+                if let Some(d) = data {
+                    v.push(("Base speed", fmt_ghz(d.cpu.base_mhz as f64)));
+                    v.push(("Sockets", d.cpu.sockets.to_string()));
+                    v.push(("Cores", d.cpu.cores.to_string()));
+                    v.push(("Logic. processors", d.cpu.logical.to_string()));
+                    v.push((
+                        "Virtualization",
+                        if d.cpu.virtualization {
+                            "Enabled".into()
+                        } else {
+                            "Disabled".into()
+                        },
+                    ));
                     for c in &d.cpu.caches {
                         v.push((
                             match c.level {
@@ -757,14 +746,8 @@ pub fn page(
                             fmt_cache(c.size_bytes),
                         ));
                     }
-                    v
                 }
-                None => vec![],
-            };
-            let right = if right_rows.is_empty() {
-                div().into_any_element()
-            } else {
-                stat_block(theme, right_rows).into_any_element()
+                v
             };
             div()
                 .w_full()
@@ -775,24 +758,18 @@ pub fn page(
                 .child(caption_row(theme, "% Utilization", "100%"))
                 .child(graph)
                 .child(
-                    // Own horizontal scroll box: the big-stat row's min-content exceeds a
-                    // narrow pane and taffy doesn't report nested overflow to the column
-                    // handle — the row scrolls on its own (Processes-list pattern).
+                    // The scroll box stays as an overflow safety net (the round-12 strip
+                    // appears only when something still overflows).
                     div()
                         .id("perf-stats-scroll")
                         .w_full()
                         .overflow_x_scroll()
                         .track_scroll(stats_scroll)
-                        .child(
+                        .child(if rows.is_empty() {
                             div()
-                                .flex()
-                                .justify_between()
-                                .items_start()
-                                .gap(px(tokens::spacing::S24))
-                                .flex_shrink_0()
-                                .child(left)
-                                .child(right),
-                        ),
+                        } else {
+                            stat_block(theme, rows)
+                        }),
                 )
         }
         PerfSel::Mem => {

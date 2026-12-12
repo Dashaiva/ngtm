@@ -1,6 +1,16 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 12 (auto-hide bars + card h-scroll)
+## Current state (2026-12-12) — Performance tab parity round 13 (per-bar drag + CPU rows)
+
+- **Round 13 (owner 16:28 UTC):** (1) thumb drags dispatch by the GRABBED bar
+  (ThumbDrag.page), not active_page — sidebar scrollbar scrolls the cards, page bar
+  scrolls the page (v + h dispatch, sidebar h-strip moves sidebar handle x);
+  (2) boundary invisible even on hover (↔ cursor only);
+  (3) CPU page: big stats + wide detail card replaced by compact stat_block rows
+  (memory/disk pattern) — readable at min width, no forced h-scroll. Suite 181/0,
+  pid 5032. Regression: catcher_vertical_thumb_drags_per_bar.
+
+## Previous state — round 12 (auto-hide bars + card h-scroll)
 
 - **Round 12 (owner 16:09 UTC):** (1a) sidebar v-scrollbar only on overflow — round 5/6
   always-visible groove retired, hidden strip = zero width; (1b) card area scrolls

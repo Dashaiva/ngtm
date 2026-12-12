@@ -750,13 +750,16 @@ struct MenuState {
 
 /// Snapshot of the geometry at thumb-drag start, so the drag math doesn't depend on
 /// mid-drag relayouts. Axis-agnostic: vertical uses y/mouse-y, horizontal uses x.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ThumbDrag {
     start_mouse: f32,
     start_offset: f32,
     track_len: f32,
     content_len: f32,
     max_off: f32,
+    /// Which bar was grabbed — dispatch is per bar, not per active page
+    /// (owner round 13: the sidebar bar must scroll the cards, not the page).
+    page: String,
 }
 
 /// Scrollbar track width and minimum thumb length (px).
@@ -2461,6 +2464,7 @@ impl ProcessesView {
                         track_len: track_h,
                         content_len: track_h + max_y,
                         max_off: max_y,
+                        page: page.clone(),
                     });
                     cx.notify();
                 }));
@@ -2484,6 +2488,7 @@ impl ProcessesView {
         scroll_x: f32,
         overflow_x: f32,
         viewport_w: f32,
+        page: &'static str,
     ) -> gpui::Div {
         let mut sb = div().w(px(viewport_w)).h(px(SB_W)).flex().flex_shrink_0().bg(rgb(theme.wash));
         // Same min <= max guard as the vertical thumb (tiny-window crash, owner 2026-12-11).
@@ -2505,6 +2510,7 @@ impl ProcessesView {
                     track_len: viewport_w,
                     content_len: viewport_w + overflow_x,
                     max_off: overflow_x,
+                    page: page.to_string(),
                 });
                 cx.notify();
             }));
@@ -3796,7 +3802,7 @@ impl Render for ProcessesView {
                     // children, squashing the 12px scrollbar.
                 );
             if overflow_x > 0.5 {
-                content = content.child(self.h_scrollbar(theme, cx, self.scroll_x, overflow_x, viewport_w));
+                content = content.child(self.h_scrollbar(theme, cx, self.scroll_x, overflow_x, viewport_w, "Processes"));
             }
         } else if self.active_page == "Performance" {
             // Parity build: per-component sidebar + the selected resource page (graph +
@@ -3877,9 +3883,7 @@ impl Render for ProcessesView {
                 .w(px(6.))
                 .flex_shrink_0()
                 .cursor_col_resize()
-                // owner round 12: invisible at rest — keep the drag hit-area and the
-                // hover tint so resizing stays discoverable without painting a bar.
-                .hover(|d| d.bg(rgb(theme.text_tertiary)))
+                // owner round 13: invisible even on hover — the ↔ cursor is the only cue.
                 .on_mouse_down(MouseButton::Left, cx.listener(
                     move |this, event: &MouseDownEvent, _, cx| {
                         this.perf_sidebar_drag = Some((event.position.x.as_f32(), this.perf_sidebar_w));
@@ -3924,7 +3928,7 @@ impl Render for ProcessesView {
                         .child(self.scrollbar_for(theme, "PerformanceSidebar", cx))
                 )
                 .child(if side_x_off > 0.5 {
-                    self.h_scrollbar(theme, cx, side_x, side_x_off, strip_w)
+                    self.h_scrollbar(theme, cx, side_x, side_x_off, strip_w, "PerformanceSidebar")
                 } else {
                     div()
                 });
@@ -4007,7 +4011,7 @@ impl Render for ProcessesView {
                             // visible" complaint).
                             .child(if stats_off > 0.5 {
 
-                                self.h_scrollbar(theme, cx, stats_x, stats_off, stats_w)
+                                self.h_scrollbar(theme, cx, stats_x, stats_off, stats_w, "Performance")
                             } else {
                                 div()
                             }),
@@ -4076,6 +4080,7 @@ impl Render for ProcessesView {
                     self.startup_cols.scroll_x,
                     overflow,
                     viewport_w,
+                    "Startup",
                 ));
             }
             content = content.child(page_col);
@@ -4135,6 +4140,7 @@ impl Render for ProcessesView {
                     self.services_cols.scroll_x,
                     overflow,
                     viewport_w,
+                    "Services",
                 ));
             }
             content = content.child(page_col);
@@ -4207,6 +4213,7 @@ impl Render for ProcessesView {
                     self.users_cols.scroll_x,
                     overflow,
                     viewport_w,
+                    "Users",
                 ));
             }
             content = content.child(page_col);
@@ -4698,7 +4705,7 @@ impl Render for ProcessesView {
                         cx.notify();
                         return;
                     }
-                    if let Some(drag) = this.thumb_drag {
+                    if let Some(drag) = this.thumb_drag.clone() {
                         let dy = event.position.y.as_f32() - drag.start_mouse;
                         let scale = if drag.track_len > 0.0 {
                             drag.content_len / drag.track_len
@@ -4706,12 +4713,14 @@ impl Render for ProcessesView {
                             1.0
                         };
                         let new_y = (drag.start_offset - dy * scale).clamp(-drag.max_off, 0.0);
-                        // The vertical scrollbar is shared by every page (owner 2026-12-11) —
-                        // the drag moves the active page's handle (same dispatch pattern as
-                        // the horizontal thumb below).
-                        match this.active_page.as_str() {
+                        // owner round 13: dispatch by the bar that was grabbed (drag.page),
+                        // not the active page — the sidebar bar scrolls the cards.
+                        match drag.page.as_str() {
                             "Performance" => this
                                 .perf_scroll
+                                .set_offset(point(px(0.0), px(new_y))),
+                            "PerformanceSidebar" => this
+                                .perf_sidebar_scroll
                                 .set_offset(point(px(0.0), px(new_y))),
                             "Startup" => this
                                 .startup_scroll
@@ -4730,7 +4739,7 @@ impl Render for ProcessesView {
                         cx.notify();
                         return;
                     }
-                    if let Some(drag) = this.h_thumb_drag {
+                    if let Some(drag) = this.h_thumb_drag.clone() {
                         let dx = event.position.x.as_f32() - drag.start_mouse;
                         let scale = if drag.track_len > 0.0 {
                             drag.content_len / drag.track_len
@@ -4738,9 +4747,14 @@ impl Render for ProcessesView {
                             1.0
                         };
                         let new_off = (drag.start_offset + dx * scale).clamp(0.0, drag.max_off);
-                        // The horizontal scrollbar is shared by every tabular page (2.9) —
-                        // the drag moves the active page's offset.
-                        match this.active_page.as_str() {
+                        // owner round 13: dispatch by the grabbed bar (drag.page); the
+                        // sidebar strip moves the sidebar handle's x offset.
+                        match drag.page.as_str() {
+                            "PerformanceSidebar" => {
+                                let cur_y = this.perf_sidebar_scroll.offset().y.as_f32();
+                                this.perf_sidebar_scroll
+                                    .set_offset(point(px(new_off), px(cur_y)));
+                            }
                             "Processes" => this.scroll_x = new_off,
                             "Startup" => this.startup_cols.scroll_x = new_off,
                             "Services" => this.services_cols.scroll_x = new_off,
@@ -8216,12 +8230,12 @@ mod tab_column_tests {
     /// element, and every paint clamps it to [-scroll_max, 0] — a fitting page would clamp
     /// the dragged offset straight back to 0 (correct real-app behavior: no scroll range).
     #[test]
-    fn catcher_vertical_thumb_drags_per_active_page() {
+    fn catcher_vertical_thumb_drags_per_bar() {
         let (_app, mut win) = open_view();
-        // Services active with 300 rows (overflow): the drag moves the services handle,
-        // not the processes one.
+        // Round-13 regression: dispatch follows the GRABBED bar (drag.page), not the
+        // active page. Services-bar drag while Performance is active -> services handle.
         win.update(|v, _, cx| {
-            v.active_page = "Services".to_string();
+            v.active_page = "Performance".to_string();
             let base = synthetic_services();
             let many: Vec<services_page::ServiceRow> = (0..300)
                 .map(|i| services_page::ServiceRow {
@@ -8238,6 +8252,7 @@ mod tab_column_tests {
                 track_len: 200.0,
                 content_len: 400.0,
                 max_off: 200.0,
+                page: "Services".to_string(),
             });
             cx.notify();
         });
@@ -8258,9 +8273,9 @@ mod tab_column_tests {
             "mouse-up clears the drag"
         );
 
-        // Processes active (synthetic overflow): the same drag moves the processes handle.
+        // Processes-bar drag (Services active — dispatch must ignore the active page).
         win.update(|v, _, cx| {
-            v.active_page = "Processes".to_string();
+            v.active_page = "Services".to_string();
             let procs: Vec<ProcCounters> = (1..=200)
                 .map(|i| sproc(i, 1, &format!("Proc{i}"), true))
                 .collect();
@@ -8271,6 +8286,7 @@ mod tab_column_tests {
                 track_len: 200.0,
                 content_len: 400.0,
                 max_off: 200.0,
+                page: "Processes".to_string(),
             });
             cx.notify();
         });
