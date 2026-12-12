@@ -20,7 +20,10 @@
   ~1.1s like `performance_tab_samples_pdh_and_renders`).
 - New test `perf_mem_page_hw_statics_and_composition`. Suite **183/0**, commit **3bb31d3**,
   pid **11648** (WS 72.8 MB, responding).
-- **Next:** owner round-16 visual test; nothing queued.
+- **16d (owner 17:52):** a/b/c approved; hw stats moved inside the full-width text grid —
+  big-stats zone flex_grow(3) + hw zone flex_grow(2) tile the graph width, hw sits right of
+  the Cached/Paged/Non-paged column. Suite 183/0, commit 28633b7, pid 13564.
+- **Next:** owner round-16d visual test.
 
 ## Previous state — round 15b (hover tooltip fix + per-core boxes)
 
