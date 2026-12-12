@@ -23,12 +23,12 @@
 - **16d3 (owner 18:22):** narrow-window overlap fix: col_min 270/200 column floors +
   h-scroll strip around the card (commit d77f407).
 - **16d4 (19:01):** card min_w 790 experiment — superseded by 16e.
-- **16e (owner 19:13):** (1) scrollbar on the card itself (id + overflow_x_scroll +
-  track_scroll on stat_block_tail when tail present; chain must START with .id() or the
-  return type flips to Stateful<Div>); (2) columns pack at content width (flex_shrink_0,
-  gap S8) — no flex distribution; (3) hw rows use SECONDARY size + secondary/text colors
-  like the big stats. stat_block now returns Stateful<Div>; CPU empty branch got a matching
-  id. Suite 183/0, commit b3ee63c, pid 7172.
+- **16e (19:13):** packed content-width columns + hw fonts matched (commit b3ee63c).
+- **16f (owner 19:20):** two root causes found in the app's own scrollbar machinery:
+  (1) the h-thumb drag dispatch match had NO "Performance" case (fell into `_ => {}`)
+  → added, sets perf_stats_scroll x; (2) strip painted at page bottom → now passed as
+  `hstrip` into page() and appended as the card's last child for Mem (bottom strip is
+  CPU-only now). Suite 183/0, commit 76df25b, pid 4072.
 - **Next:** owner round-16d visual test.
 
 ## Previous state — round 15b (hover tooltip fix + per-core boxes)
