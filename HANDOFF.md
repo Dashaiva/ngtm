@@ -1,6 +1,15 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 2 (owner delta list)
+## Current state (2026-12-12) — Performance tab parity round 3 (owner asks: scroll, timeline, scaling, density)
+
+- **Round 3 (this commit):** sidebar scrolls on short windows (clipped NIC/GPU rows were
+  the "ethernet missing" report — data layer always had the Realtek; PDH instance list is
+  live, verified by `.git/perf_data_dump.txt`); timeline-window dropdown left of the gear
+  (Performance tab only; 30s…24h, default 60s) drives `PerfHist.cap` via `set_cap`;
+  graph scaling: percent metrics 0–100, memory 0–total, unknown-max metrics autoscale to
+  running max with the scale shown in the caption; stat blocks dense two-column inline.
+- **Round 2 (44ba25b):** sidebar thumbnails + detail lines; CPU Total/Logical toggle +
+  per-core grid; Handles/Virtualization/cache fields; warmup spike excluded from history.
 
 - **Owner-tested round 1, delta list closed this round:** sidebar items now carry mini
   activity-graph thumbnails (44×22 autoscaled sparks) + two-line rows ("CPU / 9% 4.20 GHz",
@@ -36,8 +45,8 @@
   per-core hist cap, adaptive Kbps/Mbps, char-based truncation); headless
   `performance_tab_samples_pdh_and_renders` drives the integrated path with live PDH;
   ignored `perf_data_dump` writes `.git/perf_data_dump.txt`.
-- **Delivered:** pid 12944 via schtasks "NGTM" (WS 72.8 MB, responding).
-- **Next:** owner test of round 2; then memory-composition + disk media-type + GPU-engine
+- **Delivered:** pid 6816 via schtasks "NGTM" (WS 72.3 MB, responding).
+- **Next:** owner test of round 3; then memory-composition + disk media-type + GPU-engine
   chunks; then remaining-tabs parity per the inventory.
 
 ## Current state (2026-12-11)

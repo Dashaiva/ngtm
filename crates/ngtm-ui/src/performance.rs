@@ -20,8 +20,8 @@ use std::collections::VecDeque;
 
 use crate::tokens::{self, accents, Theme};
 
-/// Retained history depth per component (~2 min at the 1 Hz visible tick).
-pub const HIST_CAP: usize = 120;
+/// Default timeline window (seconds of 1 Hz samples). The top-bar dropdown drives the cap.
+pub const DEFAULT_WINDOW: usize = 60;
 
 /// Sidebar selection. `Disk`/`Net`/`Gpu` carry the component index.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,8 +43,9 @@ pub enum CpuView {
 
 /// Per-component rolling history, pushed once per frame while the tab is active (warmup
 /// frames skipped by the caller — PDH's first collect can report a bogus spike).
-#[derive(Default)]
 pub struct PerfHist {
+    /// Retained samples per series = timeline window seconds (dropdown-driven).
+    pub cap: usize,
     pub cpu: VecDeque<f64>,
     /// One series per logical core (TM per-core grid).
     pub cpu_cores: Vec<VecDeque<f64>>,
@@ -57,6 +58,45 @@ pub struct PerfHist {
     pub gpus: Vec<VecDeque<f64>>,
 }
 
+impl Default for PerfHist {
+    fn default() -> Self {
+        Self {
+            cap: DEFAULT_WINDOW,
+            cpu: VecDeque::new(),
+            cpu_cores: Vec::new(),
+            mem_used: VecDeque::new(),
+            mem_total: 0,
+            disks: Vec::new(),
+            nets: Vec::new(),
+            gpus: Vec::new(),
+        }
+    }
+}
+
+/// Retain only the newest `cap` samples of every series (timeline dropdown change).
+pub fn set_cap(h: &mut PerfHist, cap: usize) {
+    fn trim<T>(q: &mut VecDeque<T>, cap: usize) {
+        while q.len() > cap {
+            q.pop_front();
+        }
+    }
+    h.cap = cap;
+    trim(&mut h.cpu, cap);
+    for q in h.cpu_cores.iter_mut() {
+        trim(q, cap);
+    }
+    trim(&mut h.mem_used, cap);
+    for q in h.disks.iter_mut() {
+        trim(q, cap);
+    }
+    for q in h.nets.iter_mut() {
+        trim(q, cap);
+    }
+    for q in h.gpus.iter_mut() {
+        trim(q, cap);
+    }
+}
+
 fn push_cap<T: Copy>(v: &mut VecDeque<T>, x: T, cap: usize) {
     if v.len() >= cap {
         v.pop_front();
@@ -66,33 +106,34 @@ fn push_cap<T: Copy>(v: &mut VecDeque<T>, x: T, cap: usize) {
 
 impl PerfHist {
     pub fn push(&mut self, s: &PerfSnapshot) {
-        push_cap(&mut self.cpu, s.cpu_total_pct, HIST_CAP);
+        let cap = self.cap;
+        push_cap(&mut self.cpu, s.cpu_total_pct, cap);
         while self.cpu_cores.len() < s.cpu_per_core.len() {
             self.cpu_cores.push(VecDeque::new());
         }
         for (i, v) in s.cpu_per_core.iter().enumerate() {
-            push_cap(&mut self.cpu_cores[i], *v, HIST_CAP);
+            push_cap(&mut self.cpu_cores[i], *v, cap);
         }
         let used = s.mem.total.saturating_sub(s.mem.avail.min(s.mem.total));
-        push_cap(&mut self.mem_used, used as f64, HIST_CAP);
+        push_cap(&mut self.mem_used, used as f64, cap);
         self.mem_total = s.mem.total;
         while self.disks.len() < s.disk.len() {
             self.disks.push(VecDeque::new());
         }
         for (i, d) in s.disk.iter().enumerate() {
-            push_cap(&mut self.disks[i], [d.active_pct, d.read_bps, d.write_bps], HIST_CAP);
+            push_cap(&mut self.disks[i], [d.active_pct, d.read_bps, d.write_bps], cap);
         }
         while self.nets.len() < s.net.len() {
             self.nets.push(VecDeque::new());
         }
         for (i, n) in s.net.iter().enumerate() {
-            push_cap(&mut self.nets[i], [n.rx_bps, n.tx_bps], HIST_CAP);
+            push_cap(&mut self.nets[i], [n.rx_bps, n.tx_bps], cap);
         }
         while self.gpus.len() < s.gpu.len() {
             self.gpus.push(VecDeque::new());
         }
         for (i, g) in s.gpu.iter().enumerate() {
-            push_cap(&mut self.gpus[i], g.util_pct, HIST_CAP);
+            push_cap(&mut self.gpus[i], g.util_pct, cap);
         }
     }
 }
@@ -465,39 +506,38 @@ fn caption_row(theme: Theme, left: &str, right: &str) -> gpui::Div {
         )
 }
 
-/// One stat row: label left (secondary), value right (primary), TM-style spacing.
-fn stat_row(theme: Theme, label: &str, value: &str) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .flex_shrink_0()
-        .child(
-            div()
-                .text_size(px(tokens::type_scale::SECONDARY))
-                .text_color(rgb(theme.text_secondary))
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .text_size(px(tokens::type_scale::BODY))
-                .text_color(rgb(theme.text))
-                .child(value.to_string()),
-        )
-}
-
+/// Dense stat block: inline "label: value" rows in two columns (TM info-column style) —
+/// tight and dense so pages stay short enough to avoid scrolling.
 fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Div {
+    let half = rows.len().div_ceil(2);
+    let (left, right) = rows.split_at(half.min(rows.len()));
+    let col = |rs: &[(&str, String)]| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .flex_1()
+            .min_w(px(0.))
+            .children(rs.iter().map(|(l, v)| {
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .text_size(px(tokens::type_scale::SECONDARY))
+                    .child(div().text_color(rgb(theme.text_secondary)).child(format!("{l}:")))
+                    .child(div().text_color(rgb(theme.text)).child(v.clone()))
+            }))
+    };
     div()
         .flex()
-        .flex_col()
-        .gap(px(tokens::spacing::S8))
+        .gap(px(tokens::spacing::S16))
         .flex_shrink_0()
-        .p(px(tokens::spacing::S12))
+        .p(px(tokens::spacing::S8))
         .rounded(px(tokens::radii::R8))
         .bg(rgb(theme.card))
         .border_1()
         .border_color(rgb(theme.line))
-        .children(rows.into_iter().map(|(l, v)| stat_row(theme, l, &v)))
+        .child(col(left))
+        .child(col(right))
 }
 
 /// Big-number stat (TM CPU page style): caption over a large value.
@@ -676,7 +716,7 @@ pub fn page(
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(tokens::spacing::S12))
+                .gap(px(tokens::spacing::S8))
                 .child(header(theme, "CPU", &device))
                 .child(caption_row(theme, "% Utilization", "100%"))
                 .child(graph)
@@ -717,13 +757,15 @@ pub fn page(
                 ],
                 None => vec![],
             };
+            let mem_scale =
+                if hist.mem_total > 0 { fmt_bytes(hist.mem_total) } else { String::new() };
             let mut el = div()
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(tokens::spacing::S12))
+                .gap(px(tokens::spacing::S8))
                 .child(header(theme, "Memory", ""))
-                .child(caption_row(theme, "Usage in use", ""))
+                .child(caption_row(theme, "Usage in use", &mem_scale))
                 .child(sparkline(series, y_max, GRAPH_H));
             if !rows.is_empty() {
                 el = el.child(stat_block(theme, rows));
@@ -753,6 +795,15 @@ pub fn page(
                 .get(i)
                 .map(|q| q.iter().map(|t| t[2] / (1024.0 * 1024.0)).collect())
                 .unwrap_or_default();
+            // Unknown max: autoscale to the running max of the visible window; the caption
+            // shows the current scale so the axis is never ambiguous.
+            let scale = {
+                let mx = read
+                    .iter()
+                    .fold(0.0f64, |a, b| a.max(*b))
+                    .max(write.iter().fold(0.0f64, |a, b| a.max(*b)));
+                if mx > 0.0 { format!("{mx:.1} MiB/s") } else { String::new() }
+            };
             let rows = match (info, live) {
                 (Some(info), Some(l)) => vec![
                     ("Type", info.bus.clone()),
@@ -774,7 +825,7 @@ pub fn page(
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(tokens::spacing::S12))
+                .gap(px(tokens::spacing::S8))
                 .child(header(theme, &format!("Disk {i}{vol}"), &device))
                 .child(caption_row(theme, "Active time", "100%"))
                 .child(sparkline(
@@ -782,7 +833,7 @@ pub fn page(
                     Some(100.0),
                     GRID_H + 16.0,
                 ))
-                .child(caption_row(theme, "Transfer rate", ""))
+                .child(caption_row(theme, "Transfer rate", &scale))
                 .child(sparkline(
                     vec![
                         SparkSeries { values: read, color: theme.accent, fill: None },
@@ -809,6 +860,14 @@ pub fn page(
                 .get(i)
                 .map(|q| q.iter().map(|t| mbps(t[1])).collect())
                 .unwrap_or_default();
+            // Unknown max: running-max autoscale; caption shows the current scale.
+            let scale = {
+                let mx = rx
+                    .iter()
+                    .fold(0.0f64, |a, b| a.max(*b))
+                    .max(tx.iter().fold(0.0f64, |a, b| a.max(*b)));
+                if mx > 0.0 { format!("{mx:.1} Mbps") } else { String::new() }
+            };
             let rows = match live {
                 Some(n) => vec![
                     ("Link speed", fmt_link_speed(n.speed_bps)),
@@ -821,9 +880,9 @@ pub fn page(
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(tokens::spacing::S12))
+                .gap(px(tokens::spacing::S8))
                 .child(header(theme, "Network", &device))
-                .child(caption_row(theme, "Throughput", ""))
+                .child(caption_row(theme, "Throughput", &scale))
                 .child(sparkline(
                     vec![
                         SparkSeries { values: rx, color: theme.accent, fill: None },
@@ -858,7 +917,7 @@ pub fn page(
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(tokens::spacing::S12))
+                .gap(px(tokens::spacing::S8))
                 .child(header(theme, "GPU", &device))
                 .child(caption_row(theme, "GPU utilization", "100%"))
                 .child(sparkline(
@@ -991,19 +1050,39 @@ mod tests {
     fn hist_push_and_cap() {
         let mut h = PerfHist::default();
         let snap = snap_fixture();
-        for _ in 0..(HIST_CAP + 30) {
+        for _ in 0..(DEFAULT_WINDOW + 30) {
             h.push(&snap);
         }
-        assert_eq!(h.cpu.len(), HIST_CAP);
+        assert_eq!(h.cpu.len(), DEFAULT_WINDOW);
         assert_eq!(h.cpu_cores.len(), 4);
-        assert_eq!(h.cpu_cores[0].len(), HIST_CAP);
-        assert_eq!(h.mem_used.len(), HIST_CAP);
+        assert_eq!(h.cpu_cores[0].len(), DEFAULT_WINDOW);
+        assert_eq!(h.mem_used.len(), DEFAULT_WINDOW);
         assert_eq!(h.disks.len(), 1);
-        assert_eq!(h.disks[0].len(), HIST_CAP);
+        assert_eq!(h.disks[0].len(), DEFAULT_WINDOW);
         assert_eq!(h.nets.len(), 1);
         assert_eq!(h.gpus.len(), 1);
         assert_eq!(h.mem_total, 16 * 1024 * 1024 * 1024);
-        assert_eq!(h.cpu[HIST_CAP - 1], 42.0);
+        assert_eq!(h.cpu[DEFAULT_WINDOW - 1], 42.0);
+    }
+
+    #[test]
+    fn set_cap_trims_to_window() {
+        let mut h = PerfHist::default();
+        let snap = snap_fixture();
+        for _ in 0..200 {
+            h.push(&snap);
+        }
+        assert_eq!(h.cpu.len(), DEFAULT_WINDOW);
+        set_cap(&mut h, 30);
+        assert_eq!(h.cpu.len(), 30);
+        assert_eq!(h.cpu_cores[0].len(), 30);
+        assert_eq!(h.mem_used.len(), 30);
+        set_cap(&mut h, 500);
+        assert_eq!(h.cpu.len(), 30, "growing the window keeps what exists");
+        for _ in 0..100 {
+            h.push(&snap);
+        }
+        assert_eq!(h.cpu.len(), 130);
     }
 
     #[test]

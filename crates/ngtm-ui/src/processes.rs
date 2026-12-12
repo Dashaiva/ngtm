@@ -133,6 +133,12 @@ pub struct ProcessesView {
     perf_hist: performance::PerfHist,
     /// CPU page graph view: Total line vs per-core grid (TM toggle).
     cpu_view: performance::CpuView,
+    /// Timeline window in seconds driving every perf graph cap (top-bar dropdown).
+    perf_window: usize,
+    /// Timeline dropdown open state.
+    perf_menu_open: bool,
+    /// Perf sidebar vertical scroll handle (rows clipped out of view on short windows).
+    perf_sidebar_scroll: ScrollHandle,
     pub(crate) startup_scroll: ScrollHandle,
     pub(crate) services_scroll: ScrollHandle,
     pub(crate) details_scroll: ScrollHandle,
@@ -311,6 +317,29 @@ fn toggle_sort(current: Option<SortSpec>, col: SortColumn) -> Option<SortSpec> {
 /// [`ProcessesView::max_col_w`] — a fixed cap would contradict the viewport-driven Name
 /// initial width (owner test, 2026-12-11).
 const MIN_COL_W: [f32; 6] = [120.0, 40.0, 40.0, 48.0, 88.0, 116.0];
+/// Timeline window options (seconds) for the perf-graphs dropdown (owner 2026-12-12).
+const PERF_WINDOWS: [usize; 12] =
+    [30, 60, 180, 300, 600, 1800, 3600, 7200, 14400, 28800, 57600, 86400];
+
+/// Short label for a timeline window in seconds.
+fn window_label(secs: usize) -> &'static str {
+    match secs {
+        30 => "30s",
+        60 => "60s",
+        180 => "3m",
+        300 => "5m",
+        600 => "10m",
+        1800 => "30m",
+        3600 => "1h",
+        7200 => "2h",
+        14400 => "4h",
+        28800 => "8h",
+        57600 => "16h",
+        86400 => "24h",
+        _ => "60s",
+    }
+}
+
 /// Boundary-strip width between columns; rows carry matching spacers so header and cells
 /// stay pixel-aligned. 7px (owner request 2026-12-11: a more generous grab target than the
 /// original 3px — +2px on either side of the boundary makes the col-resize cursor easier to
@@ -831,6 +860,9 @@ impl ProcessesView {
             perf_sel: performance::PerfSel::Cpu,
             perf_hist: performance::PerfHist::default(),
             cpu_view: performance::CpuView::default(),
+            perf_window: performance::DEFAULT_WINDOW,
+            perf_menu_open: false,
+            perf_sidebar_scroll: ScrollHandle::new(),
             startup_scroll: ScrollHandle::new(),
             services_scroll: ScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
@@ -2362,6 +2394,7 @@ impl ProcessesView {
     ) -> gpui::Div {
         let handle: ScrollHandle = match page {
             "Performance" => self.perf_scroll.clone(),
+            "PerformanceSidebar" => self.perf_sidebar_scroll.clone(),
             "Startup" => self.startup_scroll.clone(),
             "Services" => self.services_scroll.clone(),
             "Details" => self.details_scroll.clone(),
@@ -2699,6 +2732,64 @@ impl ProcessesView {
     /// themselves. Panel contents are target-dependent (2.c2): process rows offer the
     /// terminate/efficiency actions; service rows offer Start/Stop/Restart gated by the row's
     /// state (unavailable ones greyed, TM-style).
+    /// Timeline dropdown: dismiss layer + top-right panel (menu_layer idiom: a
+    /// full-window catcher closes on any click outside the panel rect).
+    fn timeline_layer(&self, window: &mut Window, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let item_h = tokens::heights::CTRL_MD as f32;
+        let pad = tokens::spacing::S4 as f32 * 2.0;
+        let panel_w = 130.0;
+        let est_h = PERF_WINDOWS.len() as f32 * item_h + pad;
+        let win = window.bounds().size;
+        let x = (win.width.as_f32() - panel_w - 96.0).max(8.0);
+        let y = (widgets::TOPBAR_H + 4.0).min(win.height.as_f32() - est_h - 8.0).max(8.0);
+        let dismiss = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            let ex = event.position.x.as_f32();
+            let ey = event.position.y.as_f32();
+            if !(ex >= x && ex <= x + panel_w && ey >= y && ey <= y + est_h) {
+                this.perf_menu_open = false;
+                cx.notify();
+            }
+        });
+        let layer = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(MouseButton::Left, dismiss);
+        let mut panel = div()
+            .absolute()
+            .top(px(y))
+            .left(px(x))
+            .w(px(panel_w))
+            .flex()
+            .flex_col()
+            .py(px(tokens::spacing::S4))
+            .bg(rgb(theme.overlay))
+            .rounded(px(tokens::radii::R12))
+            .shadow_lg();
+        for secs in PERF_WINDOWS {
+            let active = secs == self.perf_window;
+            let item = div()
+                .h(px(item_h))
+                .flex()
+                .items_center()
+                .px(px(tokens::spacing::S12))
+                .cursor_pointer()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(if active { theme.accent } else { theme.text }))
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child(window_label(secs).to_string());
+            panel = panel.child(item.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.perf_window = secs;
+                performance::set_cap(&mut this.perf_hist, secs);
+                this.perf_menu_open = false;
+                cx.notify();
+            })));
+        }
+        layer.child(panel)
+    }
+
     fn menu_layer(
         &self,
         menu: &MenuState,
@@ -3693,9 +3784,7 @@ impl Render for ProcessesView {
                 self.perf_data.as_ref(),
                 &self.perf_hist,
             );
-            let mut sidebar = div()
-                .w(px(190.))
-                .flex_shrink_0()
+            let mut sidebar_rows = div()
                 .flex()
                 .flex_col()
                 .gap(px(tokens::spacing::S4))
@@ -3746,8 +3835,24 @@ impl Render for ProcessesView {
                     this.perf_sel = sel;
                     cx.notify();
                 }));
-                sidebar = sidebar.child(row);
+                sidebar_rows = sidebar_rows.child(row);
             }
+            // Scrollable sidebar (owner 2026-12-12: on short windows the NIC/GPU rows
+            // clipped out of view — the "ethernet adapter is missing" report).
+            let sidebar = div()
+                .w(px(190.))
+                .flex_shrink_0()
+                .flex()
+                .child(
+                    div()
+                        .id("perf-sidebar")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.perf_sidebar_scroll)
+                        .child(sidebar_rows),
+                )
+                .child(self.scrollbar_for(theme, "PerformanceSidebar", cx));
             // CPU page: Total <-> Logical-processors toggle chips (TM parity).
             let chips = if self.perf_sel == performance::PerfSel::Cpu {
                 let total_active = self.cpu_view == performance::CpuView::Total;
@@ -4346,12 +4451,39 @@ impl Render for ProcessesView {
             // search pill centers in the freed space).
             div().flex().items_center()
         };
+        // Timeline-window dropdown (owner 2026-12-12): left of the gear, Performance tab
+        // only — it drives every perf graph's history cap.
+        let timeline_btn = if self.active_page == "Performance" {
+            let mut b = div()
+                .id("perf-window-btn")
+                .px(px(tokens::spacing::S8))
+                .h(px(tokens::heights::CTRL_MD))
+                .rounded(px(tokens::radii::R8))
+                .border_1()
+                .border_color(rgb(theme.line_strong))
+                .flex()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(theme.text_secondary))
+                .child(window_label(self.perf_window).to_string());
+            b = b.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.perf_menu_open = !this.perf_menu_open;
+                cx.notify();
+            }));
+            b
+        } else {
+            div().id("perf-window-slot")
+        };
         // The settings gear trails the page actions on EVERY page (3.1).
         let trailing = div()
             .flex()
             .items_center()
             .gap_2()
             .child(trailing)
+            .child(timeline_btn)
             .child(settings_btn);
 
         let mut root = div()
@@ -4519,6 +4651,9 @@ impl Render for ProcessesView {
         }
         if let Some(menu) = self.menu.clone() {
             root = root.child(self.menu_layer(&menu, window, cx));
+        }
+        if self.perf_menu_open {
+            root = root.child(self.timeline_layer(window, cx));
         }
         // Dialog z-layer (200) sits above the menu layer (100) — they are mutually exclusive
         // in practice (opening one clears the other's trigger paths), render order just makes
@@ -6826,6 +6961,25 @@ mod performance_tests {
         assert!(has_snap, "perf snapshot never sampled");
         assert!(items >= 2, "sidebar has only {} items", items);
         assert!(hist_len >= 1, "perf history never pushed");
+    }
+
+    /// Timeline dropdown + scrollable sidebar render (owner 2026-12-12 round-3 asks):
+    /// the menu layer and the window change must not panic, headless.
+    #[test]
+    fn perf_timeline_menu_and_sidebar_scroll_render() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Performance".to_string();
+            v.perf_menu_open = true;
+            cx.notify();
+        });
+        win.draw();
+        win.update(|v, _, cx| {
+            v.perf_menu_open = false;
+            performance::set_cap(&mut v.perf_hist, 30);
+            cx.notify();
+        });
+        win.draw();
     }
 
     /// Small-window resilience (owner crash report pattern): the card stack must survive a
