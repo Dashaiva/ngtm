@@ -869,7 +869,7 @@ impl ProcessesView {
             perf_window: performance::DEFAULT_WINDOW,
             perf_menu_open: false,
             perf_sidebar_scroll: ScrollHandle::new(),
-            perf_sidebar_w: 220.0,
+            perf_sidebar_w: 200.0, // owner round 10: default fits the generic names
             perf_sidebar_drag: None,
             perf_stats_scroll: ScrollHandle::new(),
             startup_scroll: ScrollHandle::new(),
@@ -3864,6 +3864,21 @@ impl Render for ProcessesView {
             }
             // Scrollable sidebar (owner 2026-12-12: on short windows the NIC/GPU rows
             // clipped out of view — the "ethernet adapter is missing" report).
+            // Boundary strip (owner round 10: "should be to the left of the scroll bar
+            // next to it") lives INSIDE the sidebar, between the cards and the scrollbar.
+            let boundary = div()
+                .id("perf-sidebar-boundary")
+                .w(px(6.))
+                .flex_shrink_0()
+                .cursor_col_resize()
+                .bg(rgb(theme.line_strong))
+                .hover(|d| d.bg(rgb(theme.text_tertiary)))
+                .on_mouse_down(MouseButton::Left, cx.listener(
+                    move |this, event: &MouseDownEvent, _, cx| {
+                        this.perf_sidebar_drag = Some((event.position.x.as_f32(), this.perf_sidebar_w));
+                        cx.notify();
+                    },
+                ));
             let sidebar = div()
                 .w(px(self.perf_sidebar_w))
                 .flex_shrink_0()
@@ -3882,22 +3897,8 @@ impl Render for ProcessesView {
                         .track_scroll(&self.perf_sidebar_scroll)
                         .child(sidebar_rows),
                 )
+                .child(boundary)
                 .child(self.scrollbar_for(theme, "PerformanceSidebar", cx));
-            // Boundary strip: drag to resize the hardware sidebar (owner round 4 — the
-            // page column shifts over as it resizes; the catcher keeps events window-wide).
-            let boundary = div()
-                .id("perf-sidebar-boundary")
-                .w(px(6.))
-                .flex_shrink_0()
-                .cursor_col_resize()
-                .bg(rgb(theme.line_strong))
-                .hover(|d| d.bg(rgb(theme.text_tertiary)))
-                .on_mouse_down(MouseButton::Left, cx.listener(
-                    move |this, event: &MouseDownEvent, _, cx| {
-                        this.perf_sidebar_drag = Some((event.position.x.as_f32(), this.perf_sidebar_w));
-                        cx.notify();
-                    },
-                ));
             // CPU page: Total <-> Logical-processors toggle chips (TM parity).
             let chips = if self.perf_sel == performance::PerfSel::Cpu {
                 let total_active = self.cpu_view == performance::CpuView::Total;
@@ -3936,7 +3937,6 @@ impl Render for ProcessesView {
                     .min_h(px(0.))
                     .flex()
                     .child(sidebar)
-                    .child(boundary)
                     // Page column: scroll box above, horizontal scrollbar strip at the
                     // BOTTOM (owner round 7: "put on the bottom").
                     .child(
