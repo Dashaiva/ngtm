@@ -7251,21 +7251,26 @@ mod performance_tests {
             v.perf_sel = performance::PerfSel::Disk(0);
             cx.notify();
         });
-        for _ in 0..2 {
+        // Extras arrive asynchronously (WMI chain ~60 s) — poll until merged.
+        let mut d0 = None;
+        for _ in 0..45 {
             win.update(|v, _, cx| {
                 v.apply_frame(synthetic_frame(vec![sproc(999_105, 4, "perf-drive.exe", false)]));
                 cx.notify();
             });
-            std::thread::sleep(std::time::Duration::from_millis(1100));
+            win.draw();
+            d0 = win
+                .read(|v, _| {
+                    v.perf_data
+                        .as_ref()
+                        .and_then(|d| d.disks.iter().find(|x| x.index == 0).cloned())
+                });
+            if d0.as_ref().map(|d| d.formatted_bytes > 0).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2000));
         }
-        win.draw();
-        let d0 = win
-            .read(|v, _| {
-                v.perf_data
-                    .as_ref()
-                    .and_then(|d| d.disks.iter().find(|x| x.index == 0).cloned())
-            })
-            .expect("no disk 0 statics");
+        let d0 = d0.expect("no disk 0 statics");
         assert!(d0.formatted_bytes > 0, "formatted size not resolved");
         // This machine: C: lives on disk 3, the page file on disk 4 (F:).
         assert!(!d0.is_system, "disk 0 must not be the system disk");

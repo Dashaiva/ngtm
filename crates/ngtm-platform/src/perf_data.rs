@@ -53,6 +53,7 @@ use std::time::Instant;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem;
+use std::sync::{Mutex, Once};
 
 /// Counter-group keys. Each maps to one PDH counter added once at construction.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -861,8 +862,45 @@ fn mem_hw_static() -> MemHardware {
     hw
 }
 
+/// Disk statics pre-warm: the WMI association chain takes ~60 s, so it must never run
+/// on the UI thread (owner 20:21: AppHang — Windows closed the hung app). Spawned once
+/// at app start (or first [`PerfData::new`]); the cached result is merged into the
+/// static disk list by [`PerfData::sample`] when it arrives. UI shows the degraded
+/// defaults ("—" / bus-only type) until then.
+static DISK_EXTRAS: Mutex<Option<Vec<DiskInfo>>> = Mutex::new(None);
+static DISK_EXTRAS_SPAWNED: Once = Once::new();
+
+/// Idempotent: spawns the collector thread at most once per process.
+pub fn prewarm_disk_extras() {
+    DISK_EXTRAS_SPAWNED.call_once(|| {
+        std::thread::spawn(|| {
+            let r = disk_extras(disks_static());
+            if let Ok(mut g) = DISK_EXTRAS.lock() {
+                *g = Some(r);
+            }
+        });
+    });
+}
+
+/// Move any finished extras into `disks` (by index); no-op until the thread lands.
+fn merge_disk_extras(disks: &mut [DiskInfo]) {
+    if let Ok(mut g) = DISK_EXTRAS.lock() {
+        if let Some(extra) = g.take() {
+            for e in extra {
+                if let Some(d) = disks.iter_mut().find(|x| x.index == e.index) {
+                    d.formatted_bytes = e.formatted_bytes;
+                    d.is_system = e.is_system;
+                    d.has_pagefile = e.has_pagefile;
+                    d.media = e.media;
+                }
+            }
+        }
+    }
+}
+
 impl PerfData {
     pub fn new() -> PerfData {
+        prewarm_disk_extras();
         let cpu = cpu_info();
         let disks = disk_extras(disks_static());
         let nets = nets_static();
@@ -888,6 +926,7 @@ impl PerfData {
 
     /// One live tick. `procs`/`threads` are the frame's totals (no extra enumeration).
     pub fn sample(&mut self, procs: usize, threads: u32) -> PerfSnapshot {
+        merge_disk_extras(&mut self.disks);
         // SAFETY: collect advances every counter in the query once; reads parse the exact
         // buffers PDH reports. First call after construction yields zeros (no delta yet).
         unsafe {

@@ -167,6 +167,9 @@ fn ui() {
         eprintln!("NGTM is already running.");
         std::process::exit(0);
     }
+    // owner 20:21: the disk-statics WMI chain is slow (~60 s) — pre-warm it off the
+    // UI thread at startup so the Performance tab never blocks.
+    ngtm_platform::perf_data::prewarm_disk_extras();
     ngtm_ui::run();
 }
 
