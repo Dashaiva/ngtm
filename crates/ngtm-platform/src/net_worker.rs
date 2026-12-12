@@ -3,7 +3,10 @@
 //!
 //! Owner decision 2026-12-11 (option A): **on-demand UAC elevated child**, the established
 //! 2.c4 pattern. Enabling Net spawns `ngtm --net-worker <outfile> <parent-pid> [stopflag]` through the
-//! `runas` verb (one UAC prompt = the user's consent gate); the child runs an ETW
+//! `runas` verb (one UAC prompt = the user's consent gate) **on a background thread** —
+//! `ShellExecuteExW` blocks the calling thread while the dialog is up (the shell pumps
+//! messages), so calling it inline from the click handler killed the gpui frame pump
+//! (owner freeze, 2026-12-12, heartbeat-proven). The child runs an ETW
 //! real-time session against `Microsoft-Windows-Kernel-Network`, aggregates per-pid byte
 //! counters, and appends cumulative `NET <pid> <sent> <recv>` lines to a temp file ~1 Hz.
 //! The parent tails that file on a background thread and turns the deltas into
@@ -161,14 +164,39 @@ pub fn rates_from_cumulative(
 // Parent side: spawn (UAC), tail, stop
 // ---------------------------------------------------------------------------
 
-/// A running net worker: the elevated child handle, its output file, and the tail thread.
+/// Pieces of a launched worker. The launch (and tail spawn) happens off the UI thread;
+/// the child handle crosses as a raw value because `HANDLE` is not `Send`.
+pub struct LaunchedWorker {
+    /// The elevated child process handle, as a raw value.
+    pub child: usize,
+    /// The stop flag the tail thread watches.
+    pub stop: std::sync::Arc<AtomicBool>,
+    /// The tail thread's update channel.
+    pub rx: Receiver<NetUpdate>,
+    /// The tail thread's join handle.
+    pub join: std::thread::JoinHandle<()>,
+}
+
+/// Outcome of the background launch: `Ok` once the child is up and the tail runs,
+/// `Err` with a human-readable message (declined UAC, spawn failure, ...).
+pub enum LaunchResult {
+    Ok(LaunchedWorker),
+    Err(String),
+}
+
+/// A running net worker: the elevated child handle, its output file, the tail thread,
+/// and the pending-launch receiver (Some until the background launch resolves).
 pub struct NetWorker {
     /// The elevated child process handle (closed exactly once by [`stop_net_worker`]).
+    /// Null while the launch is still pending (UAC dialog up) — [`net_worker_exited`]
+    /// treats null as "not exited", so a pending worker never trips the death path.
     pub child: HANDLE,
     /// The temp file the child appends to (deleted on stop).
     pub outfile: PathBuf,
     /// Rate/status updates from the tail thread; the UI drains it per frame (`try_recv`).
     pub rx: Receiver<NetUpdate>,
+    /// The pending-launch channel (drained per frame until it resolves; then None).
+    pub launch_rx: Option<Receiver<LaunchResult>>,
     stop: std::sync::Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -207,6 +235,7 @@ pub fn net_worker_for_test_with_sender() -> (NetWorker, Sender<NetUpdate>) {
         child: std::ptr::null_mut(),
         outfile: std::env::temp_dir().join(format!("ngtm-net-test-{}.txt", std::process::id())),
         rx,
+        launch_rx: None,
         stop: std::sync::Arc::new(AtomicBool::new(false)),
         join: None,
     };
@@ -215,9 +244,15 @@ pub fn net_worker_for_test_with_sender() -> (NetWorker, Sender<NetUpdate>) {
 
 /// Spawn the elevated net-worker child and its tail thread.
 ///
-/// Errors (all human-readable, R7): the app path cannot be resolved, the temp file cannot
-/// be created, the UAC prompt was declined or the launch failed (mapped shell message),
-/// or the shell handed back no process handle to observe.
+/// The launch (`ShellExecuteExW` "runas") runs on a **background thread**: the shell call
+/// blocks the calling thread while the UAC dialog is up (and the shell pumps messages), and
+/// an inline call from the click handler killed the gpui frame pump (owner freeze,
+/// 2026-12-12, heartbeat-proven). The returned worker is therefore *pending* (null child,
+/// `launch_rx` Some) until the background launch resolves; the UI drains `launch_rx` per
+/// frame and fills the pieces in.
+///
+/// Errors returned here are synchronous only (app path, temp file); the async outcomes
+/// (declined UAC, spawn failure, tail-spawn failure) arrive as `LaunchResult::Err`.
 pub fn start_net_worker() -> Result<NetWorker, String> {
     let exe = std::env::current_exe()
         .map_err(|_| "Net collection unavailable: the app path cannot be resolved.".to_string())?;
@@ -232,40 +267,83 @@ pub fn start_net_worker() -> Result<NetWorker, String> {
         std::process::id(),
         stopflag.display()
     );
-    let child = crate::launch::launch_runas(&exe.display().to_string(), &params)?;
-    if child.is_null() {
-        let _ = std::fs::remove_file(&outfile);
-        return Err(
-            "The elevated launch completed without a process handle to observe.".to_string(),
-        );
-    }
-    let stop = std::sync::Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    let join = std::thread::Builder::new()
-        .name("ngtm-net-tail".into())
-        .spawn({
-            let outfile = outfile.clone();
-            let stop = std::sync::Arc::clone(&stop);
-            let tx_report = tx.clone();
-            move || {
-                // R6: a panic here must not die silently - the chip would stay "on" with a
-                // dead stream; report on the status line instead.
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    tail_worker_file(&outfile, &stop, tx)
-                }));
-                if res.is_err() {
-                    let _ = tx_report.send(NetUpdate::Status(
-                        "net worker: the tail thread stopped unexpectedly; toggle off/on".to_string(),
+    let exe_s = exe.display().to_string();
+    let (tx, launch_rx) = mpsc::channel::<LaunchResult>();
+    let launch_outfile = outfile.clone();
+    let launch = std::thread::Builder::new()
+        .name("ngtm-net-launch".into())
+        .spawn(move || {
+            let child = match crate::launch::launch_runas(&exe_s, &params) {
+                Ok(c) if !c.is_null() => c,
+                Ok(_) => {
+                    let _ = tx.send(LaunchResult::Err(
+                        "The elevated launch completed without a process handle to observe."
+                            .to_string(),
                     ));
+                    return;
                 }
-            }
-        })
-        .map_err(|e| {
-            unsafe { CloseHandle(child) };
-            let _ = std::fs::remove_file(&outfile);
-            format!("Cannot start the net tail thread: {e}")
-        })?;
-    Ok(NetWorker { child, outfile, stop, rx, join: Some(join) })
+                Err(e) => {
+                    let _ = tx.send(LaunchResult::Err(e));
+                    return;
+                }
+            };
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let (tail_tx, tail_rx) = mpsc::channel::<NetUpdate>();
+            let tail_outfile = launch_outfile;
+            let tail_stop = std::sync::Arc::clone(&stop);
+            let tail_report = tail_tx.clone();
+            let join = match std::thread::Builder::new()
+                .name("ngtm-net-tail".into())
+                .spawn(move || {
+                    // R6: a panic here must not die silently - the chip would stay "on"
+                    // with a dead stream; report on the status line instead.
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        tail_worker_file(&tail_outfile, &tail_stop, tail_tx)
+                    }));
+                    if res.is_err() {
+                        let _ = tail_report.send(NetUpdate::Status(
+                            "net worker: the tail thread stopped unexpectedly; toggle off/on"
+                                .to_string(),
+                        ));
+                    }
+                }) {
+                Ok(j) => j,
+                Err(e) => {
+                    unsafe {
+                        CloseHandle(child);
+                    }
+                    let _ = tx.send(LaunchResult::Err(format!(
+                        "Cannot start the net tail thread: {e}"
+                    )));
+                    return;
+                }
+            };
+            // SAFETY: the handle value came from this process's shell call and stays valid;
+            // the UI reconstructs it on the same process.
+            let _ = tx.send(LaunchResult::Ok(LaunchedWorker {
+                child: child as usize,
+                stop,
+                rx: tail_rx,
+                join,
+            }));
+        });
+    let launch = launch.map_err(|e| {
+        let _ = std::fs::remove_file(&outfile);
+        format!("Cannot start the net launch thread: {e}")
+    })?;
+    drop(launch);
+    // Placeholder rx (its tx drops at once: closed stream); the real tail channel arrives
+    // with LaunchResult::Ok and replaces it.
+    let (dead_tx, dead_rx) = mpsc::channel::<NetUpdate>();
+    drop(dead_tx);
+    Ok(NetWorker {
+        child: std::ptr::null_mut(),
+        outfile,
+        rx: dead_rx,
+        launch_rx: Some(launch_rx),
+        stop: std::sync::Arc::new(AtomicBool::new(false)),
+        join: None,
+    })
 }
 
 /// Tail the child's output file: parse cumulative lines, emit rate snapshots ~1 Hz.
@@ -361,17 +439,39 @@ pub fn net_tail_finished(worker: &NetWorker) -> bool {
     worker.join.as_ref().map(|h| h.is_finished()).unwrap_or(false)
 }
 
-/// Stop a running worker: terminate the child (its real-time ETW session dies with the
-/// process), join the tail thread, close handles, remove the temp file. Never fails the
-/// caller: every step tolerates an already-dead counterpart (R6).
+impl NetWorker {
+    /// Fill in the pieces delivered by the background launch (called when the pending
+    /// `launch_rx` resolves with `LaunchResult::Ok`).
+    pub fn adopt_launched(&mut self, lw: LaunchedWorker) {
+        // The handle value came from this process's shell call and stays valid for the
+        // process lifetime; a plain integer cast carries it across the thread boundary.
+        self.child = lw.child as HANDLE;
+        self.stop = lw.stop;
+        self.rx = lw.rx;
+        self.join = Some(lw.join);
+        self.launch_rx = None;
+    }
+}
+
+/// Stop a running worker: graceful-stop the child (flag file; the child unwinds its ETW
+/// session itself), join the tail thread, close handles, remove the temp files. Never
+/// fails the caller: every step tolerates an already-dead counterpart (R6). A pending
+/// worker (launch still up in the UAC dialog) gets the flag file too - if the launch
+/// still completes, the child sees it and exits on its own.
 pub fn stop_net_worker(mut worker: NetWorker) {
     worker.stop.store(true, Ordering::Relaxed);
+    let stopflag = worker.outfile.with_extension("stop");
+    if worker.launch_rx.take().is_some() {
+        // Pending: no handle to wait on yet; the flag file is the child's stop signal.
+        let _ = std::fs::write(&stopflag, b"");
+        let _ = std::fs::remove_file(&worker.outfile);
+        return;
+    }
     if !worker.child.is_null() {
         // Graceful stop: drop the flag file so the child unwinds its ETW session itself.
         // A hard kill of an attached real-time consumer can wedge the kernel provider
         // machine-wide (observed 2026-12-11: silent until reboot), so TerminateProcess is
         // only the fallback when the child does not exit in time.
-        let stopflag = worker.outfile.with_extension("stop");
         let _ = std::fs::write(&stopflag, b"");
         let exited = unsafe { WaitForSingleObject(worker.child, 3000) } == WAIT_OBJECT_0;
         if !exited {
@@ -384,12 +484,12 @@ pub fn stop_net_worker(mut worker: NetWorker) {
             CloseHandle(worker.child);
         }
         worker.child = std::ptr::null_mut();
-        let _ = std::fs::remove_file(&stopflag);
     }
     if let Some(j) = worker.join.take() {
         let _ = j.join();
     }
     let _ = std::fs::remove_file(&worker.outfile);
+    let _ = std::fs::remove_file(&stopflag);
 }
 
 /// True when the child process has exited on its own (crash, denied child start, ...).
@@ -583,37 +683,6 @@ pub fn run_net_worker_child(
             }
         }
     });
-
-    // -- 3b. Self-test (R3): burst UDP through the provider WE just enabled - loopback
-    // pair (guaranteed send + recv events with our own pid) plus one external datagram.
-    // Zero records here means the provider is silent for this session at OS level; any
-    // records give the id map its first empirical sample. Fires ~1 s after every enable
-    // so the owner reads the verdict straight from the status bar.
-    {
-        if let Ok(rx) = std::net::UdpSocket::bind("127.0.0.1:0") {
-            if let Ok(local) = rx.local_addr() {
-                if let Ok(tx) = std::net::UdpSocket::bind("127.0.0.1:0") {
-                    let _ = tx.send_to(b"ngtm-selftest", local);
-                }
-                let _ = rx.set_read_timeout(Some(Duration::from_millis(400)));
-                let mut buf = [0u8; 64];
-                let _ = rx.recv_from(&mut buf);
-            }
-        }
-        if let Ok(tx) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            let _ = tx.send_to(b"ngtm-selftest", "8.8.8.8:53");
-        }
-        std::thread::sleep(Duration::from_millis(900));
-        // Quiet on success: raw > 0 means the provider is alive (the column updates, and
-        // the 15 s id-map NETERR covers the mismatch case). Only the zero verdict - an
-        // OS-level failure no toggle can fix - is worth a status line.
-        if raw_count().load(Ordering::Relaxed) == 0 {
-            let _ = append_line(
-                outfile,
-                "NETERR net self-test: 0 events from own UDP burst - provider silent for this session (OS-level; a reboot may fix)",
-            );
-        }
-    }
 
     // -- 4. Stream cumulative counters to the output file ~1 Hz ----------------------------
     let mut last_write = Instant::now() - Duration::from_secs(1);
@@ -855,6 +924,7 @@ mod diag_tests {
         let mut rates = 0;
         let mut statuses = Vec::new();
         let mut sample = Vec::new();
+        let mut best: Vec<(u32, f64, f64)> = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 NetUpdate::Rates(r) => {
@@ -862,10 +932,16 @@ mod diag_tests {
                     if sample.is_empty() && !r.is_empty() {
                         sample = r.iter().take(4).map(|(p, n)| (*p, n.sent_mbps, n.recv_mbps)).collect();
                     }
+                    // Keep the emission with the largest total rate seen.
+                    let total: f64 = r.iter().map(|(_, n)| n.sent_mbps + n.recv_mbps).sum();
+                    let best_total: f64 = best.iter().map(|(_, s, rc)| s + rc).sum();
+                    if total > best_total {
+                        best = r.iter().take(4).map(|(p, n)| (*p, n.sent_mbps, n.recv_mbps)).collect();
+                    }
                 }
                 NetUpdate::Status(m) => statuses.push(m),
             }
         }
-        eprintln!("diag: rates={rates} statuses={statuses:?} sample={sample:?}");
+        eprintln!("diag: rates={rates} statuses={statuses:?} first={sample:?} best={best:?}");
     }
 }

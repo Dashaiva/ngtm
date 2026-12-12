@@ -879,6 +879,38 @@ impl ProcessesView {
             .as_ref()
             .map(ngtm_platform::net_worker::net_worker_exited)
             .unwrap_or(false);
+        // Pending launch resolution (the background UAC launch): fill the worker's pieces
+        // on success, drop it with the failure message on decline/error. Drained per frame
+        // like every other worker channel.
+        if self
+            .net_worker
+            .as_ref()
+            .and_then(|w| w.launch_rx.as_ref())
+            .is_some()
+        {
+            let resolved = self
+                .net_worker
+                .as_ref()
+                .and_then(|w| w.launch_rx.as_ref())
+                .and_then(|lrx| lrx.try_recv().ok());
+            if let Some(launch) = resolved {
+                let worker = self.net_worker.take().unwrap();
+                match launch {
+                    ngtm_platform::net_worker::LaunchResult::Ok(lw) => {
+                        let mut w = worker;
+                        w.adopt_launched(lw);
+                        self.net_worker = Some(w);
+                        self.status_msg = Some("net collection on (administrator)".to_string());
+                    }
+                    ngtm_platform::net_worker::LaunchResult::Err(e) => {
+                        let stopflag = worker.outfile.with_extension("stop");
+                        let _ = std::fs::remove_file(&stopflag);
+                        let _ = std::fs::remove_file(&worker.outfile);
+                        self.status_msg = Some(e);
+                    }
+                }
+            }
+        }
         let mut tail_done = false;
         if worker_died {
             if let Some(w) = self.net_worker.take() {
@@ -1156,7 +1188,10 @@ impl ProcessesView {
         match ngtm_platform::net_worker::start_net_worker() {
             Ok(w) => {
                 self.net_worker = Some(w);
-                self.status_msg = Some("net collection on (administrator)".to_string());
+                // The launch is asynchronous (UAC on a background thread); "on"
+                // arrives with the launch result, not with the click.
+                self.status_msg =
+                    Some("net collection starting - approve the UAC prompt".to_string());
             }
             Err(e) => {
                 self.status_msg = Some(e);
@@ -4310,12 +4345,14 @@ impl Render for ProcessesView {
 /// drag) are driven by gpui's own invalidation and stay independent of this pump.
 pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<ProcessesView>) {
     window.on_next_frame(move |window, cx| {
+        PUMP_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut changed = false;
         let mut quit = false;
         let alive = weak
             .update(cx, |v, vcx| {
                 while let Some(frame) = v.sampler.try_recv() {
                     v.apply_frame(frame);
+                    PUMP_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     changed = true;
                 }
                 // Icons (chunk 2.4c): collect finished extractions, request the missing ones.
@@ -4356,11 +4393,29 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
         if quit {
             cx.quit();
         }
+        // Diagnostic heartbeat (owner freeze report 2026-12-12): every ~300 pump ticks
+        // record tick + applied-frame counts so an external observer can localize
+        // pump-death vs data-source death without touching the window. It caught the
+        // UAC-launch pump kill; remove once the freeze class is closed.
+        if PUMP_TICKS.load(std::sync::atomic::Ordering::Relaxed) % 300 == 0 {
+            let path = std::env::temp_dir().join("ngtm-ui-heartbeat.txt");
+            let _ = std::fs::write(
+                path,
+                format!(
+                    "pump={} applied={}\n",
+                    PUMP_TICKS.load(std::sync::atomic::Ordering::Relaxed),
+                    PUMP_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                ),
+            );
+        }
         if alive && !quit {
             schedule_frame_pump(window, weak);
         }
     });
 }
+
+static PUMP_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PUMP_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Display sorting (design-language.md §5). Pure data math — unit-tested below.
