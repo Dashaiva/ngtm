@@ -131,6 +131,8 @@ pub struct ProcessesView {
     perf_snap: Option<PerfSnapshot>,
     perf_sel: performance::PerfSel,
     perf_hist: performance::PerfHist,
+    /// CPU page graph view: Total line vs per-core grid (TM toggle).
+    cpu_view: performance::CpuView,
     pub(crate) startup_scroll: ScrollHandle,
     pub(crate) services_scroll: ScrollHandle,
     pub(crate) details_scroll: ScrollHandle,
@@ -828,6 +830,7 @@ impl ProcessesView {
             perf_snap: None,
             perf_sel: performance::PerfSel::Cpu,
             perf_hist: performance::PerfHist::default(),
+            cpu_view: performance::CpuView::default(),
             startup_scroll: ScrollHandle::new(),
             services_scroll: ScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
@@ -903,7 +906,11 @@ impl ProcessesView {
             let threads: u32 = frame.procs.iter().map(|p| p.threads).sum();
             if let Some(pd) = self.perf_data.as_mut() {
                 let snap = pd.sample(frame.procs.len(), threads);
-                self.perf_hist.push(&snap);
+                // Warmup frames (first PDH collect) carry a bogus spike — keep them out of
+                // the history graphs; the headline stats still show them.
+                if snap.valid {
+                    self.perf_hist.push(&snap);
+                }
                 self.perf_snap = Some(snap);
             }
         }
@@ -3681,17 +3688,21 @@ impl Render for ProcessesView {
             // stat fields). Sampling happens in `apply_frame` (once per frame while this
             // tab is active). Sidebar is fixed-width; the page column scrolls with the
             // same slim-scrollbar pattern as the other tabs.
-            let items =
-                performance::sidebar_items(self.perf_snap.as_ref(), self.perf_data.as_ref());
+            let items = performance::sidebar_items(
+                self.perf_snap.as_ref(),
+                self.perf_data.as_ref(),
+                &self.perf_hist,
+            );
             let mut sidebar = div()
-                .w(px(176.0))
+                .w(px(190.))
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(tokens::spacing::S4))
                 .p(px(tokens::spacing::S8));
-            for (idx, (sel, label, value)) in items.into_iter().enumerate() {
-                let active = self.perf_sel == sel;
+            for (idx, item) in items.into_iter().enumerate() {
+                let active = self.perf_sel == item.sel;
+                let sel = item.sel;
                 let mut row = div()
                     .id(format!("perf-sel-{idx}"))
                     .px(px(tokens::spacing::S8))
@@ -3700,24 +3711,36 @@ impl Render for ProcessesView {
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(tokens::spacing::S4))
+                    .gap(px(tokens::spacing::S8))
                     .bg(rgb(if active { theme.wash } else { theme.card }))
                     .border_1()
                     .border_color(rgb(if active { theme.accent } else { theme.line }))
+                    // Mini activity-graph thumbnail (TM parity): autoscaled sparkline.
+                    .child(performance::mini_spark(
+                        item.series,
+                        if active { theme.accent } else { theme.text_tertiary },
+                        44.0,
+                        22.0,
+                    ))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .text_size(px(tokens::type_scale::SECONDARY))
-                            .text_color(rgb(if active { theme.text } else { theme.text_secondary }))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(tokens::type_scale::CAPTION))
-                            .text_color(rgb(theme.text_tertiary))
-                            .child(value.unwrap_or_else(|| "—".to_string())),
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(tokens::type_scale::SECONDARY))
+                                    .text_color(rgb(if active { theme.text } else { theme.text_secondary }))
+                                    .child(item.label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(tokens::type_scale::CAPTION))
+                                    .text_color(rgb(theme.text_tertiary))
+                                    .child(item.detail),
+                            ),
                     );
                 row = row.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                     this.perf_sel = sel;
@@ -3725,6 +3748,32 @@ impl Render for ProcessesView {
                 }));
                 sidebar = sidebar.child(row);
             }
+            // CPU page: Total <-> Logical-processors toggle chips (TM parity).
+            let chips = if self.perf_sel == performance::PerfSel::Cpu {
+                let total_active = self.cpu_view == performance::CpuView::Total;
+                let cores_active = !total_active;
+                div()
+                    .flex()
+                    .gap(px(tokens::spacing::S4))
+                    .flex_shrink_0()
+                    .mb(px(tokens::spacing::S8))
+                    .child(
+                        performance::toggle_chip(theme, "Total", total_active, "perf-chip-total")
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Self, _, _, cx| {
+                                this.cpu_view = performance::CpuView::Total;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        performance::toggle_chip(theme, "Logical processors", cores_active, "perf-chip-cores")
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Self, _, _, cx| {
+                                this.cpu_view = performance::CpuView::PerCore;
+                                cx.notify();
+                            })),
+                    )
+            } else {
+                div()
+            };
             let scrollbar = self.scrollbar_for(theme, "Performance", cx);
             content = content.child(
                 div()
@@ -3746,12 +3795,14 @@ impl Render for ProcessesView {
                             // so content_size (the scroll extent) stays exact.
                             .flex()
                             .flex_col()
+                            .child(chips)
                             .child(div().flex_shrink_0().child(performance::page(
                                 theme,
                                 self.perf_sel,
                                 self.perf_snap.as_ref(),
                                 &self.perf_hist,
                                 self.perf_data.as_ref(),
+                                self.cpu_view,
                             ))),
                     )
                     .child(scrollbar),
@@ -6768,7 +6819,7 @@ mod performance_tests {
         let (has_snap, items, hist_len) = win.read(|v, _| {
             (
                 v.perf_snap.is_some(),
-                performance::sidebar_items(v.perf_snap.as_ref(), v.perf_data.as_ref()).len(),
+                performance::sidebar_items(v.perf_snap.as_ref(), v.perf_data.as_ref(), &v.perf_hist).len(),
                 v.perf_hist.cpu.len(),
             )
         });

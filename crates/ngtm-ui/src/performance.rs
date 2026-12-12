@@ -1,14 +1,16 @@
 //! Performance page (parity build): per-component sidebar + resource pages, TM-style.
 //!
-//! Sidebar: CPU / Memory / Disk 0..n / real NICs / GPUs — each clickable, each showing its
-//! own live value; the selected component gets a page with a graph + stat fields (device
-//! name top-right, per the parity inventory). Data comes from [`ngtm_platform::perf_data`]
-//! (PDH counters + static device info), sampled once per frame while this tab is active;
-//! [`PerfHist`] retains ≤120 samples (~2 min) per component.
+//! Sidebar: CPU / Memory / Disk 0..n / real NICs / GPUs — each item carries a mini
+//! activity-graph thumbnail + a name line + a detail line ("9% 4.20 GHz", "28.7/31.6 GB
+//! (91%)", "SATA · 0%", "S: 0 R: 0 Kbps"); clicking selects. The selected component gets a
+//! page: caption + graph(s) + stat fields (device name top-right). CPU page has the
+//! Total ↔ Logical-processors toggle (per-core grid, TM-style). Data comes from
+//! [`ngtm_platform::perf_data`]; [`PerfHist`] retains ≤120 samples (~2 min) per component
+//! and per logical core.
 //!
 //! The scaling math stays pure and unit-tested; widgets only paint what it returns. Units:
-//! CPU percent, disk MiB/s, network Mbps (megabits, matching the Processes net column),
-//! memory bytes. Empty history renders em-dashes / flat graphs — never a panic (R6).
+//! CPU percent, disk MiB/s, network Mbps/Kbps adaptive, memory bytes. Empty history renders
+//! em-dashes / flat graphs — never a panic (R6).
 
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, Bounds, IntoElement, PathBuilder, Pixels, Window,
@@ -31,10 +33,21 @@ pub enum PerfSel {
     Gpu(usize),
 }
 
-/// Per-component rolling history, pushed once per frame while the tab is active.
+/// CPU graph view: single total line, or the per-core grid (TM toggle).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CpuView {
+    #[default]
+    Total,
+    PerCore,
+}
+
+/// Per-component rolling history, pushed once per frame while the tab is active (warmup
+/// frames skipped by the caller — PDH's first collect can report a bogus spike).
 #[derive(Default)]
 pub struct PerfHist {
     pub cpu: VecDeque<f64>,
+    /// One series per logical core (TM per-core grid).
+    pub cpu_cores: Vec<VecDeque<f64>>,
     pub mem_used: VecDeque<f64>,
     pub mem_total: u64,
     /// Indexed by physical-disk number: `[active_pct, read_bps, write_bps]`.
@@ -54,6 +67,12 @@ fn push_cap<T: Copy>(v: &mut VecDeque<T>, x: T, cap: usize) {
 impl PerfHist {
     pub fn push(&mut self, s: &PerfSnapshot) {
         push_cap(&mut self.cpu, s.cpu_total_pct, HIST_CAP);
+        while self.cpu_cores.len() < s.cpu_per_core.len() {
+            self.cpu_cores.push(VecDeque::new());
+        }
+        for (i, v) in s.cpu_per_core.iter().enumerate() {
+            push_cap(&mut self.cpu_cores[i], *v, HIST_CAP);
+        }
         let used = s.mem.total.saturating_sub(s.mem.avail.min(s.mem.total));
         push_cap(&mut self.mem_used, used as f64, HIST_CAP);
         self.mem_total = s.mem.total;
@@ -78,15 +97,29 @@ impl PerfHist {
     }
 }
 
-/// One sidebar row: selection, label, live value (None → em-dash placeholder).
-pub type SidebarItem = (PerfSel, String, Option<String>);
-
-fn em(s: &str) -> String {
-    s.to_string()
+/// One sidebar row: selection, name line, detail line, and the mini-graph series.
+pub struct SidebarItem {
+    pub sel: PerfSel,
+    pub label: String,
+    pub detail: String,
+    pub series: Vec<f64>,
 }
 
 fn mbps(bps: f64) -> f64 {
     bps * 8.0 / 1_000_000.0
+}
+
+/// Adaptive rate label from raw bytes/sec: Kbps under 1 Mbps, Mbps above (TM sidebar style).
+fn fmt_rate_pair(rx_bps: f64, tx_bps: f64) -> String {
+    let unit = |bps: f64| {
+        let m = mbps(bps);
+        if m < 1.0 {
+            format!("{:.0} Kbps", m * 1000.0)
+        } else {
+            format!("{:.0} Mbps", m)
+        }
+    };
+    format!("S: {} R: {}", unit(tx_bps), unit(rx_bps))
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -98,60 +131,116 @@ fn truncate(s: &str, max_chars: usize) -> String {
     format!("{cut}…")
 }
 
+/// Cache size label: "512 KB" / "8.0 MB" / "96.0 MB".
+fn fmt_cache(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1.0 {
+        format!("{mb:.1} MB")
+    } else {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    }
+}
+
+/// GB with one decimal (sidebar memory detail).
+fn fmt_gb(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
 /// Sidebar rows in display order: CPU, Memory, disks (static list order), PDH NICs, GPUs.
-/// Live values come from the latest snapshot; labels from the static device info + the
-/// snapshot's PDH instance names.
-pub fn sidebar_items(snap: Option<&PerfSnapshot>, data: Option<&PerfData>) -> Vec<SidebarItem> {
+pub fn sidebar_items(
+    snap: Option<&PerfSnapshot>,
+    data: Option<&PerfData>,
+    hist: &PerfHist,
+) -> Vec<SidebarItem> {
     let mut out = Vec::new();
-    let (cpu_pct, mem, disk, net, gpu) = match snap {
-        Some(s) => (
-            Some(s.cpu_total_pct),
-            Some(&s.mem),
-            Some(s.disk.as_slice()),
-            Some(s.net.as_slice()),
-            Some(s.gpu.as_slice()),
-        ),
-        None => (None, None, None, None, None),
+    let em = "—";
+    // CPU
+    let (cpu_detail, cpu_series) = match (snap, data) {
+        (Some(s), Some(d)) => {
+            let mhz = s.cpu_cur_mhz.unwrap_or(d.cpu.base_mhz as f64);
+            (
+                format!("{:.0}% {}", s.cpu_total_pct, fmt_ghz(mhz)),
+                hist.cpu.iter().copied().collect(),
+            )
+        }
+        _ => (em.to_string(), Vec::new()),
     };
-    out.push((PerfSel::Cpu, "CPU".into(), cpu_pct.map(|p| format!("{p:.0}%"))));
-    out.push((
-        PerfSel::Mem,
-        "Memory".into(),
-        mem.map(|m| {
-            if m.total == 0 {
-                em("—")
+    out.push(SidebarItem { sel: PerfSel::Cpu, label: "CPU".into(), detail: cpu_detail, series: cpu_series });
+    // Memory
+    let mem_detail = snap
+        .map(|s| {
+            if s.mem.total == 0 {
+                em.to_string()
             } else {
-                let used = m.total.saturating_sub(m.avail);
-                format!("{:.0}%", used as f64 / m.total as f64 * 100.0)
+                let used = s.mem.total.saturating_sub(s.mem.avail);
+                format!(
+                    "{}/{} GB ({:.0}%)",
+                    fmt_gb(used),
+                    fmt_gb(s.mem.total),
+                    used as f64 / s.mem.total as f64 * 100.0
+                )
             }
-        }),
-    ));
+        })
+        .unwrap_or_else(|| em.to_string());
+    out.push(SidebarItem {
+        sel: PerfSel::Mem,
+        label: "Memory".into(),
+        detail: mem_detail,
+        series: hist.mem_used.iter().copied().collect(),
+    });
+    // Disks
     if let Some(data) = data {
         for d in &data.disks {
-            let vol = disk
-                .and_then(|ds| ds.get(d.index))
-                .and_then(|dd| dd.volume)
-                .map(|c| format!(" ({c})"))
+            let live = snap.and_then(|s| s.disk.get(d.index));
+            let vol = live.and_then(|l| l.volume).map(|c| format!(" ({c})")).unwrap_or_default();
+            let detail = match live {
+                Some(l) => format!("{} · {:.0}%", d.bus, l.active_pct),
+                None => d.bus.clone(),
+            };
+            let series = hist
+                .disks
+                .get(d.index)
+                .map(|q| q.iter().map(|t| t[0]).collect())
                 .unwrap_or_default();
-            let act = disk
-                .and_then(|ds| ds.get(d.index))
-                .map(|dd| format!("{:.0}%", dd.active_pct));
-            out.push((PerfSel::Disk(d.index), format!("Disk {}{vol}", d.index), act));
+            out.push(SidebarItem {
+                sel: PerfSel::Disk(d.index),
+                label: format!("Disk {}{vol}", d.index),
+                detail,
+                series,
+            });
         }
     }
-    if let Some(nets) = net {
-        for (i, n) in nets.iter().enumerate() {
-            out.push((
-                PerfSel::Net(i),
-                truncate(&n.name, 24),
-                Some(format!("↓{:.0} ↑{:.0} Mbps", mbps(n.rx_bps), mbps(n.tx_bps))),
-            ));
+    // NICs (PDH instance order, names on the snapshot rows)
+    if let Some(s) = snap {
+        for (i, n) in s.net.iter().enumerate() {
+            let series = hist
+                .nets
+                .get(i)
+                .map(|q| q.iter().map(|t| t[0]).collect())
+                .unwrap_or_default();
+            out.push(SidebarItem {
+                sel: PerfSel::Net(i),
+                label: truncate(&n.name, 24),
+                detail: fmt_rate_pair(n.rx_bps, n.tx_bps),
+                series,
+            });
         }
     }
-    if let (Some(data), Some(gpus)) = (data, gpu) {
+    // GPUs
+    if let (Some(data), Some(s)) = (data, snap) {
         for (i, g) in data.gpus.iter().enumerate() {
-            let util = gpus.get(i).map(|g| format!("{:.0}%", g.util_pct));
-            out.push((PerfSel::Gpu(i), truncate(&g.name, 24), util));
+            let util = s.gpu.get(i).map(|g| g.util_pct).unwrap_or(0.0);
+            let series = hist
+                .gpus
+                .get(i)
+                .map(|q| q.iter().copied().collect())
+                .unwrap_or_default();
+            out.push(SidebarItem {
+                sel: PerfSel::Gpu(i),
+                label: truncate(&g.name, 24),
+                detail: format!("{util:.0}%"),
+                series,
+            });
         }
     }
     out
@@ -299,6 +388,41 @@ fn sparkline(series: Vec<SparkSeries>, y_max: Option<f64>, h: f32) -> impl IntoE
     .flex_shrink_0()
 }
 
+/// Fixed-size mini sparkline for sidebar thumbnails (autoscaled, line only).
+pub fn mini_spark(values: Vec<f64>, color: u32, w: f32, h: f32) -> impl IntoElement {
+    canvas(
+        move |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+            let bw = bounds.size.width.as_f32();
+            let bh = bounds.size.height.as_f32();
+            let ox = bounds.origin.x.as_f32();
+            let oy = bounds.origin.y.as_f32();
+            if bw <= 0.0 || bh <= 0.0 {
+                return;
+            }
+            let pts = spark_points(&values, bw, bh, None);
+            if pts.is_empty() {
+                return;
+            }
+            let mut b = PathBuilder::stroke(px(1.0));
+            for (i, (x, y)) in pts.iter().enumerate() {
+                let p = point(px(*x + ox), px(*y + oy));
+                if i == 0 {
+                    b.move_to(p);
+                } else {
+                    b.line_to(p);
+                }
+            }
+            if let Ok(path) = b.build() {
+                window.paint_path(path, rgb(color));
+            }
+        },
+    )
+    .w(px(w))
+    .h(px(h))
+    .flex_shrink_0()
+}
+
 /// Page header: component title left, device name right (parity: device name top-right).
 fn header(theme: Theme, title: &str, device: &str) -> gpui::Div {
     div()
@@ -317,6 +441,27 @@ fn header(theme: Theme, title: &str, device: &str) -> gpui::Div {
                 .text_size(px(tokens::type_scale::SECONDARY))
                 .text_color(rgb(theme.text_secondary))
                 .child(device.to_string()),
+        )
+}
+
+/// Graph caption row: left label + right axis max (TM: "% Utilization over 60 seconds" + "100%").
+fn caption_row(theme: Theme, left: &str, right: &str) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .flex_shrink_0()
+        .child(
+            div()
+                .text_size(px(tokens::type_scale::CAPTION))
+                .text_color(rgb(theme.text_tertiary))
+                .child(left.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(tokens::type_scale::CAPTION))
+                .text_color(rgb(theme.text_tertiary))
+                .child(right.to_string()),
         )
 }
 
@@ -355,16 +500,57 @@ fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Div {
         .children(rows.into_iter().map(|(l, v)| stat_row(theme, l, &v)))
 }
 
+/// Big-number stat (TM CPU page style): caption over a large value.
+fn big_stat(theme: Theme, label: &str, value: String) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(tokens::spacing::S2))
+        .flex_shrink_0()
+        .child(
+            div()
+                .text_size(px(tokens::type_scale::CAPTION))
+                .text_color(rgb(theme.text_secondary))
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(tokens::type_scale::WINDOW_TITLE))
+                .text_color(rgb(theme.text))
+                .child(value.to_string()),
+        )
+}
+
+/// A toggle chip (Total / Logical processors): active = accent border + wash. The view
+/// attaches the click listener (gpui listeners need `cx` at render time).
+pub fn toggle_chip(theme: Theme, label: &str, active: bool, id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(px(tokens::spacing::S8))
+        .py(px(tokens::spacing::S4))
+        .rounded(px(tokens::radii::R8))
+        .cursor_pointer()
+        .text_size(px(tokens::type_scale::CAPTION))
+        .text_color(rgb(if active { theme.text } else { theme.text_tertiary }))
+        .bg(rgb(if active { theme.wash } else { theme.card }))
+        .border_1()
+        .border_color(rgb(if active { theme.accent } else { theme.line }))
+        .child(label.to_string())
+}
+
 const GRAPH_H: f32 = 150.0;
+const GRID_H: f32 = 64.0;
 
 /// The Performance page for the selected component. Pure builder; `None` snapshot renders
-/// placeholders (first frames / tab just opened).
+/// placeholders (first frames / tab just opened). `cpu_view` drives the CPU toggle.
+#[allow(clippy::too_many_arguments)]
 pub fn page(
     theme: Theme,
     sel: PerfSel,
     snap: Option<&PerfSnapshot>,
     hist: &PerfHist,
     data: Option<&PerfData>,
+    cpu_view: CpuView,
 ) -> impl IntoElement {
     let em = "—".to_string();
     match sel {
@@ -372,31 +558,119 @@ pub fn page(
             let device = data
                 .map(|d| d.cpu.model.clone())
                 .unwrap_or_else(|| em.clone());
-            let series = vec![SparkSeries {
-                values: hist.cpu.iter().copied().collect(),
-                color: theme.accent,
-                fill: Some(theme.accent_wash),
-            }];
-            let speed = snap
-                .and_then(|s| {
-                    s.cpu_cur_mhz.or_else(|| {
-                        data.map(|d| d.cpu.base_mhz as f64).filter(|m| *m > 0.0)
-                    })
-                })
-                .map(fmt_ghz)
-                .unwrap_or_else(|| em.clone());
-            let rows = match (snap, data) {
-                (Some(s), Some(d)) => vec![
-                    ("Speed", speed),
-                    ("Processes", s.procs.to_string()),
-                    ("Threads", s.threads.to_string()),
-                    ("Up time", fmt_uptime(s.uptime_ms)),
-                    ("Base speed", fmt_ghz(d.cpu.base_mhz as f64)),
-                    ("Sockets", d.cpu.sockets.to_string()),
-                    ("Cores", d.cpu.cores.to_string()),
-                    ("Logical processors", d.cpu.logical.to_string()),
-                ],
-                _ => vec![("Speed", speed)],
+            let mhz = snap
+                .and_then(|s| s.cpu_cur_mhz.or_else(|| data.map(|d| d.cpu.base_mhz as f64).filter(|m| *m > 0.0)))
+                .unwrap_or(0.0);
+            let graph: gpui::AnyElement = match cpu_view {
+                CpuView::Total => sparkline(
+                    vec![SparkSeries {
+                        values: hist.cpu.iter().copied().collect(),
+                        color: theme.accent,
+                        fill: Some(theme.accent_wash),
+                    }],
+                    Some(100.0),
+                    GRAPH_H,
+                )
+                .into_any_element(),
+                CpuView::PerCore => {
+                    // Per-core grid: up to 4 columns, one small graph per logical core.
+                    let cols = hist.cpu_cores.len().min(4).max(1);
+                    let rows: Vec<gpui::Div> = hist
+                        .cpu_cores
+                        .chunks(cols)
+                        .map(|row| {
+                            let cells: Vec<gpui::AnyElement> = row
+                                .iter()
+                                .map(|q| {
+                                    sparkline(
+                                        vec![SparkSeries {
+                                            values: q.iter().copied().collect(),
+                                            color: theme.accent,
+                                            fill: None,
+                                        }],
+                                        Some(100.0),
+                                        GRID_H,
+                                    )
+                                    .into_any_element()
+                                })
+                                .collect();
+                            div()
+                                .flex()
+                                .gap(px(tokens::spacing::S4))
+                                .flex_shrink_0()
+                                .children(cells)
+                        })
+                        .collect();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(tokens::spacing::S4))
+                        .flex_shrink_0()
+                        .children(rows)
+                        .into_any_element()
+                }
+            };
+            let left = match snap {
+                Some(s) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(tokens::spacing::S12))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(tokens::spacing::S24))
+                            .flex_shrink_0()
+                            .child(big_stat(theme, "Utilization", format!("{:.0}%", s.cpu_total_pct)))
+                            .child(big_stat(theme, "Speed", if mhz > 0.0 { fmt_ghz(mhz) } else { em.clone() })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(tokens::spacing::S24))
+                            .flex_shrink_0()
+                            .child(big_stat(theme, "Processes", s.procs.to_string()))
+                            .child(big_stat(theme, "Threads", s.threads.to_string()))
+                            .child(big_stat(theme, "Handles", s.handles.to_string())),
+                    )
+                    .child(big_stat(theme, "Up time", fmt_uptime(s.uptime_ms)))
+                    .into_any_element(),
+                None => div().into_any_element(),
+            };
+            let right_rows: Vec<(&str, String)> = match data {
+                Some(d) => {
+                    let mut v = vec![
+                        ("Base speed", fmt_ghz(d.cpu.base_mhz as f64)),
+                        ("Sockets", d.cpu.sockets.to_string()),
+                        ("Cores", d.cpu.cores.to_string()),
+                        ("Logical processors", d.cpu.logical.to_string()),
+                        (
+                            "Virtualization",
+                            if d.cpu.virtualization { "Enabled".into() } else { "Disabled".into() },
+                        ),
+                    ];
+                    for c in &d.cpu.caches {
+                        v.push((
+                            match c.level {
+                                1 => "L1 cache",
+                                2 => "L2 cache",
+                                3 => "L3 cache",
+                                l => {
+                                    let _ = l;
+                                    "Cache"
+                                }
+                            },
+                            fmt_cache(c.size_bytes),
+                        ));
+                    }
+                    v
+                }
+                None => vec![],
+            };
+            let right = if right_rows.is_empty() {
+                div().into_any_element()
+            } else {
+                stat_block(theme, right_rows).into_any_element()
             };
             div()
                 .w_full()
@@ -404,8 +678,18 @@ pub fn page(
                 .flex_col()
                 .gap(px(tokens::spacing::S12))
                 .child(header(theme, "CPU", &device))
-                .child(sparkline(series, Some(100.0), GRAPH_H))
-                .child(stat_block(theme, rows))
+                .child(caption_row(theme, "% Utilization", "100%"))
+                .child(graph)
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_start()
+                        .gap(px(tokens::spacing::S24))
+                        .flex_shrink_0()
+                        .child(left)
+                        .child(right),
+                )
         }
         PerfSel::Mem => {
             let series = vec![SparkSeries {
@@ -439,6 +723,7 @@ pub fn page(
                 .flex_col()
                 .gap(px(tokens::spacing::S12))
                 .child(header(theme, "Memory", ""))
+                .child(caption_row(theme, "Usage in use", ""))
                 .child(sparkline(series, y_max, GRAPH_H));
             if !rows.is_empty() {
                 el = el.child(stat_block(theme, rows));
@@ -491,32 +776,20 @@ pub fn page(
                 .flex_col()
                 .gap(px(tokens::spacing::S12))
                 .child(header(theme, &format!("Disk {i}{vol}"), &device))
-                .child(
-                    div()
-                        .text_size(px(tokens::type_scale::CAPTION))
-                        .text_color(rgb(theme.text_tertiary))
-                        .flex_shrink_0()
-                        .child("Active time"),
-                )
+                .child(caption_row(theme, "Active time", "100%"))
                 .child(sparkline(
                     vec![SparkSeries { values: active, color: accents::VIOLET, fill: Some(theme.wash) }],
                     Some(100.0),
-                    GRAPH_H,
+                    GRID_H + 16.0,
                 ))
-                .child(
-                    div()
-                        .text_size(px(tokens::type_scale::CAPTION))
-                        .text_color(rgb(theme.text_tertiary))
-                        .flex_shrink_0()
-                        .child("Transfer rate"),
-                )
+                .child(caption_row(theme, "Transfer rate", ""))
                 .child(sparkline(
                     vec![
                         SparkSeries { values: read, color: theme.accent, fill: None },
                         SparkSeries { values: write, color: accents::BLUE, fill: None },
                     ],
                     None,
-                    GRAPH_H,
+                    GRID_H + 16.0,
                 ));
             if !rows.is_empty() {
                 el = el.child(stat_block(theme, rows));
@@ -550,6 +823,7 @@ pub fn page(
                 .flex_col()
                 .gap(px(tokens::spacing::S12))
                 .child(header(theme, "Network", &device))
+                .child(caption_row(theme, "Throughput", ""))
                 .child(sparkline(
                     vec![
                         SparkSeries { values: rx, color: theme.accent, fill: None },
@@ -586,6 +860,7 @@ pub fn page(
                 .flex_col()
                 .gap(px(tokens::spacing::S12))
                 .child(header(theme, "GPU", &device))
+                .child(caption_row(theme, "GPU utilization", "100%"))
                 .child(sparkline(
                     vec![SparkSeries { values: util, color: accents::ORANGE, fill: Some(theme.wash) }],
                     Some(100.0),
@@ -656,6 +931,16 @@ mod tests {
         assert_eq!(fmt_link_speed(0), "—");
         assert_eq!(fmt_link_speed(1_000_000_000), "1 Gbps");
         assert_eq!(fmt_link_speed(500_000_000), "500 Mbps");
+        assert_eq!(fmt_cache(512 * 1024), "512 KB");
+        assert_eq!(fmt_cache(8 * 1024 * 1024), "8.0 MB");
+        assert_eq!(fmt_cache(96 * 1024 * 1024), "96.0 MB");
+        assert_eq!(fmt_gb((28.7 * 1024.0 * 1024.0 * 1024.0) as u64), "28.7");
+    }
+
+    #[test]
+    fn rate_pair_adaptive_units() {
+        assert_eq!(fmt_rate_pair(0.0, 0.0), "S: 0 Kbps R: 0 Kbps");
+        assert_eq!(fmt_rate_pair(2_000_000.0, 0.0), "S: 0 Kbps R: 16 Mbps");
     }
 
     #[test]
@@ -666,10 +951,8 @@ mod tests {
         assert_eq!(truncate("网卡测试", 3), "网卡…");
     }
 
-    #[test]
-    fn hist_push_and_cap() {
-        let mut h = PerfHist::default();
-        let snap = PerfSnapshot {
+    fn snap_fixture() -> PerfSnapshot {
+        PerfSnapshot {
             cpu_total_pct: 42.0,
             cpu_per_core: vec![1.0; 4],
             cpu_cur_mhz: Some(4200.0),
@@ -699,11 +982,21 @@ mod tests {
             uptime_ms: 1000,
             procs: 100,
             threads: 2000,
-        };
+            handles: 88106,
+            valid: true,
+        }
+    }
+
+    #[test]
+    fn hist_push_and_cap() {
+        let mut h = PerfHist::default();
+        let snap = snap_fixture();
         for _ in 0..(HIST_CAP + 30) {
             h.push(&snap);
         }
         assert_eq!(h.cpu.len(), HIST_CAP);
+        assert_eq!(h.cpu_cores.len(), 4);
+        assert_eq!(h.cpu_cores[0].len(), HIST_CAP);
         assert_eq!(h.mem_used.len(), HIST_CAP);
         assert_eq!(h.disks.len(), 1);
         assert_eq!(h.disks[0].len(), HIST_CAP);
@@ -715,20 +1008,23 @@ mod tests {
 
     #[test]
     fn sidebar_items_without_snapshot() {
-        let items = sidebar_items(None, None);
+        let hist = PerfHist::default();
+        let items = sidebar_items(None, None, &hist);
         assert_eq!(items.len(), 2, "CPU + Memory always present");
-        assert_eq!(items[0].0, PerfSel::Cpu);
-        assert_eq!(items[1].0, PerfSel::Mem);
-        assert!(items[0].2.is_none());
+        assert_eq!(items[0].sel, PerfSel::Cpu);
+        assert_eq!(items[1].sel, PerfSel::Mem);
+        assert_eq!(items[0].detail, "—");
     }
 
     #[test]
     fn page_renders_empty_and_populated() {
         let theme = Theme::dark();
         let hist = PerfHist::default();
-        let empty = page(theme, PerfSel::Cpu, None, &hist, None);
+        let empty = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::Total);
         let _ = empty.into_element();
-        let snap = PerfSnapshot::default();
+        let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore);
+        let _ = percore.into_element();
+        let snap = snap_fixture();
         let mut h2 = PerfHist::default();
         h2.push(&snap);
         for sel in [
@@ -738,8 +1034,10 @@ mod tests {
             PerfSel::Net(0),
             PerfSel::Gpu(0),
         ] {
-            let el = page(theme, sel, Some(&snap), &h2, None);
-            let _ = el.into_element();
+            for view in [CpuView::Total, CpuView::PerCore] {
+                let el = page(theme, sel, Some(&snap), &h2, None, view);
+                let _ = el.into_element();
+            }
         }
     }
 }

@@ -37,11 +37,19 @@ use windows_sys::Win32::System::Performance::{
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
-use windows_sys::Win32::System::SystemInformation::{
-    GetLogicalProcessorInformation, GetTickCount64, GlobalMemoryStatusEx,
-    MEMORYSTATUSEX, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+    TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::Threading::GetActiveProcessorCount;
+use windows_sys::Win32::System::SystemInformation::{
+    GetLogicalProcessorInformation, GetLogicalProcessorInformationEx, GetTickCount64,
+    GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, RelationCache,
+};
+use windows_sys::Win32::System::Threading::{
+    GetActiveProcessorCount, GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use std::time::Instant;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem;
@@ -101,6 +109,19 @@ pub struct CpuInfo {
     pub sockets: usize,
     pub cores: usize,
     pub logical: usize,
+    /// True when a hypervisor is present (CPUID leaf 1 ECX bit 31) — TM calls this
+    /// "Virtualization: Enabled".
+    pub virtualization: bool,
+    /// Cache totals per level (L1 sums data+instruction across cores, TM-style), sorted
+    /// by level. Decoded from `GetLogicalProcessorInformationEx` cache records (CPUID
+    /// leaf 4 is masked under a hypervisor).
+    pub caches: Vec<CacheLine>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CacheLine {
+    pub level: u8,
+    pub size_bytes: u64,
 }
 
 /// One physical disk. `model`/`bus` come from the storage-device descriptor (ANSI strings,
@@ -225,13 +246,95 @@ fn cpu_info() -> CpuInfo {
         }
     }
     let logical = unsafe { GetActiveProcessorCount(0xffff) } as usize;
+    let virtualization = (core::arch::x86_64::__cpuid_count(1, 0).ecx >> 31) & 1 == 1;
     CpuInfo {
         model,
         base_mhz,
         sockets: sockets.max(1),
         cores: cores.max(1),
         logical: logical.max(cores),
+        virtualization,
+        caches: cache_topology(),
     }
+}
+
+/// Cache totals per level via `GetLogicalProcessorInformationEx(RelationCache)` — the
+/// records carry the real `Level` (no size heuristics). Each record is walked with its
+/// own `Size` stride (variable-length records).
+fn cache_topology() -> Vec<CacheLine> {
+    let mut per_level: HashMap<u8, u64> = HashMap::new();
+    // SAFETY: first call sizes the buffer (false + needed length); second fills it. Records
+    // are walked by their own Size field; Relationship compares against the declared enum.
+    unsafe {
+        let mut len = 0u32;
+        GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut len);
+        if len > 0 {
+            let mut buf = vec![0u8; len as usize];
+            if GetLogicalProcessorInformationEx(
+                RelationCache,
+                buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+                &mut len,
+            ) != 0
+            {
+                let mut off = 0usize;
+                while off + 8 <= buf.len() {
+                    let rec =
+                        &*(buf.as_ptr().add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
+                    let sz = rec.Size as usize;
+                    if sz < 8 || off + sz > buf.len() {
+                        break;
+                    }
+                    if rec.Relationship == RelationCache {
+                        let c = &rec.Anonymous.Cache;
+                        *per_level.entry(c.Level).or_default() += c.CacheSize as u64;
+                    }
+                    off += sz;
+                }
+            }
+        }
+    }
+    let mut v: Vec<CacheLine> = per_level
+        .into_iter()
+        .map(|(level, size_bytes)| CacheLine { level, size_bytes })
+        .collect();
+    v.sort_by_key(|c| c.level);
+    v
+}
+
+/// Total handle count across accessible processes (ToolHelp walk + per-pid
+/// `GetProcessHandleCount`). Sampled at a slow cadence (≥5 s apart) on the Performance
+/// tab only — never on the 1 Hz hot path. Protected pids fail to open and are skipped.
+fn sample_handles() -> u64 {
+    let mut total = 0u64;
+    // SAFETY: snapshot handle closed on every path; per-pid handles closed after the query.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut pe: PROCESSENTRY32W = mem::zeroed();
+        pe.dwSize = mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let pid = pe.th32ProcessID;
+                if pid != 0 {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                        let mut c = 0u32;
+                        if GetProcessHandleCount(h, &mut c) != 0 {
+                            total += c as u64;
+                        }
+                        CloseHandle(h);
+                    }
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    total
 }
 
 fn bus_label(bus: u32) -> String {
@@ -421,6 +524,11 @@ pub struct PerfSnapshot {
     /// Process/thread totals from the live frame (no extra syscalls — the sampler's table).
     pub procs: usize,
     pub threads: u32,
+    /// Total handles across accessible processes (slow-cadence ToolHelp walk, ≥5 s apart).
+    pub handles: u64,
+    /// False on the first sample after construction: PDH rates need two collects, and the
+    /// first read can report a bogus spike. The UI skips pushing warmup frames to history.
+    pub valid: bool,
 }
 
 /// PDH item parse: stride 24 — szName PWSTR @0, u32 @8, pad, f64 @16 (empirical, see module
@@ -506,6 +614,9 @@ pub struct PerfData {
     q: PDH_HQUERY,
     ctrs: HashMap<Key, PDH_HCOUNTER>,
     cap_cache: HashMap<char, u64>,
+    handles_total: u64,
+    last_handles: Option<Instant>,
+    first_sample: bool,
 }
 
 impl PerfData {
@@ -529,7 +640,7 @@ impl PerfData {
                 }
             }
         }
-        PerfData { cpu, disks, nets, gpus, q, ctrs, cap_cache: HashMap::new() }
+        PerfData { cpu, disks, nets, gpus, q, ctrs, cap_cache: HashMap::new(), handles_total: 0, last_handles: None, first_sample: true }
     }
 
     /// One live tick. `procs`/`threads` are the frame's totals (no extra enumeration).
@@ -539,6 +650,18 @@ impl PerfData {
         unsafe {
             PdhCollectQueryData(self.q);
         }
+        // Slow-cadence handle walk (≥5 s apart) — Performance tab only, never the hot path.
+        let now = Instant::now();
+        if self
+            .last_handles
+            .map(|t| now.duration_since(t).as_secs() >= 5)
+            .unwrap_or(true)
+        {
+            self.handles_total = sample_handles();
+            self.last_handles = Some(now);
+        }
+        let valid = !self.first_sample;
+        self.first_sample = false;
         // Read every counter up front into owned vectors: the borrow of `self.ctrs` ends
         // here, before the disk loop below mutates `self.cap_cache`.
         let proc_total = read_ctr(&self.ctrs, Key::ProcTotal);
@@ -691,6 +814,8 @@ impl PerfData {
             uptime_ms: unsafe { GetTickCount64() },
             procs,
             threads,
+            handles: self.handles_total,
+            valid,
         }
     }
 }
@@ -750,6 +875,10 @@ mod tests {
         assert!(!cpu.model.is_empty(), "no CPU model from registry");
         assert!(cpu.base_mhz > 0, "no ~MHz");
         assert!(cpu.cores >= 1 && cpu.logical >= cpu.cores, "topology {}C/{}L", cpu.cores, cpu.logical);
+        // 7800X3D: L1 512 KB (8×32+8×32), L2 8 MB (8×1 MB), L3 96 MB — decoded from the
+        // GLPIEx cache records; only sanity-check the shape here.
+        assert!(!cpu.caches.is_empty(), "no cache records decoded");
+        assert!(cpu.caches.windows(2).all(|w| w[0].level < w[1].level), "cache levels unordered");
         let disks = disks_static();
         assert!(!disks.is_empty(), "no physical disks probed");
         assert!(disks.iter().all(|d| !d.model.is_empty()), "empty disk model");

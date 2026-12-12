@@ -1,14 +1,23 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity landed
+## Current state (2026-12-12) — Performance tab parity round 2 (owner delta list)
 
-- **Performance tab (owner ask, delivered for testing):** full TM-style rebuild —
-  per-component sidebar (CPU / Memory / Disk 0..n / real NICs / GPU, live value per item) +
-  selected resource page (graph + stat fields, device name top-right). Data layer
-  `crates/ngtm-platform/src/perf_data.rs` (long-lived PDH query + static device info), UI
-  `crates/ngtm-ui/src/performance.rs` (rewritten), integration in `processes.rs`
-  (`apply_frame` samples once per frame while the tab is active; lazy PDH init on first
-  visit; procs/threads totals piggyback on the existing frame — no per-process syscalls).
+- **Owner-tested round 1, delta list closed this round:** sidebar items now carry mini
+  activity-graph thumbnails (44×22 autoscaled sparks) + two-line rows ("CPU / 9% 4.20 GHz",
+  "28.7/31.6 GB (91%)", "SATA · 0%", "S: 0 R: 0 Kbps"), width 176→190; CPU page gets the
+  **Total ↔ Logical-processors toggle chips** (view-owned click listeners in processes.rs)
+  and a **per-core graph grid** (4 cols × 64px cells, TM-style); caption rows ("% Utilization
+  over 60 seconds" / "100%" axis label); TM big-number stat block (Utilization/Speed/
+  Processes/Threads/Handles/Up time) + right info column (Base speed, Sockets, Cores,
+  Logical processors, Virtualization, L1/L2/L3 cache).
+- **Data-layer additions:** cache topology via `GetLogicalProcessorInformationEx`
+  (`RelationCache` is a module-level const; `LOGICAL_PROCESSOR_RELATIONSHIP` is an i32 alias;
+  real `Level` field, Size-stride walk); Virtualization = CPUID leaf 1 ECX bit 31 (safe
+  intrinsic, no unsafe); Handles = ToolHelp32 snapshot + `GetProcessHandleCount` walk at
+  ≥5 s cadence, Performance-tab-only (never the 1 Hz hot path — rule preserved); ToolHelp
+  symbols live in `Win32::System::Diagnostics::ToolHelp`; `PerfSnapshot.valid` = false on
+  the first PDH collect — warmup frames are kept OUT of history graphs (kills the left-edge
+  spike the owner saw) while headline stats still show them.
 - **PDH ground truth (empirical, R3):** counter paths REQUIRE a leading backslash;
   `PdhGetFormattedCounterArrayW` item layout = stride 24 (szName PWSTR@0, u32@8, f64@16) —
   windows-sys's 16-byte `PDH_FMT_COUNTERVALUE_ITEM_W` is too small (heap AV when used);
@@ -20,17 +29,16 @@
   letter + GetDiskFreeSpaceExW; PDH Network Interface instances = real NICs only (GetIfTable2
   returns 39 filter/virtual rows — never use those for the sidebar); EnumDisplayDevices has
   no adapter LUID → GPU↔name pairing is rank-based on dedicated memory.
-- **Documented deviations:** no Handles count (per-process syscall budget rule), no memory
-  speed/slots/form-factor (SMBIOS unavailable in VM), no per-NIC cumulative totals, cache
-  topology not displayed (CPUID leaf 4 masked under hypervisor), GPU util = max over engine
-  instances.
-- **Verification:** suite 263/0 (11 ignored); headless `performance_tab_samples_pdh_and_renders`
-  drives the integrated path with live PDH; ignored `perf_data_dump` writes
-  `.git/perf_data_dump.txt` — every field verified against the live machine (5 disks with
-  real models WDC/Samsung/ADATA, 2 NICs, RTX 5080 ded/shared/util, per-core %, 4201 MHz).
-- **Delivered:** pid 15320 via schtasks "NGTM" (WS 72.3 MB, responding). Probe task
-  "NGTMProbe" deleted; diagnostic probe file removed (findings live in perf_data docs).
-- **Next:** owner test of the Performance tab; then remaining-tabs parity per the inventory.
+- **Remaining deviations (later chunks):** memory composition graph (In use/Modified/
+  Standby/Free), disk media type HDD/SSD badge (bus shown for now), GPU per-engine graphs +
+  driver version/DirectX/temp, per-core hover tooltips, NIC unit polish.
+- **Verification:** suite 264/0 (11 ignored) incl. new perf UI unit tests (sidebar items,
+  per-core hist cap, adaptive Kbps/Mbps, char-based truncation); headless
+  `performance_tab_samples_pdh_and_renders` drives the integrated path with live PDH;
+  ignored `perf_data_dump` writes `.git/perf_data_dump.txt`.
+- **Delivered:** pid 12944 via schtasks "NGTM" (WS 72.8 MB, responding).
+- **Next:** owner test of round 2; then memory-composition + disk media-type + GPU-engine
+  chunks; then remaining-tabs parity per the inventory.
 
 ## Current state (2026-12-11)
 
