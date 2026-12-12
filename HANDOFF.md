@@ -634,3 +634,7 @@ confirms Disk, then Performance-tab parity (standing order).
 **4.1h (03:15 UTC):** Name header left-aligned (owner ask): items_start + 22px icon-slot
 pad, sits under row name text; header_cell left flag. 171 green, pid 10400.
 Processes tab polish complete pending owner sign-off.
+
+**4.1i (03:32 UTC):** header polish: Name flush-left (icon-start alignment, pad removed
+per owner); label-only headers (Name/PID) get BODY-size spacer row so labels sit at same
+y as numeric-column labels. 171 green, pid 14016.
