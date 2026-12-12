@@ -621,20 +621,21 @@ fn caption_row(theme: Theme, left: &str, right: &str) -> gpui::Div {
 
 /// Dense stat block: inline "label: value" rows in two columns (TM info-column style) —
 /// tight and dense so pages stay short enough to avoid scrolling.
-fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Stateful<gpui::Div> {
+fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Div {
     stat_block_tail(theme, rows, None, None, None)
 }
 
 /// stat_block card + an optional third column inside the same card (mem hw stats).
-/// With a tail the columns pack at content width (as close as the gap allows) and the
-/// card itself scrolls horizontally, so narrow windows get a scrollbar on the box.
+/// With a tail the columns pack at content width inside an inner horizontal scroll
+/// wrapper; the optional h-strip rides BELOW that row, inside the card, outside the
+/// scroll content (inside the scroll content it would scroll out of sight).
 fn stat_block_tail(
     theme: Theme,
     rows: Vec<(&str, String)>,
     tail: Option<gpui::Div>,
     scroll: Option<&ScrollHandle>,
     hstrip: Option<gpui::Div>,
-) -> gpui::Stateful<gpui::Div> {
+) -> gpui::Div {
     let packed = tail.is_some();
     let half = rows.len().div_ceil(2);
     let (left, right) = rows.split_at(half.min(rows.len()));
@@ -654,35 +655,36 @@ fn stat_block_tail(
                 .child(div().text_color(rgb(theme.text)).child(v.clone()))
         }))
     };
-    let mut d = div().id(if packed {
-        "perf-mem-stats-scroll"
-    } else {
-        "perf-stats-block"
-    });
-    d = d
+    let base = div()
         .flex()
-        .gap(px(if packed {
-            tokens::spacing::S8
-        } else {
-            tokens::spacing::S16
-        }))
         .flex_shrink_0()
         .p(px(tokens::spacing::S8))
         .rounded(px(tokens::radii::R8))
         .bg(rgb(theme.card))
         .border_1()
         .border_color(rgb(theme.line));
-    if packed {
-        if let Some(sc) = scroll {
-            d = d.overflow_x_scroll().track_scroll(sc);
-        }
+    if !packed {
+        return base
+            .flex()
+            .gap(px(tokens::spacing::S16))
+            .child(col(left))
+            .child(col(right));
     }
-    d = d.child(col(left)).child(col(right));
+    let mut rw = div()
+        .id("perf-mem-stats-scroll")
+        .flex()
+        .flex_shrink_0()
+        .gap(px(tokens::spacing::S8))
+        .child(col(left))
+        .child(col(right));
     if let Some(t) = tail {
-        d = d.child(t);
+        rw = rw.child(t);
     }
-    // owner 19:20: the custom h-strip rides inside the card (last child),
-    // not the page bottom, so the scrollbar reads as part of the box.
+    if let Some(sc) = scroll {
+        rw = rw.overflow_x_scroll().track_scroll(sc);
+    }
+    let mut d = base.flex_col().gap(px(tokens::spacing::S8));
+    d = d.child(rw);
     if let Some(s) = hstrip {
         d = d.child(s);
     }
@@ -874,7 +876,7 @@ pub fn page(
                         .overflow_x_scroll()
                         .track_scroll(stats_scroll)
                         .child(if rows.is_empty() {
-                            div().id("perf-stats-block")
+                            div()
                         } else {
                             stat_block(theme, rows)
                         }),
