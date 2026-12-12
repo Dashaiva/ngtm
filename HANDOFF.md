@@ -1,6 +1,28 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — round 15b (hover tooltip fix + per-core boxes)
+## Current state (2026-12-12) — round 16 (memory page parity)
+
+- **Round 16 (owner 17:35 UTC):** memory page feature parity with the reference
+  screenshot: (a) caption "Usage in use" → "Memory usage"; (b) header now shows the
+  installed size (WMI) across from the title while the caption keeps the visible total
+  on the right; (c) composition bar — graph width, 56px, R8 + 1px line_strong border,
+  in-use (accents::BLUE) vs available (theme.wash) with proportional `flex_grow` weights
+  and `min_w(px(0.))`; (d) right-hand key/value column: Speed (MT/s), Slots used (n of m),
+  Form factor, Hardware reserved (= installed − GlobalMemoryStatusEx total).
+- **Platform:** `wmi = "0.18"` dep; `MemHardware` + `mem_hw_static()` in perf_data.rs
+  (Win32_PhysicalMemory Speed/FormFactor/Capacity + Win32_PhysicalMemoryArray
+  MemoryDevices; form factor 6→SODIMM, 8→DIMM). Any failed query degrades to
+  zeros/"Unknown", never panics (R6/R7). SMBIOS RSMB parsing was rejected earlier:
+  this firmware's Type 17 is non-standard (len=100) — WMI is authoritative and matches
+  Task Manager (32 GiB installed, 31.6 visible, 394 MB reserved, 6000 MT/s, 2 of 4 DIMM).
+- **Gotchas:** `em` is a String in the page fn → use `em.clone()`; `.min_w(0.)` must be
+  `px(0.)`; the lazy `perf_data` init lives in `apply_frame` (tests must call it + sleep
+  ~1.1s like `performance_tab_samples_pdh_and_renders`).
+- New test `perf_mem_page_hw_statics_and_composition`. Suite **183/0**, commit **3bb31d3**,
+  pid **11648** (WS 72.8 MB, responding).
+- **Next:** owner round-16 visual test; nothing queued.
+
+## Previous state — round 15b (hover tooltip fix + per-core boxes)
 
 - **Round 15b (owner 17:14 UTC):** (1) Tooltip bug root cause: the on_mouse_move
   hover block was on the drag-catcher overlay, which only renders *during a drag* —
