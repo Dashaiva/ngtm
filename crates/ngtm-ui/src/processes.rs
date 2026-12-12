@@ -143,6 +143,8 @@ pub struct ProcessesView {
     perf_sidebar_w: f32,
     /// Active perf-sidebar boundary drag: (grab x, width at grab).
     perf_sidebar_drag: Option<(f32, f32)>,
+    /// Stat-row horizontal scroll handle (drives the page pane's horizontal scrollbar).
+    perf_stats_scroll: ScrollHandle,
     pub(crate) startup_scroll: ScrollHandle,
     pub(crate) services_scroll: ScrollHandle,
     pub(crate) details_scroll: ScrollHandle,
@@ -869,6 +871,7 @@ impl ProcessesView {
             perf_sidebar_scroll: ScrollHandle::new(),
             perf_sidebar_w: 220.0,
             perf_sidebar_drag: None,
+            perf_stats_scroll: ScrollHandle::new(),
             startup_scroll: ScrollHandle::new(),
             services_scroll: ScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
@@ -2418,14 +2421,22 @@ impl ProcessesView {
             .bg(rgb(track_bg));
         let track_h = handle.bounds().size.height.as_f32();
         let max_y = handle.max_offset().y.as_f32();
-        if track_h > 0.0 && max_y > 0.0 {
+        // The sidebar shows its scrollbar even before content overflows (owner round 6);
+        // other pages keep bar-only-on-overflow.
+        let always = page == "PerformanceSidebar";
+        if track_h > 0.0 && (max_y > 0.0 || always) {
             let content_h = track_h + max_y.abs();
             // clamp() panics when min > max — a window shrunk below SB_MIN_THUMB would
             // otherwise crash the render (owner report 2026-12-11). Cap the floor at the
             // track so min <= max at every size.
             let min_thumb = SB_MIN_THUMB.min(track_h);
-            let thumb_h = (track_h * track_h / content_h).clamp(min_thumb, track_h);
-            let progress = ((-handle.offset().y.as_f32()) / max_y.abs()).clamp(0.0, 1.0);
+            let thumb_h = if max_y > 0.0 {
+                (track_h * track_h / content_h).clamp(min_thumb, track_h)
+            } else {
+                track_h
+            };
+            let denom = max_y.abs().max(f32::EPSILON);
+            let progress = ((-handle.offset().y.as_f32()) / denom).clamp(0.0, 1.0);
             let spacer_h = progress * (track_h - thumb_h);
             let page = page.to_string();
             let thumb = div()
@@ -3872,8 +3883,8 @@ impl Render for ProcessesView {
                 .w(px(6.))
                 .flex_shrink_0()
                 .cursor_col_resize()
-                .bg(rgb(theme.line))
-                .hover(|d| d.bg(rgb(theme.line_strong)))
+                .bg(rgb(theme.line_strong))
+                .hover(|d| d.bg(rgb(theme.text_tertiary)))
                 .on_mouse_down(MouseButton::Left, cx.listener(
                     move |this, event: &MouseDownEvent, _, cx| {
                         this.perf_sidebar_drag = Some((event.position.x.as_f32(), this.perf_sidebar_w));
@@ -3906,6 +3917,11 @@ impl Render for ProcessesView {
             } else {
                 div()
             };
+            // Horizontal extent comes from the stat row's own scroll handle (taffy does
+            // not report nested overflow to the column handle — verified headlessly).
+            let stats_w = self.perf_stats_scroll.bounds().size.width.as_f32();
+            let stats_off = self.perf_stats_scroll.max_offset().x.as_f32().abs();
+            let stats_x = -self.perf_stats_scroll.offset().x.as_f32();
             let scrollbar = self.scrollbar_for(theme, "Performance", cx);
             content = content.child(
                 div()
@@ -3937,8 +3953,14 @@ impl Render for ProcessesView {
                                 &self.perf_hist,
                                 self.perf_data.as_ref(),
                                 self.cpu_view,
+                                &self.perf_stats_scroll,
                             ))),
                     )
+                    .child(if stats_w > 0.0 {
+                        self.h_scrollbar(theme, cx, stats_x, stats_off, stats_w)
+                    } else {
+                        div()
+                    })
                     .child(scrollbar),
             );
         } else if self.active_page == "Startup" {

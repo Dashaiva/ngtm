@@ -13,7 +13,7 @@
 //! em-dashes / flat graphs — never a panic (R6).
 
 use gpui::{
-    canvas, div, point, prelude::*, px, rgb, Bounds, IntoElement, PathBuilder, Pixels, Window,
+    canvas, div, point, prelude::*, px, rgb, Bounds, IntoElement, PathBuilder, Pixels, ScrollHandle, Window,
 };
 use ngtm_platform::perf_data::{PerfData, PerfSnapshot};
 use std::collections::{HashMap, VecDeque};
@@ -642,6 +642,7 @@ pub fn page(
     hist: &PerfHist,
     data: Option<&PerfData>,
     cpu_view: CpuView,
+    stats_scroll: &ScrollHandle,
 ) -> impl IntoElement {
     let em = "—".to_string();
     match sel {
@@ -779,6 +780,7 @@ pub fn page(
                         .id("perf-stats-scroll")
                         .w_full()
                         .overflow_x_scroll()
+                        .track_scroll(stats_scroll)
                         .child(
                             div()
                                 .flex()
@@ -1159,9 +1161,9 @@ mod tests {
     fn page_renders_empty_and_populated() {
         let theme = Theme::dark();
         let hist = PerfHist::default();
-        let empty = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::Total);
+        let empty = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::Total, &ScrollHandle::new());
         let _ = empty.into_element();
-        let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore);
+        let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore, &ScrollHandle::new());
         let _ = percore.into_element();
         let snap = snap_fixture();
         let mut h2 = PerfHist::default();
@@ -1174,7 +1176,7 @@ mod tests {
             PerfSel::Gpu(0),
         ] {
             for view in [CpuView::Total, CpuView::PerCore] {
-                let el = page(theme, sel, Some(&snap), &h2, None, view);
+                let el = page(theme, sel, Some(&snap), &h2, None, view, &ScrollHandle::new());
                 let _ = el.into_element();
             }
         }

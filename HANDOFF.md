@@ -1,6 +1,12 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 5 (owner asks: scrollbar visibility, width, separation, buffers, h-scroll)
+## Current state (2026-12-12) — Performance tab parity round 6 (owner screenshot annotations)
+
+- **Round 6:** boundary re-colored (distinct from the groove, locked right of the scroll
+  column); sidebar scrollbar visible pre-overflow; page pane horizontal scrollbar driven
+  by the stat row's own handle (new h_scrollbar strip).
+- **Round 5 (4f9f989):** groove-tone sidebar track + thumb-drag handle fix; default width
+  220; gap + 6px boundary; 2px graph buffers; stat row h-scroll box.
 
 - **Round 5 (edb2812):** sidebar scrollbar track gets a visible groove tone + thumb-drag
   handle fixed (PerformanceSidebar was falling through to the wrong ScrollHandle); default
@@ -61,7 +67,7 @@
   per-core hist cap, adaptive Kbps/Mbps, char-based truncation); headless
   `performance_tab_samples_pdh_and_renders` drives the integrated path with live PDH;
   ignored `perf_data_dump` writes `.git/perf_data_dump.txt`.
-- **Delivered:** pid 7572 via schtasks "NGTM" (WS 71 MB, responding).
+- **Delivered:** pid 19428 via schtasks "NGTM" (WS 71.1 MB, responding).
 - **Next:** owner test of round 3; then memory-composition + disk media-type + GPU-engine
   chunks; then remaining-tabs parity per the inventory.
 
