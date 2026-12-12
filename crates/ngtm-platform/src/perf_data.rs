@@ -902,7 +902,7 @@ impl PerfData {
     pub fn new() -> PerfData {
         prewarm_disk_extras();
         let cpu = cpu_info();
-        let disks = disk_extras(disks_static());
+        let disks = disks_static();
         let nets = nets_static();
         let gpus = gpus_static();
         let mem_hw = mem_hw_static();
@@ -1150,6 +1150,17 @@ mod tests {
             Some((0x0000_0000, 0x0001_3A0E))
         );
         assert_eq!(parse_pdh_luid("no luid here"), None);
+    }
+
+    /// owner 20:38: opening the Performance tab blocked the UI thread ~63 s because
+    /// `PerfData::new` still ran the WMI association chain synchronously. Construction
+    /// must stay fast; enrichment arrives via the prewarm thread + `sample` merge.
+    #[test]
+    fn perf_data_new_is_fast() {
+        let t0 = Instant::now();
+        let _d = PerfData::new();
+        let el = t0.elapsed();
+        assert!(el.as_secs() < 5, "PerfData::new blocked the UI thread: {el:?}");
     }
 
     #[test]
