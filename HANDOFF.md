@@ -1,6 +1,20 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — round 18c (real hang fix)
+## Current state (2026-12-12) — round 19 (disk card narrow-window)
+
+- **Round 19 (owner 20:50):** disk card gets the memory card's narrow-window treatment:
+  clip inside the card (scroll wrapper) + in-card h-strip only when overflowing, and it
+  scrolls. Own `disk_stats_scroll` handle + `disk_stats_scroll_x` state shift; drag
+  dispatch case `"PerformanceDisk"` (distinct from mem's `"Performance"`); page-bottom
+  gate now `!is_mem && !is_disk`. Clamps gated on `bounds width > 0` (inert offset when
+  the card isn't laid out — drag tests rely on this). `merge_disk_extras` made
+  non-destructive (take() starved other consumers in the test process). New tests
+  `perf_disk_stats_strip_drag_shifts_row` + render test polls async extras. Suite
+  platform **62/0**, UI **186/0**, commit **18900f8**, pid **20780**.
+- **Next:** owner visual test — shrink the window, disk card should clip + show a
+  working strip under the text.
+
+## Previous state — round 18c (real hang fix)
 
 - **18c (owner 20:38, froze again):** 18b was INCOMPLETE — it added the prewarm thread
   but left `let disks = disk_extras(disks_static());` synchronous inside `PerfData::new()`
