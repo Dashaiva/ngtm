@@ -324,6 +324,10 @@ the tab that owns each item.
 
 ### Parity inventory (sequenced per tab)
 
+**Canonical full list: `docs/parity-inventory.md`** (2026-12-12, post-4.1i) — every tab plus
+window/shell + Settings, with ✅/❌/⚠️ (no-public-API) markers and the new data-layer
+prerequisites. The short board below stays as the sequencing scratch.
+
 - ⬜ Per-adapter Net tiles (friendly name + S/R Kbps). **Cheapest** — `GetIfTable2` already
   returns per-interface octets every 2nd tick; keep per-interface rows + names, tiles are
   display work.
