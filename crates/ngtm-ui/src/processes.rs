@@ -2142,15 +2142,30 @@ impl ProcessesView {
             .ml(px(-self.scroll_x));
         inner = inner.child(div().w(px(LEFT_PAD)).flex_shrink_0());
         inner = inner.child(div().w(px(CARET_W)).flex_shrink_0()); // aligns under the row caret zone
-        inner = inner.child(self.header_cell("Name", self.col_w[0], SortColumn::Name, None, cx));
+        inner = inner.child(self.header_cell(
+            "Name",
+            self.col_w[0],
+            SortColumn::Name,
+            None,
+            true,
+            cx,
+        ));
         inner = inner.child(self.col_handle(0, cx));
-        inner = inner.child(self.header_cell("PID", self.col_w[1], SortColumn::Pid, None, cx));
+        inner = inner.child(self.header_cell(
+            "PID",
+            self.col_w[1],
+            SortColumn::Pid,
+            None,
+            false,
+            cx,
+        ));
         inner = inner.child(self.col_handle(1, cx));
         inner = inner.child(self.header_cell(
             "CPU",
             self.col_w[2],
             SortColumn::Cpu,
             Some((cpu_val, tokens::util_color(&theme, self.hdr_cpu_pct))),
+            false,
             cx,
         ));
         inner = inner.child(self.col_handle(2, cx));
@@ -2159,6 +2174,7 @@ impl ProcessesView {
             self.col_w[3],
             SortColumn::Mem,
             Some((mem_val, tokens::util_color(&theme, self.hdr_mem_pct))),
+            false,
             cx,
         ));
         inner = inner.child(self.col_handle(3, cx));
@@ -2170,16 +2186,18 @@ impl ProcessesView {
                 disk_val,
                 tokens::util_color(&theme, self.hdr_disk_mbps / DISK_FULL_SCALE * 100.0),
             )),
+            false,
             cx,
         ));
         inner = inner.child(self.col_handle(4, cx));
-        // Net (Phase 4.1): label-only header for now — the machine-total net strip arrives
-        // with the perf-tab parity work; until then no heat-tinted value line is shown.
+        // Net (Phase 4.1): header shows the physical-NIC line rate (4.1f) with heat tint;
+        // the per-process Net column stays the row-level detail.
         inner = inner.child(self.header_cell(
             "Network",
             self.col_w[5],
             SortColumn::Net,
             Some((net_val, tokens::util_color(&theme, net_pct))),
+            false,
             cx,
         ));
         inner = inner.child(self.col_handle(5, cx));
@@ -2190,12 +2208,15 @@ impl ProcessesView {
     /// One header cell: TM-style two-line layout (owner spec 2026-12-11) — the heat-tinted
     /// utilization total above the label for numeric columns, label alone otherwise; the
     /// sort caret follows the label. Clicking cycles the sort (up → down → default).
+    /// `left`: text hugs the cell's left edge (Name — owner ask 2026-12-12); false keeps
+    /// the right-aligned numeric layout.
     fn header_cell(
         &self,
         label: &str,
         w: f32,
         col: SortColumn,
         value: Option<(String, tokens::Color)>,
+        left: bool,
         cx: &mut gpui::Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = self.theme;
@@ -2235,6 +2256,13 @@ impl ProcessesView {
             );
         }
         cell = cell.child(div().child(format!("{label}{caret}")));
+        // Owner ask 2026-12-12: the Name header hugs the cell's left edge — that column
+        // doesn't auto-fit, so a flush-left label matches the row text. The row label sits
+        // past the icon slot (ICON_SIZE + ICON_GAP), so the header pads by the same amount
+        // instead of overlapping the first characters of the names.
+        if left {
+            cell = cell.items_start().pl(px(ICON_SIZE + ICON_GAP));
+        }
         // 3.5: moving onto the header strip clears the whole-group hover wash.
         cell = cell.on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
             if this.hover_group.take().is_some() {
