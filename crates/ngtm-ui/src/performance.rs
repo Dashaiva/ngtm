@@ -621,51 +621,62 @@ fn caption_row(theme: Theme, left: &str, right: &str) -> gpui::Div {
 
 /// Dense stat block: inline "label: value" rows in two columns (TM info-column style) —
 /// tight and dense so pages stay short enough to avoid scrolling.
-fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Div {
-    stat_block_tail(theme, rows, None, 0.0)
+fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Stateful<gpui::Div> {
+    stat_block_tail(theme, rows, None, None)
 }
 
 /// stat_block card + an optional third column inside the same card (mem hw stats).
-/// `col_min` floors each big-stat column so narrow windows scroll instead of overlap.
+/// With a tail the columns pack at content width (as close as the gap allows) and the
+/// card itself scrolls horizontally, so narrow windows get a scrollbar on the box.
 fn stat_block_tail(
     theme: Theme,
     rows: Vec<(&str, String)>,
     tail: Option<gpui::Div>,
-    col_min: f32,
-) -> gpui::Div {
+    scroll: Option<&ScrollHandle>,
+) -> gpui::Stateful<gpui::Div> {
+    let packed = tail.is_some();
     let half = rows.len().div_ceil(2);
     let (left, right) = rows.split_at(half.min(rows.len()));
     let col = |rs: &[(&str, String)]| {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .flex_1()
-            .min_w(px(col_min))
-            .children(rs.iter().map(|(l, v)| {
-                div()
-                    .flex()
-                    .gap(px(4.))
-                    .text_size(px(tokens::type_scale::SECONDARY))
-                    .child(div().text_color(rgb(theme.text_secondary)).child(format!("{l}:")))
-                    .child(div().text_color(rgb(theme.text)).child(v.clone()))
-            }))
+        let mut d = div().flex().flex_col().gap(px(2.));
+        d = if packed {
+            d.flex_shrink_0()
+        } else {
+            d.flex_1().min_w(px(0.))
+        };
+        d.children(rs.iter().map(|(l, v)| {
+            div()
+                .flex()
+                .gap(px(4.))
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .child(div().text_color(rgb(theme.text_secondary)).child(format!("{l}:")))
+                .child(div().text_color(rgb(theme.text)).child(v.clone()))
+        }))
     };
-    let mut d = div()
+    let mut d = div().id(if packed {
+        "perf-mem-stats-scroll"
+    } else {
+        "perf-stats-block"
+    });
+    d = d
         .flex()
-        .gap(px(tokens::spacing::S16))
+        .gap(px(if packed {
+            tokens::spacing::S8
+        } else {
+            tokens::spacing::S16
+        }))
         .flex_shrink_0()
         .p(px(tokens::spacing::S8))
         .rounded(px(tokens::radii::R8))
         .bg(rgb(theme.card))
         .border_1()
-        .border_color(rgb(theme.line))
-        // With the hw tail the card floors at its content min (270*2 + 200 + gaps +
-        // padding + border) so narrow windows overflow the scroll wrapper and the
-        // h-strip shows instead of clipping the columns.
-        .when(tail.is_some(), |d| d.min_w(px(790.)))
-        .child(col(left))
-        .child(col(right));
+        .border_color(rgb(theme.line));
+    if packed {
+        if let Some(sc) = scroll {
+            d = d.overflow_x_scroll().track_scroll(sc);
+        }
+    }
+    d = d.child(col(left)).child(col(right));
     if let Some(t) = tail {
         d = d.child(t);
     }
@@ -856,7 +867,7 @@ pub fn page(
                         .overflow_x_scroll()
                         .track_scroll(stats_scroll)
                         .child(if rows.is_empty() {
-                            div()
+                            div().id("perf-stats-block")
                         } else {
                             stat_block(theme, rows)
                         }),
@@ -975,38 +986,20 @@ pub fn page(
                         ),
                     ];
                     div()
-                        .flex_grow(0.75)
-                        .min_w(px(200.))
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap(px(tokens::spacing::S8))
                         .children(hw_rows.iter().map(|(l, v)| {
                             div()
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(tokens::type_scale::CAPTION))
-                                        .text_color(rgb(theme.text_tertiary))
-                                        .child(l.to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(tokens::type_scale::CAPTION))
-                                        .text_color(rgb(theme.text_secondary))
-                                        .child(v.clone()),
-                                )
+                                .gap(px(4.))
+                                .text_size(px(tokens::type_scale::SECONDARY))
+                                .child(div().text_color(rgb(theme.text_secondary)).child(l.to_string()))
+                                .child(div().text_color(rgb(theme.text)).child(v.clone()))
                         }))
                 });
-                el = el.child(
-                    div()
-                        .id("perf-mem-stats-scroll")
-                        .w_full()
-                        .overflow_x_scroll()
-                        .track_scroll(stats_scroll)
-                        .child(stat_block_tail(theme, rows, hw_col, 270.0)),
-                );
+                el = el.child(stat_block_tail(theme, rows, hw_col, Some(stats_scroll)));
             }
             el
         }
