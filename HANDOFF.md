@@ -22,10 +22,13 @@
   pid **11648** (WS 72.8 MB, responding).
 - **16d3 (owner 18:22):** narrow-window overlap fix: col_min 270/200 column floors +
   h-scroll strip around the card (commit d77f407).
-- **16d4 (owner 19:01):** h-strip never showed because the card stretched to wrapper
-  width (no container-level overflow). Card now floors at content min (min_w 790 when
-  tail present) → narrow windows overflow the wrapper and the scrollbar appears at the
-  card's bottom edge. Suite 183/0, commit acf9158, pid 12964.
+- **16d4 (19:01):** card min_w 790 experiment — superseded by 16e.
+- **16e (owner 19:13):** (1) scrollbar on the card itself (id + overflow_x_scroll +
+  track_scroll on stat_block_tail when tail present; chain must START with .id() or the
+  return type flips to Stateful<Div>); (2) columns pack at content width (flex_shrink_0,
+  gap S8) — no flex distribution; (3) hw rows use SECONDARY size + secondary/text colors
+  like the big stats. stat_block now returns Stateful<Div>; CPU empty branch got a matching
+  id. Suite 183/0, commit b3ee63c, pid 7172.
 - **Next:** owner round-16d visual test.
 
 ## Previous state — round 15b (hover tooltip fix + per-core boxes)
