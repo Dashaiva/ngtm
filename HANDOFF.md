@@ -602,3 +602,9 @@ only ETW-relevant event between = TerminateProcess on attached child 8500 during
 Shipped: graceful stop (stopflag file; child unwinds session; terminate only fallback),
 self-test quiet on success. REBOOT required to clear the wedged provider (owner action).
 Relaunch via schtasks after reboot, owner toggles Net to verify.
+
+**Resolution (00:45 UTC):** Net column LIVE for owner (fast.com: Firefox d851, pia d925).
+Root cause chain closed: provider wedge (reboot-cleared) + UAC-launch frame-pump kill
+(e38072a, launch off-thread) + my Set-Content encoding mishap (restored via git).
+4.1c (3916c45): Network header = system rx/tx aggregate via row formatter, heat vs
+NET_FULL_SCALE=1000. Next: owner confirms header, then Performance-tab parity.
