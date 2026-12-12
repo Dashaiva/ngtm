@@ -1,6 +1,15 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 10 (overlap fix + spark autoscale)
+## Current state (2026-12-12) — Performance tab parity round 11 (swap + nowrap)
+
+- **Round 11:** owner swapped the blue/red lines: boundary is back RIGHT of the sidebar
+  scrollbar ([cards | scrollbar | boundary | page]) — undoes round 10's inside-left move.
+  Sidebar label/detail get whitespace_nowrap; round-9 overflow_hidden clips single-line
+  text behind the card edge (no more 3-4 line wraps at the 200px default). 181/0, pid 12896.
+  Lesson: round-10 boundary-left interpretation was superseded — owner annotations with
+  colored lines are ground truth; re-derive order from the image, not the earlier prose.
+
+## Previous state — round 10 (overlap fix + spark autoscale)
 
 - **Round 10:** boundary strip moved INSIDE the sidebar (cards | boundary | scrollbar | page;
   owner: resize handle left of the scrollbar). Default sidebar width 220 -> 200 (fits generic
