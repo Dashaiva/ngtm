@@ -1,6 +1,23 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — round 16 (memory page parity)
+## Current state (2026-12-12) — round 17 (mem strip scroll fix)
+
+- **Round 17 (owner 19:44):** strip placement was right but dragging did not scroll.
+  Headless probes proved `ScrollHandle::set_offset` never sticks for these wrappers
+  (offset reads back 0 after set_offset + draw; even the working sidebar handle reads 0
+  the same way — set_offset only takes effect through gesture processing). The bars
+  that DO scroll (processes list, services/startup/users columns) use the state-driven
+  pattern: a view-state `scroll_x` field, `.ml(px(-scroll_x))` on the content, and the
+  strip drawn from that state. Mem card now does the same: `perf_stats_scroll_x` field,
+  inner row shifted by `ml(px(-shift_x))` in `stat_block_tail`, drag dispatch case
+  `"Performance" => this.perf_stats_scroll_x = new_off`, clamp on shrink, strip reads
+  the positive `perf_stats_scroll_x`.
+  New regression `perf_mem_stats_strip_drag_shifts_row` (catcher-drag pattern).
+  Suite **184/0**, commit **9be7d6a**, pid **11584** (WS 72.1 MB, responding).
+- **Lesson:** never rely on `set_offset` for these custom strips; use the state-shift
+  pattern. Probe methodology: set_offset+draw reads back 0 even for working handles.
+
+## Previous state — round 16 (memory page parity)
 
 - **Round 16 (owner 17:35 UTC):** memory page feature parity with the reference
   screenshot: (a) caption "Usage in use" → "Memory usage"; (b) header now shows the
@@ -30,7 +47,7 @@
   top-right bar (strip inflated content); narrow: scrolled out of sight. Now card =
   flex_col [scroll wrapper (columns), h-strip sibling below]. stat_block back to Div.
   Suite 183/0, commit 36b2735, pid 4796.
-- **Next:** owner round-16d visual test.
+- **Next:** owner round-17 visual test — drag the strip under the mem stats card.
 
 ## Previous state — round 15b (hover tooltip fix + per-core boxes)
 
