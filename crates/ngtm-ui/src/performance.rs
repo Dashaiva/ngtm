@@ -926,7 +926,7 @@ pub fn page(
                     .flex()
                     .flex_row()
                     .gap(px(tokens::spacing::S16))
-                    .child(div().flex_grow(3.0).min_w(px(0.)).child(stat_block(theme, rows)));
+                    .child(div().flex_grow(4.0).min_w(px(0.)).child(stat_block(theme, rows)));
                 if let Some(h) = hw {
                     let reserved =
                         snap.map(|s| h.installed_bytes.saturating_sub(s.mem.total)).unwrap_or(0);
