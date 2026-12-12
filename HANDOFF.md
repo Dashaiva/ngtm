@@ -1,6 +1,14 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 13 (per-bar drag + CPU rows)
+## Current state (2026-12-12) — Performance tab parity round 14 (clip + CPU spark scale)
+
+- **Round 14 (owner 16:38 UTC):** card text clips at the card edge again (min_w(0)+
+  overflow_hidden restored; round-12 min-content floor painted text outside cards);
+  CPU mini-graph fixed 0-100 scale with 5px top/bottom inset (spark_points pad on
+  fixed scales; autoscale unchanged). Three spark geometry tests updated. Suite 181/0,
+  pid 14652.
+
+## Previous state — round 13 (per-bar drag + CPU rows)
 
 - **Round 13 (owner 16:28 UTC):** (1) thumb drags dispatch by the GRABBED bar
   (ThumbDrag.page), not active_page — sidebar scrollbar scrolls the cards, page bar

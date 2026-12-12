@@ -3845,9 +3845,11 @@ impl Render for ProcessesView {
                     .child(
                         div()
                             .flex_1()
-                            // owner round 12: no min_w(0)/clip — the column floors at
-                            // min-content so rows outgrow narrow sidebars and the card
-                            // area scrolls horizontally (bottom strip) instead.
+                            .min_w(px(0.))
+                            // owner round 14: clip at the card edge — text must not paint
+                            // past the card boundary (round 12's min-content floor let
+                            // long names flow outside the card).
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap(px(1.))

@@ -224,9 +224,10 @@ pub fn sidebar_items(
         label: "CPU".into(),
         detail: cpu_detail,
         series: cpu_series,
-        // Autoscaled (owner round 9): at low % a fixed 0-100 axis leaves a large
-        // dead gap above the line; autoscale fills the spark box like TM thumbnails.
-        y_max: None,
+        // owner round 14 (supersedes round 9): fixed 0-100 axis with a 5px inset —
+        // 0% sits 5px above the box bottom, 100% 5px from the top; a low % must
+        // read as low, not fill the box.
+        y_max: Some(100.0),
     });
     // Memory
     let mem_detail = snap
@@ -356,13 +357,20 @@ pub fn spark_points(values: &[f64], w: f32, h: f32, y_max: Option<f64>) -> Vec<(
             (m * 1.1).max(f64::EPSILON)
         }
     };
+    // owner round 14: fixed scales inset 5px top/bottom (0% 5px above the box
+    // bottom, 100% 5px from the top); autoscale still fills the box (round 9).
+    let pad = if y_max.map(|m| m > 0.0).unwrap_or(false) {
+        5.0f32.min(h * 0.25)
+    } else {
+        0.0
+    };
     let n = values.len();
     values
         .iter()
         .enumerate()
         .map(|(i, v)| {
             let x = if n > 1 { i as f32 / (n - 1) as f32 * w } else { 0.0 };
-            let y = h - (v / max).clamp(0.0, 1.0) as f32 * h;
+            let y = h - pad - (v / max).clamp(0.0, 1.0) as f32 * (h - 2.0 * pad);
             (x, y)
         })
         .collect()
@@ -987,7 +995,8 @@ mod tests {
         assert!(ymin < 30.0 * 0.25, "autoscaled low series must reach near the top, ymin={ymin}");
         // Fixed-axis control: the same series on 0-100 hugs the bottom.
         let pts = spark_points(&[6.0; 20], 72.0, 30.0, Some(100.0));
-        assert!(pts.iter().all(|p| p.1 > 30.0 * 0.8), "fixed-axis low series stays at bottom");
+        // round 14: fixed axis insets 5px — 6% of 100 on h=30 lands at 23.8.
+        assert!(pts.iter().all(|p| p.1 > 20.0), "fixed-axis low series stays at bottom");
     }
 
     #[test]
@@ -1012,16 +1021,17 @@ mod tests {
         assert_eq!(pts[0].0, 0.0);
         assert_eq!(pts[1].0, 100.0);
         assert_eq!(pts[2].0, 200.0);
-        assert_eq!(pts[0].1, 40.0);
+        assert_eq!(pts[0].1, 35.0); // round 14: 0% sits 5px above the box bottom
         assert_eq!(pts[1].1, 20.0);
-        assert_eq!(pts[2].1, 0.0);
+        assert_eq!(pts[2].1, 5.0); // round 14: 100% sits 5px from the top
     }
 
     #[test]
     fn spark_points_clamp_overflow_and_auto_scale() {
         let pts = spark_points(&[100.0, 200.0], 100.0, 10.0, Some(100.0));
-        assert_eq!(pts[0].1, 0.0);
-        assert_eq!(pts[1].1, 0.0);
+        // round 14: h=10 -> pad = min(5, 2.5) = 2.5; full scale lands at 2.5.
+        assert_eq!(pts[0].1, 2.5);
+        assert_eq!(pts[1].1, 2.5);
         let pts = spark_points(&[0.0, 10.0], 100.0, 10.0, None);
         assert!(pts[1].1 < 1.0);
         let pts = spark_points(&[0.0, 0.0], 100.0, 10.0, None);
