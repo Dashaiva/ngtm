@@ -630,3 +630,7 @@ sum_net_rates removed. 171/57 green, pid 2164. Awaiting owner confirm; then Perf
 width 88 (fits "99999.9 MB/s" at BODY). Geometry re-measured (+8px shift). Extreme-squeeze
 viewport 560. 171 green, pid 18280. Network section owner-confirmed done. Next: owner
 confirms Disk, then Performance-tab parity (standing order).
+
+**4.1h (03:15 UTC):** Name header left-aligned (owner ask): items_start + 22px icon-slot
+pad, sits under row name text; header_cell left flag. 171 green, pid 10400.
+Processes tab polish complete pending owner sign-off.
