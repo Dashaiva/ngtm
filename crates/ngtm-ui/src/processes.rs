@@ -2254,14 +2254,18 @@ impl ProcessesView {
                     .text_color(rgb(vcolor))
                     .child(vtext),
             );
+        } else {
+            // Owner ask 2026-12-12: label-only headers (Name/PID) centered the label
+            // mid-strip while the numeric columns' labels sat at the bottom of the
+            // two-line group. A BODY-size spacer reproduces the value line's height, so
+            // justify_center lands the label at the same y as its neighbors.
+            cell = cell.child(div().text_size(px(tokens::type_scale::BODY)).child("\u{a0}"));
         }
         cell = cell.child(div().child(format!("{label}{caret}")));
         // Owner ask 2026-12-12: the Name header hugs the cell's left edge — that column
-        // doesn't auto-fit, so a flush-left label matches the row text. The row label sits
-        // past the icon slot (ICON_SIZE + ICON_GAP), so the header pads by the same amount
-        // instead of overlapping the first characters of the names.
+        // doesn't auto-fit, so a flush-left label matches the row icon start.
         if left {
-            cell = cell.items_start().pl(px(ICON_SIZE + ICON_GAP));
+            cell = cell.items_start();
         }
         // 3.5: moving onto the header strip clears the whole-group hover wash.
         cell = cell.on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
