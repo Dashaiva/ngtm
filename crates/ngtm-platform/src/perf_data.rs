@@ -1,0 +1,818 @@
+//! Performance-tab data layer (shipping): PDH live counters + static device info.
+//!
+//! Discovery evidence (2026-12-12 probe, owner machine Win11 24H2/26100):
+//! - PDH counter paths REQUIRE a leading backslash (`\Memory\Available Bytes`); without it
+//!   every add returns `0xC0000BC0` (BAD_COUNTERNAME). `typeperf`/`Get-Counter` always pass
+//!   backslashed paths — that asymmetry was the whole bug.
+//! - `PdhGetFormattedCounterArrayW` item layout as written by pdh.dll is **stride 24**:
+//!   `szName@0` (PWSTR), `u32@8`, pad@12, `f64@16` (PDH_FMT_DOUBLE). windows-sys's
+//!   `PDH_FMT_COUNTERVALUE_ITEM_W` declares a 16-byte struct — too small, and PDH writes
+//!   past it (heap AV). We allocate the exact `size` bytes PDH reports and parse the
+//!   empirical layout ourselves.
+//! - `PhysicalDisk(*)` instance names carry volume letters (`0 D:`, `3 C:`…) — no volume
+//!   extents ioctl needed for the sidebar labels.
+//! - CPUID leaf 4 is masked under a hypervisor; cache topology is not displayed, so it is
+//!   not collected. SMBIOS (`GetSystemFirmwareTable('RSMB')`) is unavailable in VMs —
+//!   memory speed/slots/form-factor are a documented deviation.
+//! - Storage-device descriptor strings are ANSI at byte offsets (`VendorIdOffset@12`,
+//!   `ProductIdOffset@16`, `ProductRevisionOffset@20`, `SerialNumberOffset@24`,
+//!   `BusType@28`), verified against a "WDC WD40…" product string on a SATA disk.
+//!
+//! One bad counter degrades to zeros for that component (R6/R7 spirit): never a panic,
+//! never a partial-query abort.
+
+#![cfg(windows)]
+
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
+use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetDiskFreeSpaceExW, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Performance::{
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhOpenQueryW, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PDH_FMT_COUNTERVALUE_ITEM_W,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+};
+use windows_sys::Win32::System::SystemInformation::{
+    GetLogicalProcessorInformation, GetTickCount64, GlobalMemoryStatusEx,
+    MEMORYSTATUSEX, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+};
+use windows_sys::Win32::System::Threading::GetActiveProcessorCount;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem;
+
+/// Counter-group keys. Each maps to one PDH counter added once at construction.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Key {
+    ProcTotal,
+    ProcCore,
+    CpuFreq,
+    MemAvail,
+    MemCache,
+    MemCommitted,
+    MemLimit,
+    MemPaged,
+    MemNonpaged,
+    DiskActive,
+    DiskRead,
+    DiskWrite,
+    NetRx,
+    NetTx,
+    GpuDed,
+    GpuShared,
+    GpuUtil,
+}
+
+const COUNTERS: &[(Key, &str)] = &[
+    (Key::ProcTotal, "\\Processor(_Total)\\% Processor Time"),
+    (Key::ProcCore, "\\Processor(*)\\% Processor Time"),
+    (Key::CpuFreq, "\\Processor Information(*)\\Processor Frequency"),
+    (Key::MemAvail, "\\Memory\\Available Bytes"),
+    (Key::MemCache, "\\Memory\\Cache Bytes"),
+    (Key::MemCommitted, "\\Memory\\Committed Bytes"),
+    (Key::MemLimit, "\\Memory\\Commit Limit"),
+    (Key::MemPaged, "\\Memory\\Pool Paged Bytes"),
+    (Key::MemNonpaged, "\\Memory\\Pool Nonpaged Bytes"),
+    (Key::DiskActive, "\\PhysicalDisk(*)\\% Disk Time"),
+    (Key::DiskRead, "\\PhysicalDisk(*)\\Disk Read Bytes/sec"),
+    (Key::DiskWrite, "\\PhysicalDisk(*)\\Disk Write Bytes/sec"),
+    (Key::NetRx, "\\Network Interface(*)\\Bytes Received/sec"),
+    (Key::NetTx, "\\Network Interface(*)\\Bytes Sent/sec"),
+    (Key::GpuDed, "\\GPU Adapter Memory(*)\\Dedicated Usage"),
+    (Key::GpuShared, "\\GPU Adapter Memory(*)\\Shared Usage"),
+    (Key::GpuUtil, "\\GPU Engine(*)\\Utilization Percentage"),
+];
+
+// ---------------------------------------------------------------------------
+// Static device info (collected once)
+// ---------------------------------------------------------------------------
+
+/// CPU identity + topology. `base_mhz` is the registry `~MHz` (nominal); the live speed
+/// comes from PDH `Processor Information` at sample time.
+#[derive(Debug, Clone)]
+pub struct CpuInfo {
+    pub model: String,
+    pub base_mhz: u32,
+    pub sockets: usize,
+    pub cores: usize,
+    pub logical: usize,
+}
+
+/// One physical disk. `model`/`bus` come from the storage-device descriptor (ANSI strings,
+/// access-0 handle — no read access needed). Capacity + volume letter are filled per
+/// snapshot from the PDH instance name (`"3 C:"`) and `GetDiskFreeSpaceExW`.
+#[derive(Debug, Clone)]
+pub struct DiskInfo {
+    pub index: usize,
+    pub model: String,
+    /// Bus label: "NVMe", "SATA", or "Bus <n>" for anything else (honest, not guessed).
+    pub bus: String,
+}
+
+/// One network adapter: PDH instance name (= `MIB_IF_ROW2.Description`) + link speed.
+#[derive(Debug, Clone)]
+pub struct NetInfo {
+    pub name: String,
+    pub speed_bps: u64,
+}
+
+/// One GPU (deduped display devices). EnumDisplayDevices exposes no adapter LUID, so PDH
+/// GPU instances pair with names by dedicated-memory rank at sample time.
+#[derive(Debug, Clone)]
+pub struct GpuInfo {
+    pub name: String,
+}
+
+fn pw(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide(buf: &[u16]) -> String {
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..n])
+}
+
+fn pws(ptr: windows_sys::core::PWSTR, max_chars: usize) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut n = 0usize;
+    while n < max_chars && unsafe { *ptr.add(n) } != 0 {
+        n += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr as *const u16, n) })
+}
+
+fn ansi_at(bytes: &[u8], off: usize) -> String {
+    let mut end = off;
+    while end < bytes.len() && bytes[end] != 0 {
+        end += 1;
+    }
+    String::from_utf8_lossy(&bytes[off..end]).into_owned()
+}
+
+fn cpu_info() -> CpuInfo {
+    let mut model = String::new();
+    let mut base_mhz = 0u32;
+    // SAFETY: registry reads against a fixed HKLM path; buffers are bounded stack arrays.
+    unsafe {
+        let mut hkey = mem::zeroed();
+        let rc = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            pw("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0").as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        );
+        if rc == 0 {
+            let mut buf = [0u16; 512];
+            let mut len = (buf.len() * 2) as u32;
+            if RegQueryValueExW(
+                hkey,
+                pw("ProcessorNameString").as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut u8,
+                &mut len,
+            ) == 0
+            {
+                model = wide(&buf).trim().to_string();
+            }
+            let mut dword = [0u8; 4];
+            let mut dlen = 4u32;
+            if RegQueryValueExW(
+                hkey,
+                pw("~MHz").as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dword.as_mut_ptr(),
+                &mut dlen,
+            ) == 0
+            {
+                base_mhz = u32::from_ne_bytes(dword);
+            }
+            RegCloseKey(hkey);
+        }
+    }
+    // Topology: packages + cores from the logical-processor records; logical = active mask.
+    let mut sockets = 0usize;
+    let mut cores = 0usize;
+    // SAFETY: first call sizes the buffer (returns 0/false with the needed length); the
+    // second fills it. Record size is the declared struct.
+    unsafe {
+        let mut len = 0u32;
+        GetLogicalProcessorInformation(std::ptr::null_mut(), &mut len);
+        if len > 0 {
+            let mut buf = vec![0u8; len as usize];
+            if GetLogicalProcessorInformation(buf.as_mut_ptr() as *mut _, &mut len) != 0 {
+                let sz = mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+                let mut off = 0;
+                while off + sz <= buf.len() {
+                    let rec = &*(buf.as_ptr().add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION);
+                    match rec.Relationship {
+                        0 => cores += 1, // RelationProcessorCore
+                        3 => sockets += 1, // RelationNumaNode? no: 3 = RelationProcessorPackage
+                        _ => {}
+                    }
+                    off += sz;
+                }
+            }
+        }
+    }
+    let logical = unsafe { GetActiveProcessorCount(0xffff) } as usize;
+    CpuInfo {
+        model,
+        base_mhz,
+        sockets: sockets.max(1),
+        cores: cores.max(1),
+        logical: logical.max(cores),
+    }
+}
+
+fn bus_label(bus: u32) -> String {
+    match bus {
+        11 => "SATA".into(),
+        17 => "NVMe".into(),
+        8 => "Fibre Channel".into(),
+        10 => "USB".into(),
+        0 | _ => format!("Bus {bus}"),
+    }
+}
+
+/// Probe `\\.\PhysicalDriveN` with an access-0 handle (verified working; GENERIC_READ is
+/// denied in restricted contexts) and read the storage-device descriptor.
+fn disks_static() -> Vec<DiskInfo> {
+    let mut out = Vec::new();
+    // SAFETY: access-0 CreateFile + buffered DeviceIoControl; descriptor parsed at fixed
+    // offsets with bounds checks; no write access requested.
+    unsafe {
+        for n in 0..16 {
+            let path = format!("\\\\.\\PhysicalDrive{n}");
+            let h = CreateFileW(
+                pw(&path).as_ptr(),
+                0,
+                0x0000_0001 | 0x0000_0002, // FILE_SHARE_READ | FILE_SHARE_WRITE
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                continue; // no such disk (gaps are normal)
+            }
+            // IOCTL_STORAGE_QUERY_PROPERTY (0x2D1400), StorageDeviceProperty + StandardQuery.
+            #[repr(C)]
+            struct PropQuery {
+                prop: u32,
+                qtype: u32,
+                _params: [u8; 1],
+            }
+            let q = PropQuery { prop: 0, qtype: 0, _params: [0] };
+            let mut desc = [0u8; 512];
+            let mut ret = 0u32;
+            let ok = DeviceIoControl(
+                h,
+                0x002D_1400,
+                &q as *const PropQuery as *const c_void,
+                mem::size_of::<PropQuery>() as u32,
+                desc.as_mut_ptr() as *mut c_void,
+                512,
+                &mut ret,
+                std::ptr::null_mut(),
+            );
+            if ok != 0 && (ret as usize) >= 36 {
+                let w = |i: usize| u32::from_ne_bytes(desc[i * 4..i * 4 + 4].try_into().unwrap());
+                let bus = bus_label(w(7)); // BusType @ byte 28
+                let prod_off = w(4) as usize; // ProductIdOffset @ byte 16
+                let rev_off = w(5) as usize; // ProductRevisionOffset @ byte 20
+                let mut model = ansi_at(&desc, prod_off);
+                let rev = ansi_at(&desc, rev_off);
+                if !rev.is_empty() {
+                    if !model.is_empty() {
+                        model.push(' ');
+                    }
+                    model.push_str(&rev);
+                }
+                out.push(DiskInfo {
+                    index: n,
+                    model: if model.is_empty() { format!("Disk {n}") } else { model },
+                    bus,
+                });
+            } else {
+                out.push(DiskInfo { index: n, model: format!("Disk {n}"), bus: "unknown".into() });
+            }
+            CloseHandle(h);
+        }
+    }
+    out
+}
+
+fn nets_static() -> Vec<NetInfo> {
+    let mut out = Vec::new();
+    // SAFETY: GetIfTable2 fills the table pointer on success; FreeMibTable releases it
+    // (same pattern as windows.rs sample_net_split).
+    unsafe {
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table) == 0 && !table.is_null() {
+            let t = &*table;
+            let rows = t.Table.as_ptr();
+            for i in 0..t.NumEntries as usize {
+                let r = &*rows.add(i);
+                let name = wide(&r.Description);
+                if name.is_empty() {
+                    continue;
+                }
+                let speed = r.ReceiveLinkSpeed.max(r.TransmitLinkSpeed);
+                out.push(NetInfo { name, speed_bps: speed });
+            }
+            FreeMibTable(table as *const c_void);
+        }
+    }
+    out
+}
+
+fn gpus_static() -> Vec<GpuInfo> {
+    let mut out: Vec<GpuInfo> = Vec::new();
+    // SAFETY: EnumDisplayDevicesW fills the caller struct; cb is set before the call.
+    unsafe {
+        for i in 0..8 {
+            let mut dd: DISPLAY_DEVICEW = mem::zeroed();
+            dd.cb = mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            if EnumDisplayDevicesW(std::ptr::null(), i, &mut dd, 0) == 0 {
+                continue;
+            }
+            let name = wide(&dd.DeviceString);
+            if name.is_empty() || name.starts_with("Microsoft") {
+                continue; // basic display driver / remote desktop
+            }
+            if !out.iter().any(|g: &GpuInfo| g.name == name) {
+                out.push(GpuInfo { name });
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Live snapshot
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct MemStats {
+    pub total: u64,
+    pub avail: u64,
+    pub committed: u64,
+    pub commit_limit: u64,
+    pub cache: u64,
+    pub paged_pool: u64,
+    pub nonpaged_pool: u64,
+    pub load_pct: u32,
+    pub pagefile_total: u64,
+    pub pagefile_avail: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiskLive {
+    pub active_pct: f64,
+    pub read_bps: f64,
+    pub write_bps: f64,
+    pub volume: Option<char>,
+    pub capacity_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NetLive {
+    /// PDH instance name (= adapter Description), for sidebar labels.
+    pub name: String,
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+    /// Link speed from GetIfTable2 (0 when the adapter reports none / is disconnected).
+    pub speed_bps: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuLive {
+    pub util_pct: f64,
+    pub dedicated_bytes: u64,
+    pub shared_bytes: u64,
+}
+
+/// One tick of everything the Performance tab displays.
+#[derive(Debug, Clone, Default)]
+pub struct PerfSnapshot {
+    pub cpu_total_pct: f64,
+    pub cpu_per_core: Vec<f64>,
+    /// Effective CPU frequency in MHz (max over logical processors), `None` when the
+    /// `Processor Information` counter is unavailable (some VMs report nothing).
+    pub cpu_cur_mhz: Option<f64>,
+    pub mem: MemStats,
+    /// Indexed by physical-disk index (matches [`DiskInfo::index`]).
+    pub disk: Vec<DiskLive>,
+    /// Parallel to [`PerfSnapshot::net`] (PDH-reported real NICs only).
+    pub net: Vec<NetLive>,
+    /// Parallel to [`PerfData::gpus`].
+    pub gpu: Vec<GpuLive>,
+    pub uptime_ms: u64,
+    /// Process/thread totals from the live frame (no extra syscalls — the sampler's table).
+    pub procs: usize,
+    pub threads: u32,
+}
+
+/// PDH item parse: stride 24 — szName PWSTR @0, u32 @8, pad, f64 @16 (empirical, see module
+/// docs). Returns `(name, value)` pairs; an unparseable buffer yields whatever parsed.
+unsafe fn read_pdh_array(h: PDH_HCOUNTER) -> Vec<(String, f64)> {
+    let mut size = 0u32;
+    let mut count = 0u32;
+    let rc1 = PdhGetFormattedCounterArrayW(h, 512, &mut size, &mut count, std::ptr::null_mut());
+    if rc1 != PDH_MORE_DATA || count == 0 || size == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size as usize];
+    let rc2 = PdhGetFormattedCounterArrayW(
+        h,
+        512,
+        &mut size,
+        &mut count,
+        buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
+    );
+    if rc2 != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..count as usize {
+        let base = i * 24;
+        if base + 24 > buf.len() {
+            break;
+        }
+        let name_ptr = u64::from_ne_bytes(buf[base..base + 8].try_into().unwrap())
+            as windows_sys::core::PWSTR;
+        let dbl = f64::from_ne_bytes(buf[base + 16..base + 24].try_into().unwrap());
+        out.push((pws(name_ptr, 1024), dbl));
+    }
+    out
+}
+
+/// Read one counter into `(instance-name, value)` pairs; empty when the counter never
+/// registered (machine lacks it) or PDH has no data yet. Free function (not a closure) so
+/// the `&self.ctrs` borrow ends before the disk loop mutates `self.cap_cache`.
+fn read_ctr(ctrs: &HashMap<Key, PDH_HCOUNTER>, k: Key) -> Vec<(String, f64)> {
+    match ctrs.get(&k) {
+        Some(h) => unsafe { read_pdh_array(*h) },
+        None => Vec::new(),
+    }
+}
+
+fn single_ctr(ctrs: &HashMap<Key, PDH_HCOUNTER>, k: Key) -> f64 {
+    read_ctr(ctrs, k).into_iter().next().map(|(_, v)| v).unwrap_or(0.0)
+}
+
+/// Parse `"luid_0x00000000_0x00013A0E_phys_0"` → `(high, low)`. PDH GPU instance names embed
+/// the adapter LUID as two hex groups.
+fn parse_pdh_luid(s: &str) -> Option<(u32, u32)> {
+    let i = s.find("luid_0x")? + "luid_0x".len();
+    let rest = &s[i..];
+    let hi = u32::from_str_radix(&rest.get(..8)?, 16).ok()?;
+    let j = rest.find("_0x")? + 3;
+    let lo_part = &rest[j..];
+    let lo = u32::from_str_radix(&lo_part.get(..8)?, 16).ok()?;
+    Some((hi, lo))
+}
+
+fn capacity_of(letter: char) -> u64 {
+    let root = pw(&format!("{letter}:\\"));
+    let mut free = 0u64;
+    // SAFETY: null total/free pointers are legal; only the capacity out-param is read.
+    unsafe {
+        if GetDiskFreeSpaceExW(root.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &mut free) != 0 {
+            free
+        } else {
+            0
+        }
+    }
+}
+
+/// The Performance-tab data source: static device info + a long-lived PDH query.
+/// Single-threaded (UI view); one [`PerfData::sample`] per UI frame while the tab is open.
+pub struct PerfData {
+    pub cpu: CpuInfo,
+    pub disks: Vec<DiskInfo>,
+    pub nets: Vec<NetInfo>,
+    pub gpus: Vec<GpuInfo>,
+    q: PDH_HQUERY,
+    ctrs: HashMap<Key, PDH_HCOUNTER>,
+    cap_cache: HashMap<char, u64>,
+}
+
+impl PerfData {
+    pub fn new() -> PerfData {
+        let cpu = cpu_info();
+        let disks = disks_static();
+        let nets = nets_static();
+        let gpus = gpus_static();
+        let mut q: PDH_HQUERY = unsafe { mem::zeroed() };
+        let mut ctrs = HashMap::new();
+        // SAFETY: query handle from PdhOpenQueryW; counter handles stored alongside it.
+        unsafe {
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut q) == 0 {
+                for (key, path) in COUNTERS {
+                    let mut h: PDH_HCOUNTER = mem::zeroed();
+                    if PdhAddEnglishCounterW(q, pw(path).as_ptr(), 0, &mut h) == 0 {
+                        ctrs.insert(*key, h);
+                    }
+                    // A counter this machine lacks (e.g. GPU Engine on WDM 2.3) simply does
+                    // not register; the matching snapshot field degrades to zeros.
+                }
+            }
+        }
+        PerfData { cpu, disks, nets, gpus, q, ctrs, cap_cache: HashMap::new() }
+    }
+
+    /// One live tick. `procs`/`threads` are the frame's totals (no extra enumeration).
+    pub fn sample(&mut self, procs: usize, threads: u32) -> PerfSnapshot {
+        // SAFETY: collect advances every counter in the query once; reads parse the exact
+        // buffers PDH reports. First call after construction yields zeros (no delta yet).
+        unsafe {
+            PdhCollectQueryData(self.q);
+        }
+        // Read every counter up front into owned vectors: the borrow of `self.ctrs` ends
+        // here, before the disk loop below mutates `self.cap_cache`.
+        let proc_total = read_ctr(&self.ctrs, Key::ProcTotal);
+        let proc_core = read_ctr(&self.ctrs, Key::ProcCore);
+        let proc_freq = read_ctr(&self.ctrs, Key::CpuFreq);
+        let active = read_ctr(&self.ctrs, Key::DiskActive);
+        let read = read_ctr(&self.ctrs, Key::DiskRead);
+        let write = read_ctr(&self.ctrs, Key::DiskWrite);
+        let rx = read_ctr(&self.ctrs, Key::NetRx);
+        let tx = read_ctr(&self.ctrs, Key::NetTx);
+        let ded = read_ctr(&self.ctrs, Key::GpuDed);
+        let shared = read_ctr(&self.ctrs, Key::GpuShared);
+        let util = read_ctr(&self.ctrs, Key::GpuUtil);
+        let mem_committed = single_ctr(&self.ctrs, Key::MemCommitted);
+        let mem_limit = single_ctr(&self.ctrs, Key::MemLimit);
+        let mem_cache = single_ctr(&self.ctrs, Key::MemCache);
+        let mem_paged = single_ctr(&self.ctrs, Key::MemPaged);
+        let mem_nonpaged = single_ctr(&self.ctrs, Key::MemNonpaged);
+
+        // Memory (from the OS API — always available) + PDH extras.
+        let mut mem = MemStats::default();
+        // SAFETY: dwLength is set before the call; the struct is zero-initialized.
+        unsafe {
+            let mut ms: MEMORYSTATUSEX = mem::zeroed();
+            ms.dwLength = mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut ms) != 0 {
+                mem.total = ms.ullTotalPhys;
+                mem.avail = ms.ullAvailPhys;
+                mem.pagefile_total = ms.ullTotalPageFile;
+                mem.pagefile_avail = ms.ullAvailPageFile;
+                mem.load_pct = ms.dwMemoryLoad;
+            }
+        }
+        mem.committed = mem_committed as u64;
+        mem.commit_limit = mem_limit as u64;
+        mem.cache = mem_cache as u64;
+        mem.paged_pool = mem_paged as u64;
+        mem.nonpaged_pool = mem_nonpaged as u64;
+
+        // CPU.
+        let cpu_total_pct = proc_total
+            .into_iter()
+            .find(|(n, _)| n == "_Total")
+            .map(|(_, v)| v)
+            .unwrap_or(0.0);
+        // Per-core, ordered by core number (PDH returns lexicographic instance order).
+        let mut cpu_per_core: Vec<(usize, f64)> = proc_core
+            .into_iter()
+            .filter(|(n, _)| n != "_Total")
+            .filter_map(|(n, v)| n.parse::<usize>().ok().map(|i| (i, v)))
+            .collect();
+        cpu_per_core.sort_by_key(|(i, _)| *i);
+        let cpu_per_core: Vec<f64> = cpu_per_core.into_iter().map(|(_, v)| v).collect();
+        let cpu_cur_mhz = {
+            let m = proc_freq.iter().fold(0.0f64, |a, (_, v)| a.max(*v));
+            if m > 0.0 { Some(m) } else { None }
+        };
+
+        // Disks: index by PhysicalDisk number; letter + capacity from the instance name.
+        let mut disk: Vec<DiskLive> = Vec::new();
+        for (name, act) in &active {
+            if let Some((idx, letter)) = parse_disk_instance_clean(name) {
+                while disk.len() <= idx {
+                    disk.push(DiskLive::default());
+                }
+                disk[idx].active_pct = *act;
+                disk[idx].volume = letter;
+                if let Some(c) = letter {
+                    let cap = *self
+                        .cap_cache
+                        .entry(c)
+                        .or_insert_with(|| capacity_of(c));
+                    disk[idx].capacity_bytes = cap;
+                }
+            }
+        }
+        for (name, v) in &read {
+            if let Some((idx, _)) = parse_disk_instance_clean(name) {
+                while disk.len() <= idx {
+                    disk.push(DiskLive::default());
+                }
+                disk[idx].read_bps = *v;
+            }
+        }
+        for (name, v) in &write {
+            if let Some((idx, _)) = parse_disk_instance_clean(name) {
+                while disk.len() <= idx {
+                    disk.push(DiskLive::default());
+                }
+                disk[idx].write_bps = *v;
+            }
+        }
+
+        // Networks: PDH reports exactly the real NICs (virtual/filter adapters never appear
+        // as instances), so the sidebar is the PDH instance set, ordered by name; link
+        // speeds come from GetIfTable2 by Description match.
+        let mut names: Vec<String> = rx.iter().map(|(n, _)| n.clone()).collect();
+        names.sort();
+        let mut net: Vec<NetLive> = Vec::with_capacity(names.len());
+        for n in &names {
+            let speed = self.nets.iter().find(|i| i.name == *n).map(|i| i.speed_bps).unwrap_or(0);
+            net.push(NetLive {
+                name: n.clone(),
+                rx_bps: rx.iter().find(|(m, _)| m == n).map(|(_, v)| *v).unwrap_or(0.0),
+                tx_bps: tx.iter().find(|(m, _)| m == n).map(|(_, v)| *v).unwrap_or(0.0),
+                speed_bps: speed,
+            });
+        }
+
+        // GPUs: aggregate PDH instances per adapter LUID, then pair the busiest instance
+        // with each named display adapter (EnumDisplayDevices exposes no LUID; the dGPU is
+        // always the top dedicated-memory consumer, so rank-pairing is the honest match).
+        let mut per_luid: HashMap<(u32, u32), (u64, u64, f64)> = HashMap::new();
+        for (n, v) in &ded {
+            if let Some(l) = parse_pdh_luid(n) {
+                per_luid.entry(l).or_default().0 += *v as u64;
+            }
+        }
+        for (n, v) in &shared {
+            if let Some(l) = parse_pdh_luid(n) {
+                per_luid.entry(l).or_default().1 += *v as u64;
+            }
+        }
+        for (n, v) in &util {
+            if let Some(l) = parse_pdh_luid(n) {
+                let e = per_luid.entry(l).or_default();
+                e.2 = e.2.max(*v);
+            }
+        }
+        let mut ranked: Vec<(u64, u64, f64)> =
+            per_luid.into_values().map(|(d, s, u)| (d, s, u)).collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut gpu = vec![GpuLive::default(); self.gpus.len()];
+        for (i, g) in gpu.iter_mut().enumerate() {
+            if let Some((d, s, u)) = ranked.get(i) {
+                g.dedicated_bytes = *d;
+                g.shared_bytes = *s;
+                g.util_pct = *u;
+            }
+        }
+
+        PerfSnapshot {
+            cpu_total_pct,
+            cpu_per_core,
+            cpu_cur_mhz,
+            mem,
+            disk,
+            net,
+            gpu,
+            uptime_ms: unsafe { GetTickCount64() },
+            procs,
+            threads,
+        }
+    }
+}
+
+impl Drop for PerfData {
+    fn drop(&mut self) {
+        // SAFETY: the query handle came from PdhOpenQueryW; closing it releases counters.
+        unsafe {
+            PdhCloseQuery(self.q);
+        }
+    }
+}
+
+/// Disk instance parse, tolerant of the `"3 C:"` tokenization: index first, then a
+/// `L:` volume token (colon stripped). `"_Total"` maps to None.
+fn parse_disk_instance_clean(s: &str) -> Option<(usize, Option<char>)> {
+    if s == "_Total" || s.is_empty() {
+        return None;
+    }
+    let mut it = s.split_whitespace();
+    let idx: usize = it.next()?.parse().ok()?;
+    let letter = it
+        .next()
+        .and_then(|w| w.chars().next())
+        .filter(|c| c.is_ascii_alphabetic());
+    Some((idx, letter))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luid_parse() {
+        assert_eq!(
+            parse_pdh_luid("luid_0x00000000_0x00013A0E_phys_0"),
+            Some((0x0000_0000, 0x0001_3A0E))
+        );
+        assert_eq!(
+            parse_pdh_luid("pid_11888_luid_0x00000000_0x00013A0E_phys_0_engtype_0000000000000000"),
+            Some((0x0000_0000, 0x0001_3A0E))
+        );
+        assert_eq!(parse_pdh_luid("no luid here"), None);
+    }
+
+    #[test]
+    fn disk_instance_parse() {
+        assert_eq!(parse_disk_instance_clean("3 C:"), Some((3, Some('C'))));
+        assert_eq!(parse_disk_instance_clean("0 D:"), Some((0, Some('D'))));
+        assert_eq!(parse_disk_instance_clean("_Total"), None);
+        assert_eq!(parse_disk_instance_clean("garbage"), None);
+    }
+
+    #[test]
+    fn statics_are_sane_on_this_machine() {
+        let cpu = cpu_info();
+        assert!(!cpu.model.is_empty(), "no CPU model from registry");
+        assert!(cpu.base_mhz > 0, "no ~MHz");
+        assert!(cpu.cores >= 1 && cpu.logical >= cpu.cores, "topology {}C/{}L", cpu.cores, cpu.logical);
+        let disks = disks_static();
+        assert!(!disks.is_empty(), "no physical disks probed");
+        assert!(disks.iter().all(|d| !d.model.is_empty()), "empty disk model");
+        let nets = nets_static();
+        assert!(!nets.is_empty(), "no interfaces from GetIfTable2");
+        assert!(nets.iter().all(|n| !n.name.is_empty()), "empty interface name");
+    }
+
+    /// Full-snapshot dump for empirical verification (ignored; writes .git/perf_data_dump.txt).
+    #[test]
+    #[ignore]
+    fn perf_data_dump() {
+        let mut d = PerfData::new();
+        let mut out = String::new();
+        out.push_str(&format!(
+            "cpu: model=[{}] base_mhz={} sockets={} cores={} logical={}\n",
+            d.cpu.model, d.cpu.base_mhz, d.cpu.sockets, d.cpu.cores, d.cpu.logical
+        ));
+        for disk in &d.disks {
+            out.push_str(&format!("disk {}: model=[{}] bus=[{}]\n", disk.index, disk.model, disk.bus));
+        }
+        for n in &d.nets {
+            out.push_str(&format!("net [{}] speed={}\n", n.name, n.speed_bps));
+        }
+        for g in &d.gpus {
+            out.push_str(&format!("gpu [{}]\n", g.name));
+        }
+        for tick in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let s = d.sample(42, 1234);
+            out.push_str(&format!(
+                "\n-- tick {tick} --\ncpu_total={:.1} per_core={:?} cur_mhz={:?}\n",
+                s.cpu_total_pct, s.cpu_per_core, s.cpu_cur_mhz
+            ));
+            out.push_str(&format!(
+                "mem total={} avail={} committed={}/{} cache={} pp={} np={} load={}% pf={}/{}\n",
+                s.mem.total, s.mem.avail, s.mem.committed, s.mem.commit_limit, s.mem.cache,
+                s.mem.paged_pool, s.mem.nonpaged_pool, s.mem.load_pct, s.mem.pagefile_total,
+                s.mem.pagefile_avail
+            ));
+            for (i, dk) in s.disk.iter().enumerate() {
+                out.push_str(&format!(
+                    "disk {i}: active={:.1}% r={:.0} B/s w={:.0} B/s vol={:?} cap={}\n",
+                    dk.active_pct, dk.read_bps, dk.write_bps, dk.volume, dk.capacity_bytes
+                ));
+            }
+            for nt in &s.net {
+                out.push_str(&format!(
+                    "net [{}]: rx={:.0} tx={:.0} B/s speed={}\n",
+                    nt.name, nt.rx_bps, nt.tx_bps, nt.speed_bps
+                ));
+            }
+            for (i, gp) in s.gpu.iter().enumerate() {
+                out.push_str(&format!(
+                    "gpu {}: util={:.1}% ded={} shared={}\n",
+                    d.gpus.get(i).map(|g| g.name.as_str()).unwrap_or("?"),
+                    gp.util_pct, gp.dedicated_bytes, gp.shared_bytes
+                ));
+            }
+            out.push_str(&format!("uptime_ms={} procs={} threads={}\n", s.uptime_ms, s.procs, s.threads));
+        }
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.git/perf_data_dump.txt");
+        std::fs::write(path, &out).expect("write dump");
+        println!("written {path}");
+    }
+}

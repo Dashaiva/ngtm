@@ -28,6 +28,7 @@ use ngtm_platform::{
 };
 use ngtm_platform::startup::list_startup_apps;
 use ngtm_platform::users::list_sessions;
+use ngtm_platform::perf_data::PerfSnapshot;
 use ngtm_platform::session_of_pid;
 use ngtm_platform::shell::{ShellEvent, ShellHandle};
 use ngtm_platform::services::{
@@ -123,6 +124,13 @@ pub struct ProcessesView {
     /// scrollbar (`scrollbar_for`) reads geometry from it and thumb drags write through it,
     /// dispatched by active page (same pattern as the horizontal thumb).
     pub(crate) perf_scroll: ScrollHandle,
+    /// Performance tab (parity build): PDH data layer (lazy), latest snapshot, sidebar
+    /// selection, and per-component rolling history. Sampled once per frame while the tab
+    /// is active (see `apply_frame`).
+    perf_data: Option<ngtm_platform::PerfData>,
+    perf_snap: Option<PerfSnapshot>,
+    perf_sel: performance::PerfSel,
+    perf_hist: performance::PerfHist,
     pub(crate) startup_scroll: ScrollHandle,
     pub(crate) services_scroll: ScrollHandle,
     pub(crate) details_scroll: ScrollHandle,
@@ -816,6 +824,10 @@ impl ProcessesView {
                 .unwrap_or(1),
             scroll_handle: ScrollHandle::new(),
             perf_scroll: ScrollHandle::new(),
+            perf_data: None,
+            perf_snap: None,
+            perf_sel: performance::PerfSel::Cpu,
+            perf_hist: performance::PerfHist::default(),
             startup_scroll: ScrollHandle::new(),
             services_scroll: ScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
@@ -881,6 +893,20 @@ impl ProcessesView {
 
     /// Fold one sampler frame into display rows.
     fn apply_frame(&mut self, frame: SampleFrame) {
+        // Performance tab parity: sample the PDH data layer once per frame while the tab is
+        // active (lazy-init on first visit; a counter this machine lacks degrades to zeros,
+        // never a panic). Procs/threads totals come from this frame — no extra syscalls.
+        if self.active_page == "Performance" {
+            if self.perf_data.is_none() {
+                self.perf_data = Some(ngtm_platform::PerfData::new());
+            }
+            let threads: u32 = frame.procs.iter().map(|p| p.threads).sum();
+            if let Some(pd) = self.perf_data.as_mut() {
+                let snap = pd.sample(frame.procs.len(), threads);
+                self.perf_hist.push(&snap);
+                self.perf_snap = Some(snap);
+            }
+        }
         // Phase 4.1b: drain the net worker's tail-thread updates; an unexpectedly dead
         // child degrades to the "—" fallback with a status line (R6/R7).
         let worker_died = self
@@ -3651,19 +3677,61 @@ impl Render for ProcessesView {
                 content = content.child(self.h_scrollbar(theme, cx, self.scroll_x, overflow_x, viewport_w));
             }
         } else if self.active_page == "Performance" {
-            // Chunk 2.5: sparkline cards fed by the sampler's ring buffer. The snapshot takes
-            // a brief lock on the shared buffer (same pattern as the frame pump); empty
-            // history renders em-dash headlines, never a panic. Scroll wrapper mirrors the
-            // Processes page: flex_1 + min_h(0) so the column can overflow at small sizes.
-            // Owner report 2026-12-11: custom slim scrollbar on every scrollable page —
-            // gpui's overflow_y_scroll alone draws no visible bar.
-            let history = self.sampler.history_snapshot();
+            // Parity build: per-component sidebar + the selected resource page (graph +
+            // stat fields). Sampling happens in `apply_frame` (once per frame while this
+            // tab is active). Sidebar is fixed-width; the page column scrolls with the
+            // same slim-scrollbar pattern as the other tabs.
+            let items =
+                performance::sidebar_items(self.perf_snap.as_ref(), self.perf_data.as_ref());
+            let mut sidebar = div()
+                .w(px(176.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(tokens::spacing::S4))
+                .p(px(tokens::spacing::S8));
+            for (idx, (sel, label, value)) in items.into_iter().enumerate() {
+                let active = self.perf_sel == sel;
+                let mut row = div()
+                    .id(format!("perf-sel-{idx}"))
+                    .px(px(tokens::spacing::S8))
+                    .py(px(tokens::spacing::S4))
+                    .rounded(px(tokens::radii::R8))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(tokens::spacing::S4))
+                    .bg(rgb(if active { theme.wash } else { theme.card }))
+                    .border_1()
+                    .border_color(rgb(if active { theme.accent } else { theme.line }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(tokens::type_scale::SECONDARY))
+                            .text_color(rgb(if active { theme.text } else { theme.text_secondary }))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(tokens::type_scale::CAPTION))
+                            .text_color(rgb(theme.text_tertiary))
+                            .child(value.unwrap_or_else(|| "—".to_string())),
+                    );
+                row = row.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    this.perf_sel = sel;
+                    cx.notify();
+                }));
+                sidebar = sidebar.child(row);
+            }
             let scrollbar = self.scrollbar_for(theme, "Performance", cx);
             content = content.child(
                 div()
                     .flex_1()
                     .min_h(px(0.))
                     .flex()
+                    .child(sidebar)
                     .child(
                         div()
                             .id("perf-scroll")
@@ -3673,12 +3741,18 @@ impl Render for ProcessesView {
                             .overflow_y_scroll()
                             .track_scroll(&self.perf_scroll)
                             .p(px(tokens::spacing::S16))
-                            // flex_col + shrink_0 child: the proven Processes-list pattern —
+                            // flex_col + shrink_0 child: the proven Processes-list pattern -
                             // the content keeps its full height inside the shrunk scroll box,
                             // so content_size (the scroll extent) stays exact.
                             .flex()
                             .flex_col()
-                            .child(div().flex_shrink_0().child(performance::page(theme, &history, self.num_cpus))),
+                            .child(div().flex_shrink_0().child(performance::page(
+                                theme,
+                                self.perf_sel,
+                                self.perf_snap.as_ref(),
+                                &self.perf_hist,
+                                self.perf_data.as_ref(),
+                            ))),
                     )
                     .child(scrollbar),
             );
@@ -6631,7 +6705,7 @@ mod hover_repaint_tests {
 
 #[cfg(test)]
 mod performance_tests {
-    use super::test_harness::open_view;
+    use super::test_harness::{open_view, sproc, synthetic_frame};
     use super::*;
 
     /// The Performance page must render both with empty history (em-dash headlines, flat
@@ -6669,6 +6743,38 @@ mod performance_tests {
         let n = win.read(|v, _| v.sampler.history_snapshot().len());
         assert!(n > 0, "sampler ring buffer stayed empty for 4s");
         win.draw();
+    }
+
+    /// The integrated parity path: while the Performance tab is active, `apply_frame`
+    /// lazy-inits the PDH data layer, samples it, and the sidebar/page render with real
+    /// data. PDH rates need two collects — drive two frames ~1 s apart, then assert the
+    /// snapshot landed and the sidebar grew past the CPU/Memory pair (this machine has
+    /// disks + NICs + a GPU).
+    #[test]
+    fn performance_tab_samples_pdh_and_renders() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Performance".to_string();
+            cx.notify();
+        });
+        for _ in 0..2 {
+            win.update(|v, _, cx| {
+                v.apply_frame(synthetic_frame(vec![sproc(999_101, 4, "perf-drive.exe", false)]));
+                cx.notify();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        win.draw();
+        let (has_snap, items, hist_len) = win.read(|v, _| {
+            (
+                v.perf_snap.is_some(),
+                performance::sidebar_items(v.perf_snap.as_ref(), v.perf_data.as_ref()).len(),
+                v.perf_hist.cpu.len(),
+            )
+        });
+        assert!(has_snap, "perf snapshot never sampled");
+        assert!(items >= 2, "sidebar has only {} items", items);
+        assert!(hist_len >= 1, "perf history never pushed");
     }
 
     /// Small-window resilience (owner crash report pattern): the card stack must survive a

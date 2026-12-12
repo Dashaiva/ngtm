@@ -45,7 +45,20 @@ Missing:
   NGTM has it only in the context menu)
 - (NGTM additions beyond TM defaults, keep: PID column, heat totals/gradient)
 
-## Performance tab — biggest gap (currently sparkline cards only)
+## Performance tab - biggest gap (currently sparkline cards only)
+
+> **Status 2026-12-12 — parity build landed (owner testing).** Sidebar (CPU / Memory /
+> Disk 0..n / PDH real NICs / GPU, live value per item) + per-resource pages (graph +
+> stat fields, device name top-right) DONE. CPU: current speed (PDH Processor Frequency),
+> processes, threads, up time, model, base speed, sockets, cores, logical. Memory: in use /
+> available / committed (x/y) / cached / paged / non-paged / total. Disk: model (storage
+> descriptor), bus type, capacity (PDH volume letter + GetDiskFreeSpaceExW), active-time +
+> transfer-rate graphs. Net: link speed (GetIfTable2) + rx/tx. GPU: utilization +
+> dedicated/shared memory.
+> Deviations: no Handles count (per-process syscall budget), no memory speed/slots/
+> form-factor (SMBIOS unavailable in VM), no per-NIC cumulative totals, cache topology not
+> shown (CPUID leaf 4 masked), GPU util = max over engine instances, GPU name pairing is
+> rank-based (EnumDisplayDevices exposes no LUID).
 
 - ❌ Per-resource **sidebar**: CPU / Memory / Disk 0..n / Ethernet·Wi-Fi per adapter / GPU 0..n
   (+ NPU on 24H2+ if an NPU exists; vGPU conditional)

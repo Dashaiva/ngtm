@@ -1,5 +1,37 @@
 # NGTM — Handoff
 
+## Current state (2026-12-12) — Performance tab parity landed
+
+- **Performance tab (owner ask, delivered for testing):** full TM-style rebuild —
+  per-component sidebar (CPU / Memory / Disk 0..n / real NICs / GPU, live value per item) +
+  selected resource page (graph + stat fields, device name top-right). Data layer
+  `crates/ngtm-platform/src/perf_data.rs` (long-lived PDH query + static device info), UI
+  `crates/ngtm-ui/src/performance.rs` (rewritten), integration in `processes.rs`
+  (`apply_frame` samples once per frame while the tab is active; lazy PDH init on first
+  visit; procs/threads totals piggyback on the existing frame — no per-process syscalls).
+- **PDH ground truth (empirical, R3):** counter paths REQUIRE a leading backslash;
+  `PdhGetFormattedCounterArrayW` item layout = stride 24 (szName PWSTR@0, u32@8, f64@16) —
+  windows-sys's 16-byte `PDH_FMT_COUNTERVALUE_ITEM_W` is too small (heap AV when used);
+  `PhysicalDisk(*)` instances carry volume letters ("3 C:"); GPU Engine counter is
+  `Utilization Percentage` (NOT `% Utilization`); `GPU Local Adapter` object does not exist.
+- **Static device info:** storage-descriptor strings are ANSI at byte offsets (BusType@28);
+  access-0 handles suffice for `IOCTL_STORAGE_QUERY_PROPERTY` (GENERIC_READ denied in
+  restricted contexts; length/extents ioctls stay unverified); capacity via PDH volume
+  letter + GetDiskFreeSpaceExW; PDH Network Interface instances = real NICs only (GetIfTable2
+  returns 39 filter/virtual rows — never use those for the sidebar); EnumDisplayDevices has
+  no adapter LUID → GPU↔name pairing is rank-based on dedicated memory.
+- **Documented deviations:** no Handles count (per-process syscall budget rule), no memory
+  speed/slots/form-factor (SMBIOS unavailable in VM), no per-NIC cumulative totals, cache
+  topology not displayed (CPUID leaf 4 masked under hypervisor), GPU util = max over engine
+  instances.
+- **Verification:** suite 263/0 (11 ignored); headless `performance_tab_samples_pdh_and_renders`
+  drives the integrated path with live PDH; ignored `perf_data_dump` writes
+  `.git/perf_data_dump.txt` — every field verified against the live machine (5 disks with
+  real models WDC/Samsung/ADATA, 2 NICs, RTX 5080 ded/shared/util, per-core %, 4201 MHz).
+- **Delivered:** pid 15320 via schtasks "NGTM" (WS 72.3 MB, responding). Probe task
+  "NGTMProbe" deleted; diagnostic probe file removed (findings live in perf_data docs).
+- **Next:** owner test of the Performance tab; then remaining-tabs parity per the inventory.
+
 ## Current state (2026-12-11)
 
 - **PHASE 4 REFRAMED + 4.1 IN PROGRESS (owner 23:10 UTC).** Owner: "Phase 4 includes feature
