@@ -159,7 +159,7 @@ fn net_kind(name: &str) -> &'static str {
     }
 }
 
-fn mbps(bps: f64) -> f64 {
+pub fn mbps(bps: f64) -> f64 {
     bps * 8.0 / 1_000_000.0
 }
 
@@ -428,7 +428,40 @@ pub fn fmt_link_speed(bps: u64) -> String {
 /// The sparkline canvas: fixed height, full width, paints each series (area fill first,
 /// 1.5px line on top). Points are computed inside the paint closure from the element's real
 /// bounds — the canvas knows its laid-out width, the builder does not.
-fn sparkline(series: Vec<SparkSeries>, y_max: Option<f64>, h: f32) -> impl IntoElement {
+/// round 15: hover readout — which graph + sample index + cursor position (window px).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerfHover {
+    pub key: String,
+    pub idx: usize,
+    pub mx: f32,
+    pub my: f32,
+}
+
+/// round 15: graph paint geometry (origin x/y, width, height, sample count), written
+/// by the painter each frame and hit-tested by the root mouse handler.
+pub type GraphGeom = (f32, f32, f32, f32, usize);
+
+/// Minimum per-core graph width (px) — cells grow with the window, wrap below this.
+const MIN_CORE_W: f32 = 140.0;
+
+/// round 15: registry slot for a graph key + this graph's hover index (if hovered).
+fn slot_for(
+    geoms: &mut std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<GraphGeom>>>,
+    hover: Option<&PerfHover>,
+    key: &str,
+) -> (std::rc::Rc<std::cell::RefCell<GraphGeom>>, Option<usize>) {
+    let g = geoms.entry(key.to_string()).or_default().clone();
+    let hi = hover.and_then(|h| if h.key == key { Some(h.idx) } else { None });
+    (g, hi)
+}
+
+fn sparkline(
+    series: Vec<SparkSeries>,
+    y_max: Option<f64>,
+    h: f32,
+    geom: std::rc::Rc<std::cell::RefCell<GraphGeom>>,
+    hover_idx: Option<usize>,
+) -> impl IntoElement {
     canvas(
         move |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
@@ -438,15 +471,10 @@ fn sparkline(series: Vec<SparkSeries>, y_max: Option<f64>, h: f32) -> impl IntoE
             if w <= 0.0 {
                 return;
             }
+            let n = series.iter().map(|s| s.values.len()).max().unwrap_or(0);
+            *geom.borrow_mut() = (ox, oy, w, h, n);
             for s in &series {
-                let mut pts = spark_points(&s.values, w, h, y_max);
-                // A few px buffer top/bottom so a pegged 100% line isn't clipped by the
-                // stroke width (owner round 5); the graph still fills the box.
-                if h > 4.0 {
-                    for p in pts.iter_mut() {
-                        p.1 = 2.0 + p.1 * (h - 4.0) / h;
-                    }
-                }
+                let pts = spark_points(&s.values, w, h, y_max);
                 if pts.is_empty() {
                     continue;
                 }
@@ -480,6 +508,27 @@ fn sparkline(series: Vec<SparkSeries>, y_max: Option<f64>, h: f32) -> impl IntoE
                     window.paint_path(path, rgb(s.color));
                 }
             }
+            // round 15: circle marker at the hovered sample (visual read point).
+            if let (Some(hi), Some(s0)) = (hover_idx, series.first()) {
+                let pts = spark_points(&s0.values, w, h, y_max);
+                if let Some(p) = pts.get(hi) {
+                    let r = 3.0;
+                    let mut b = PathBuilder::fill();
+                    for k in 0..12 {
+                        let a = k as f32 / 12.0 * std::f32::consts::TAU;
+                        let pt = point(px(p.0 + ox + a.cos() * r), px(p.1 + oy + a.sin() * r));
+                        if k == 0 {
+                            b.move_to(pt);
+                        } else {
+                            b.line_to(pt);
+                        }
+                    }
+                    b.close();
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, rgb(s0.color));
+                    }
+                }
+            }
         },
     )
     .w_full()
@@ -489,7 +538,7 @@ fn sparkline(series: Vec<SparkSeries>, y_max: Option<f64>, h: f32) -> impl IntoE
 
 /// Fixed-size mini sparkline for sidebar thumbnails; `y_max` Some = fixed scale (a 6%
 /// CPU reads as a blip, 100% pegs), None = autoscale.
-pub fn mini_spark(values: Vec<f64>, color: u32, y_max: Option<f64>, w: f32, h: f32) -> impl IntoElement {
+pub fn mini_spark(values: Vec<f64>, color: u32, y_max: Option<f64>, w: f32, _h: f32) -> impl IntoElement {
     canvas(
         move |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
@@ -656,6 +705,8 @@ pub fn page(
     data: Option<&PerfData>,
     cpu_view: CpuView,
     stats_scroll: &ScrollHandle,
+    hover: Option<&PerfHover>,
+    geoms: &mut std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<GraphGeom>>>,
 ) -> impl IntoElement {
     let em = "—".to_string();
     match sel {
@@ -667,51 +718,52 @@ pub fn page(
                 .and_then(|s| s.cpu_cur_mhz.or_else(|| data.map(|d| d.cpu.base_mhz as f64).filter(|m| *m > 0.0)))
                 .unwrap_or(0.0);
             let graph: gpui::AnyElement = match cpu_view {
-                CpuView::Total => sparkline(
-                    vec![SparkSeries {
-                        values: hist.cpu.iter().copied().collect(),
-                        color: theme.accent,
-                        fill: Some(theme.accent_wash),
-                    }],
-                    Some(100.0),
-                    GRAPH_H,
-                )
-                .into_any_element(),
+                CpuView::Total => {
+                    let (geom, hi) = slot_for(geoms, hover, "cpu-total");
+                    sparkline(
+                        vec![SparkSeries {
+                            values: hist.cpu.iter().copied().collect(),
+                            color: theme.accent,
+                            fill: Some(theme.accent_wash),
+                        }],
+                        Some(100.0),
+                        GRAPH_H,
+                        geom,
+                        hi,
+                    )
+                    .into_any_element()
+                }
                 CpuView::PerCore => {
-                    // Per-core grid: up to 4 columns, one small graph per logical core.
-                    let cols = hist.cpu_cores.len().min(4).max(1);
-                    let rows: Vec<gpui::Div> = hist
-                        .cpu_cores
-                        .chunks(cols)
-                        .map(|row| {
-                            let cells: Vec<gpui::AnyElement> = row
-                                .iter()
-                                .map(|q| {
-                                    sparkline(
-                                        vec![SparkSeries {
-                                            values: q.iter().copied().collect(),
-                                            color: theme.accent,
-                                            fill: None,
-                                        }],
-                                        Some(100.0),
-                                        GRID_H,
-                                    )
-                                    .into_any_element()
-                                })
-                                .collect();
+                    // owner round 15: one graph per logical core in wrapping cells —
+                    // they grow with the window but never shrink below MIN_CORE_W (the
+                    // old w_full cells overflowed the row's right edge, hiding cores).
+                    let mut cells: Vec<gpui::AnyElement> = Vec::new();
+                    for (i, q) in hist.cpu_cores.iter().enumerate() {
+                        let (geom, hi) = slot_for(geoms, hover, &format!("core-{i}"));
+                        cells.push(
                             div()
-                                .flex()
-                                .gap(px(tokens::spacing::S4))
-                                .flex_shrink_0()
-                                .children(cells)
-                        })
-                        .collect();
+                                .flex_1()
+                                .min_w(px(MIN_CORE_W))
+                                .child(sparkline(
+                                    vec![SparkSeries {
+                                        values: q.iter().copied().collect(),
+                                        color: theme.accent,
+                                        fill: None,
+                                    }],
+                                    Some(100.0),
+                                    GRID_H,
+                                    geom,
+                                    hi,
+                                ))
+                                .into_any_element(),
+                        );
+                    }
                     div()
                         .flex()
-                        .flex_col()
+                        .flex_wrap()
                         .gap(px(tokens::spacing::S4))
                         .flex_shrink_0()
-                        .children(rows)
+                        .children(cells)
                         .into_any_element()
                 }
             };
@@ -818,7 +870,10 @@ pub fn page(
                 .gap(px(tokens::spacing::S8))
                 .child(header(theme, "Memory", ""))
                 .child(caption_row(theme, "Usage in use", &mem_scale))
-                .child(sparkline(series, y_max, GRAPH_H));
+                .child({
+                    let (geom, hi) = slot_for(geoms, hover, "mem");
+                    sparkline(series, y_max, GRAPH_H, geom, hi)
+                });
             if !rows.is_empty() {
                 el = el.child(stat_block(theme, rows));
             }
@@ -880,20 +935,30 @@ pub fn page(
                 .gap(px(tokens::spacing::S8))
                 .child(header(theme, &format!("Disk {i}{vol}"), &device))
                 .child(caption_row(theme, "Active time", "100%"))
-                .child(sparkline(
-                    vec![SparkSeries { values: active, color: accents::VIOLET, fill: Some(theme.wash) }],
-                    Some(100.0),
-                    GRID_H + 16.0,
-                ))
+                .child({
+                    let (geom, hi) = slot_for(geoms, hover, &format!("disk-{i}-act"));
+                    sparkline(
+                        vec![SparkSeries { values: active, color: accents::VIOLET, fill: Some(theme.wash) }],
+                        Some(100.0),
+                        GRID_H + 16.0,
+                        geom,
+                        hi,
+                    )
+                })
                 .child(caption_row(theme, "Transfer rate", &scale))
-                .child(sparkline(
-                    vec![
-                        SparkSeries { values: read, color: theme.accent, fill: None },
-                        SparkSeries { values: write, color: accents::BLUE, fill: None },
-                    ],
-                    None,
-                    GRID_H + 16.0,
-                ));
+                .child({
+                    let (geom, hi) = slot_for(geoms, hover, &format!("disk-{i}-rate"));
+                    sparkline(
+                        vec![
+                            SparkSeries { values: read, color: theme.accent, fill: None },
+                            SparkSeries { values: write, color: accents::BLUE, fill: None },
+                        ],
+                        None,
+                        GRID_H + 16.0,
+                        geom,
+                        hi,
+                    )
+                });
             if !rows.is_empty() {
                 el = el.child(stat_block(theme, rows));
             }
@@ -935,14 +1000,19 @@ pub fn page(
                 .gap(px(tokens::spacing::S8))
                 .child(header(theme, "Network", &device))
                 .child(caption_row(theme, "Throughput", &scale))
-                .child(sparkline(
-                    vec![
-                        SparkSeries { values: rx, color: theme.accent, fill: None },
-                        SparkSeries { values: tx, color: accents::BLUE, fill: None },
-                    ],
-                    None,
-                    GRAPH_H,
-                ));
+                .child({
+                    let (geom, hi) = slot_for(geoms, hover, &format!("net-{i}"));
+                    sparkline(
+                        vec![
+                            SparkSeries { values: rx, color: theme.accent, fill: None },
+                            SparkSeries { values: tx, color: accents::BLUE, fill: None },
+                        ],
+                        None,
+                        GRAPH_H,
+                        geom,
+                        hi,
+                    )
+                });
             if !rows.is_empty() {
                 el = el.child(stat_block(theme, rows));
             }
@@ -972,11 +1042,16 @@ pub fn page(
                 .gap(px(tokens::spacing::S8))
                 .child(header(theme, "GPU", &device))
                 .child(caption_row(theme, "GPU utilization", "100%"))
-                .child(sparkline(
-                    vec![SparkSeries { values: util, color: accents::ORANGE, fill: Some(theme.wash) }],
-                    Some(100.0),
-                    GRAPH_H,
-                ));
+                .child({
+                    let (geom, hi) = slot_for(geoms, hover, &format!("gpu-{i}"));
+                    sparkline(
+                        vec![SparkSeries { values: util, color: accents::ORANGE, fill: Some(theme.wash) }],
+                        Some(100.0),
+                        GRAPH_H,
+                        geom,
+                        hi,
+                    )
+                });
             if !rows.is_empty() {
                 el = el.child(stat_block(theme, rows));
             }
@@ -1165,9 +1240,13 @@ mod tests {
     fn page_renders_empty_and_populated() {
         let theme = Theme::dark();
         let hist = PerfHist::default();
-        let empty = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::Total, &ScrollHandle::new());
+        let empty = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::Total, &ScrollHandle::new(),
+            None,
+            &mut std::collections::HashMap::new());
         let _ = empty.into_element();
-        let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore, &ScrollHandle::new());
+        let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore, &ScrollHandle::new(),
+            None,
+            &mut std::collections::HashMap::new());
         let _ = percore.into_element();
         let snap = snap_fixture();
         let mut h2 = PerfHist::default();
@@ -1180,7 +1259,9 @@ mod tests {
             PerfSel::Gpu(0),
         ] {
             for view in [CpuView::Total, CpuView::PerCore] {
-                let el = page(theme, sel, Some(&snap), &h2, None, view, &ScrollHandle::new());
+                let el = page(theme, sel, Some(&snap), &h2, None, view, &ScrollHandle::new(),
+            None,
+            &mut std::collections::HashMap::new());
                 let _ = el.into_element();
             }
         }

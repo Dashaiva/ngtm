@@ -153,6 +153,12 @@ pub struct ProcessesView {
     thumb_drag: Option<ThumbDrag>,
     /// Active horizontal thumb drag.
     h_thumb_drag: Option<ThumbDrag>,
+    /// round 15: graph hover readout (tooltip + circle) for the Performance graphs.
+    perf_hover: Option<performance::PerfHover>,
+    /// round 15: per-graph geometry registry, refreshed by the graph painters each
+    /// frame; the root mouse handler hit-tests it for hover readouts.
+    perf_graph_geoms:
+        std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<performance::GraphGeom>>>,
     /// Horizontal scroll offset of the column strip (0 while columns fit the viewport).
     scroll_x: f32,
     /// Open context menu (right-click on a row), if any.
@@ -881,6 +887,8 @@ impl ProcessesView {
             users_scroll: ScrollHandle::new(),
             thumb_drag: None,
             h_thumb_drag: None,
+            perf_hover: None,
+            perf_graph_geoms: Default::default(),
             scroll_x: 0.0,
             menu: None,
             run_dialog: None,
@@ -2479,6 +2487,47 @@ impl ProcessesView {
         }
     }
 
+    /// round 15: hover tooltip value for a graph key + sample index.
+    fn hover_text(&self, key: &str, idx: usize) -> Option<String> {
+        let h = &self.perf_hist;
+        if key == "cpu-total" {
+            h.cpu.get(idx).map(|v| format!("{:.0}%", v))
+        } else if let Some(i) = key.strip_prefix("core-").and_then(|s| s.parse::<usize>().ok()) {
+            h.cpu_cores.get(i).and_then(|q| q.get(idx)).map(|v| format!("{:.0}%", v))
+        } else if key == "mem" {
+            h.mem_used.get(idx).map(|v| performance::fmt_bytes(*v as u64))
+        } else if let Some(i) = key
+            .strip_prefix("disk-")
+            .and_then(|s| s.split('-').next().and_then(|p| p.parse::<usize>().ok()))
+        {
+            h.disks
+                .get(i)
+                .and_then(|q| q.get(idx))
+                .map(|t| {
+                    format!(
+                        "R {:.1} · W {:.1} MiB/s",
+                        t[1] / (1024.0 * 1024.0),
+                        t[2] / (1024.0 * 1024.0)
+                    )
+                })
+        } else if let Some(i) = key.strip_prefix("net-").and_then(|s| s.parse::<usize>().ok()) {
+            h.nets
+                .get(i)
+                .and_then(|q| q.get(idx))
+                .map(|t| {
+                    format!(
+                        "Rx {:.1} · Tx {:.1} Mbps",
+                        performance::mbps(t[0]),
+                        performance::mbps(t[1])
+                    )
+                })
+        } else if let Some(i) = key.strip_prefix("gpu-").and_then(|s| s.parse::<usize>().ok()) {
+            h.gpus.get(i).and_then(|q| q.get(idx)).map(|v| format!("{:.0}%", v))
+        } else {
+            None
+        }
+    }
+
     /// Horizontal scrollbar (only when the column strip overflows the viewport): same slim
     /// styling as the vertical one, thumb dragged via the drag-catcher overlay.
     fn h_scrollbar(
@@ -3998,15 +4047,27 @@ impl Render for ProcessesView {
                             .flex()
                             .flex_col()
                             .child(chips)
-                            .child(div().flex_shrink_0().child(performance::page(
-                                theme,
-                                self.perf_sel,
-                                self.perf_snap.as_ref(),
-                                &self.perf_hist,
-                                self.perf_data.as_ref(),
-                                self.cpu_view,
-                                &self.perf_stats_scroll,
-                            ))),
+                            .child(div().flex_shrink_0().child({
+                                // round 15: hover plumbing — take the geometry registry so
+                                // page() can hand slots to the graph painters; clear stale
+                                // keys first (selection switches leave old graphs behind).
+                                let hover = self.perf_hover.clone();
+                                let mut geoms = std::mem::take(&mut self.perf_graph_geoms);
+                                geoms.clear();
+                                let el = performance::page(
+                                    theme,
+                                    self.perf_sel,
+                                    self.perf_snap.as_ref(),
+                                    &self.perf_hist,
+                                    self.perf_data.as_ref(),
+                                    self.cpu_view,
+                                    &self.perf_stats_scroll,
+                                    hover.as_ref(),
+                                    &mut geoms,
+                                );
+                                self.perf_graph_geoms = geoms;
+                                el
+                            })),
                             )
                             // owner round 12: page h-strip only when the stat row
                             // actually overflows (was painted always -> "always
@@ -4765,6 +4826,49 @@ impl Render for ProcessesView {
                         }
                         cx.notify();
                     }
+                    // round 15: graph hover readout — hit-test the geometry registry the
+                    // graph painters refresh each frame (Performance tab only).
+                    if this.active_page == "Performance" {
+                        let mx = event.position.x.as_f32();
+                        let my = event.position.y.as_f32();
+                        let mut found: Option<(String, usize)> = None;
+                        for (key, slot) in &this.perf_graph_geoms {
+                            let g = slot.borrow();
+                            if g.2 <= 0.0 || g.4 == 0 {
+                                continue;
+                            }
+                            if mx >= g.0 && mx <= g.0 + g.2 && my >= g.1 && my <= g.1 + g.3 {
+                                let idx = (((mx - g.0) / g.2) * (g.4 - 1) as f32)
+                                    .round()
+                                    .clamp(0.0, (g.4 - 1) as f32) as usize;
+                                found = Some((key.clone(), idx));
+                                break;
+                            }
+                        }
+                        match found {
+                            Some((k, i)) => {
+                                let moved = match &this.perf_hover {
+                                    Some(old) => {
+                                        old.key != k
+                                            || old.idx != i
+                                            || (old.mx - mx).abs() > 0.5
+                                            || (old.my - my).abs() > 0.5
+                                    }
+                                    None => true,
+                                };
+                                if moved {
+                                    this.perf_hover =
+                                        Some(performance::PerfHover { key: k, idx: i, mx, my });
+                                    cx.notify();
+                                }
+                            }
+                            None => {
+                                if this.perf_hover.take().is_some() {
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.col_drag = None;
@@ -4780,6 +4884,36 @@ impl Render for ProcessesView {
         }
         if self.perf_menu_open {
             root = root.child(self.timeline_layer(window, cx));
+        }
+        // round 15: hover tooltip for the Performance graphs (cursor-following readout).
+        if self.active_page == "Performance" {
+            if let Some(h) = &self.perf_hover {
+                if let Some(text) = self.hover_text(&h.key, h.idx) {
+                    let win = window.bounds().size;
+                    let tw = (text.chars().count() as f32 * 7.2 + 20.0)
+                        .min(win.width.as_f32() - 16.0);
+                    let x = (h.mx + 14.0)
+                        .max(8.0)
+                        .min((win.width.as_f32() - tw - 8.0).max(8.0));
+                    let y = (h.my + 16.0)
+                        .max(8.0)
+                        .min(win.height.as_f32() - 44.0);
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .top(px(y))
+                            .left(px(x))
+                            .px(px(tokens::spacing::S8))
+                            .py(px(tokens::spacing::S4))
+                            .bg(rgb(theme.overlay))
+                            .rounded(px(tokens::radii::R8))
+                            .shadow_lg()
+                            .text_size(px(tokens::type_scale::CAPTION))
+                            .text_color(rgb(theme.text))
+                            .child(text),
+                    );
+                }
+            }
         }
         // Dialog z-layer (200) sits above the menu layer (100) — they are mutually exclusive
         // in practice (opening one clears the other's trigger paths), render order just makes
