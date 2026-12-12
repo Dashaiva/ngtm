@@ -620,3 +620,8 @@ Next: owner confirms header; then Performance-tab parity.
 MIN 72->116; auto_fit header-aware (BODY aggregate counted); geometry tests re-measured
 (Name 218->186, H0_X 421.5, H1_X 492.5, X_PID 458, X_CPU 528, refit viewport 640).
 171 green, pid 18176. Awaiting owner visual confirm; then Performance-tab parity.
+
+**4.1f (04:55 UTC):** header math fix. Probe (dump_interface_table, #[ignore]) showed
+Realtek x4 (filter bindings) + WireGuard tunnel double-count. Header now = physical-NIC
+rate (sample_net_split filter: IfType 6/71, no '-0000' suffix, no 'Virtual'), worker-gated.
+sum_net_rates removed. 171/57 green, pid 2164. Awaiting owner confirm; then Perf-tab parity.
