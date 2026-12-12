@@ -615,3 +615,8 @@ virtual adapter + loopback double-count (4489 vs ~1540 real), and sampler ignore
 toggle. Fix 4.1d: header aggregate = sum_net_rates(net_map) fold -> equals column sum,
 worker off -> dash. Fields hdr_net_rx/tx removed. Suite 170/56 green, pid 9144.
 Next: owner confirms header; then Performance-tab parity.
+
+**4.1e (net width):** owner snip showed clipping at 4-digit speeds. Net col 96->128,
+MIN 72->116; auto_fit header-aware (BODY aggregate counted); geometry tests re-measured
+(Name 218->186, H0_X 421.5, H1_X 492.5, X_PID 458, X_CPU 528, refit viewport 640).
+171 green, pid 18176. Awaiting owner visual confirm; then Performance-tab parity.
