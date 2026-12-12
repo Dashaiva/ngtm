@@ -300,7 +300,7 @@ fn toggle_sort(current: Option<SortSpec>, col: SortColumn) -> Option<SortSpec> {
 /// Column width minimums (px), design-language.md §5. The max is dynamic: see
 /// [`ProcessesView::max_col_w`] — a fixed cap would contradict the viewport-driven Name
 /// initial width (owner test, 2026-12-11).
-const MIN_COL_W: [f32; 6] = [120.0, 40.0, 40.0, 48.0, 48.0, 116.0];
+const MIN_COL_W: [f32; 6] = [120.0, 40.0, 40.0, 48.0, 88.0, 116.0];
 /// Boundary-strip width between columns; rows carry matching spacers so header and cells
 /// stay pixel-aligned. 7px (owner request 2026-12-11: a more generous grab target than the
 /// original 3px — +2px on either side of the boundary makes the col-resize cursor easier to
@@ -520,18 +520,16 @@ pub(crate) fn fmt_mem(mib: f64) -> String {
     }
 }
 
-/// Disk-column formatting (2.c5, owner ask 2026-12-11): combined read+write throughput with
-/// an explicit "MB/s" unit next to the number, adaptive precision mirroring [`fmt_mem`]'s
-/// no-misleading-zero rule — genuinely idle shows "0 MB/s", small rates get one decimal,
-/// big rates stay whole. Shared by the row renderer and [`col_content`] so the auto-fit
-/// width measures exactly what gets painted.
+/// Disk-column formatting (2.c5, owner ask 2026-12-11; one-decimal-at-every-scale owner
+/// ask 2026-12-12): combined read+write throughput with an explicit "MB/s" unit next to
+/// the number and the no-misleading-zero rule — genuinely idle shows "0 MB/s", everything
+/// else gets one decimal ("24.0 MB/s"). Shared by the row renderer and [`col_content`] so
+/// the auto-fit width measures exactly what gets painted.
 pub(crate) fn fmt_disk(mbps: f64) -> String {
     if mbps < 0.05 {
         "0 MB/s".to_string()
-    } else if mbps < 10.0 {
-        format!("{:.1} MB/s", mbps)
     } else {
-        format!("{:.0} MB/s", mbps)
+        format!("{:.1} MB/s", mbps)
     }
 }
 
@@ -833,7 +831,7 @@ impl ProcessesView {
         key_capture: None,
             status_msg: None,
             sort: None,
-            col_w: [0.0, 64.0, 64.0, 80.0, 80.0, 128.0],
+            col_w: [0.0, 64.0, 64.0, 80.0, 88.0, 128.0],
             last_viewport: 0.0,
             col_drag: None,
             expanded: HashSet::new(),
@@ -2119,11 +2117,8 @@ impl ProcessesView {
         let theme = self.theme;
         let cpu_val = format!("{:.0}%", self.hdr_cpu_pct);
         let mem_val = format!("{:.0}%", self.hdr_mem_pct);
-        let disk_val = if self.hdr_disk_mbps >= 100.0 {
-            format!("{:.0} MB/s", self.hdr_disk_mbps)
-        } else {
-            format!("{:.1} MB/s", self.hdr_disk_mbps)
-        };
+        // Owner 2026-12-12: one decimal at every scale, matching the rows.
+        let disk_val = format!("{:.1} MB/s", self.hdr_disk_mbps);
         // Owner bug round 2 (2026-12-12): the aggregate is the PHYSICAL-NIC line rate (the
         // sampler's physical-adapter filter), not the process sum — the process sum
         // double-counts VPN traffic (app layer + tunnel layer see the same bytes). Gated
@@ -4998,12 +4993,12 @@ mod run_dialog_tests {
 ///
 /// Geometry for the 900×600 test window: sidebar 200 → content [200, 900]; list viewport
 /// [200, 888] (688 px; 12 px vertical scrollbar). Name initializes to viewport − fixed
-/// columns − chrome = 688 − 502 = 186 (chrome 86 = pads+caret+6 gaps; fixed columns
-/// 64+64+80+80+128 = 416 — Disk carries the "MB/s" unit and Net the 4-digit "↑ ↓ Mbps"
-/// pair, owner asks 2026-12-11, widened 2026-12-12). Header row y [48, 88] (top bar 48 +
-/// HDR_STRIP_H 40). At scroll_x = 0: Name [232, 418] | h0 [418, 425] | PID [425, 489] |
-/// h1 [489, 496] | CPU [496, 560] | h2 [560, 567] | Mem [567, 647] | h3 [647, 654] |
-/// Disk [654, 734] | h4 [734, 741] | Net [741, 869] | h5 [869, 876].
+/// columns − chrome = 688 − 510 = 178 (chrome 86 = pads+caret+6 gaps; fixed columns
+/// 64+64+80+88+128 = 424 — Disk carries the one-decimal "99999.9 MB/s" unit at 88px and
+/// Net the 4-digit "↑ ↓ Mbps" pair, owner asks 2026-12-11/12). Header row y [48, 88]
+/// (top bar 48 + HDR_STRIP_H 40). At scroll_x = 0: Name [232, 410] | h0 [410, 417] |
+/// PID [417, 481] | h1 [481, 488] | CPU [488, 552] | h2 [552, 559] | Mem [559, 639] |
+/// h3 [639, 646] | Disk [646, 734] | h4 [734, 741] | Net [741, 869] | h5 [869, 876].
 #[cfg(test)]
 mod column_tests {
     use super::test_harness::{open_view, sproc, synthetic_frame};
@@ -5011,14 +5006,14 @@ mod column_tests {
 
     const HDR_Y: f32 = 60.0;
     const X_NAME: f32 = 400.0;
-    const X_PID: f32 = 458.0;
-    const X_CPU: f32 = 528.0;
+    const X_PID: f32 = 450.0;
+    const X_CPU: f32 = 520.0;
     const X_DISK: f32 = 725.0;
     const X_NET: f32 = 820.0;
-    // COL_GAP 7 geometry (Name = 186, cells/pads per column_tests doc comment above):
-    // h0 strip [418, 425] center 421.5; PID [425, 489]; h1 strip [489, 496] center 492.5.
-    const H0_X: f32 = 421.5;
-    const H1_X: f32 = 492.5;
+    // COL_GAP 7 geometry (Name = 178, cells/pads per column_tests doc comment above):
+    // h0 strip [410, 417] center 413.5; PID [417, 481]; h1 strip [481, 488] center 484.5.
+    const H0_X: f32 = 413.5;
+    const H1_X: f32 = 484.5;
 
     fn spec(col: SortColumn, desc: bool) -> SortSpec {
         SortSpec { column: col, desc }
@@ -5147,17 +5142,17 @@ mod column_tests {
         assert!(cw > 688.0, "expected horizontal overflow, content_w={cw}");
 
         // Minimum clamp: drag h1 far left. The boundary moved after the resize (PID now
-        // ends at 425 + pid1, where 425 is the PID cell's left edge under COL_GAP 7); the
+        // ends at 417 + pid1, where 417 is the PID cell's left edge under COL_GAP 7); the
         // drag-catcher receives moves anywhere in the window, but events outside the window
         // never reach the app - stay inside.
-        let h1_x2 = 425.0 + pid1 + 3.5;
+        let h1_x2 = 417.0 + pid1 + 3.5;
         win.simulate_mouse_down(point(px(h1_x2), px(HDR_Y)), MouseButton::Left);
         win.simulate_mouse_move(point(px(300.0), px(HDR_Y)));
         win.simulate_mouse_up(point(px(300.0), px(HDR_Y)), MouseButton::Left);
         assert_eq!(win.read(|v, _| v.col_w[1]), MIN_COL_W[1], "min clamp failed");
 
         // Name|PID boundary (h0): drag +50px right → Name grows (PID shifts, width kept).
-        // Name width didn't change, so h0 is still at 421.5.
+        // Name width didn't change, so h0 is still at 413.5.
         win.simulate_mouse_down(point(px(H0_X), px(HDR_Y)), MouseButton::Left);
         win.simulate_mouse_move(point(px(H0_X + 50.0), px(HDR_Y)));
         win.simulate_mouse_up(point(px(H0_X + 50.0), px(HDR_Y)), MouseButton::Left);
@@ -5281,17 +5276,18 @@ mod fmt_mem_tests {
         assert_eq!(fmt_mem(19088.4), "19088M", "large working sets stay clean");
     }
 
-    /// 2.c5: Disk formatting bands — same no-misleading-zero spirit as [`fmt_mem`], with the
-    /// owner-required "MB/s" unit next to the number.
+    /// 2.c5 + owner 2026-12-12: Disk formatting — one decimal at every scale (idle stays
+    /// "0 MB/s"), with the owner-required "MB/s" unit next to the number.
     #[test]
     fn fmt_disk_bands_match_the_render_rule() {
         assert_eq!(fmt_disk(0.0), "0 MB/s", "genuinely idle stays honest");
         assert_eq!(fmt_disk(0.03), "0 MB/s", "sub-noise rounds to 0");
         assert_eq!(fmt_disk(0.07), "0.1 MB/s", "one decimal from 0.05 up");
         assert_eq!(fmt_disk(2.5), "2.5 MB/s");
-        assert_eq!(fmt_disk(9.94), "9.9 MB/s", "one decimal under 10");
-        assert_eq!(fmt_disk(10.0), "10 MB/s", "whole from 10 up");
-        assert_eq!(fmt_disk(1234.6), "1235 MB/s");
+        assert_eq!(fmt_disk(9.94), "9.9 MB/s");
+        assert_eq!(fmt_disk(10.0), "10.0 MB/s", "one decimal at every scale");
+        assert_eq!(fmt_disk(1234.6), "1234.6 MB/s");
+        assert_eq!(fmt_disk(99999.9), "99999.9 MB/s", "widest realistic render");
     }
 
     #[test]
@@ -5767,10 +5763,10 @@ mod autofit_tests {
     use super::*;
 
     // 900×600 window geometry (see column_tests notes): boundary h0 — the strip that resizes
-    // Name (col 0) — is centered at x=421.5, header row y=60. (COL_GAP 7: Name cell ends at
-    // 232 + 186 = 418, strip [418, 425].)
+    // Name (col 0) — is centered at x=413.5, header row y=60. (COL_GAP 7: Name cell ends at
+    // 232 + 178 = 410, strip [410, 417].)
     const HDR_Y: f32 = 60.0;
-    const H0_X: f32 = 421.5;
+    const H0_X: f32 = 413.5;
 
     /// The fit math: widest content (indent + measured text + buffer), floored at MIN_COL_W.
     #[test]
@@ -5883,9 +5879,10 @@ mod refit_tests {
     use gpui::size;
 
     const CHROME: f32 = LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 6.0;
-    /// Numeric-column default widths (see the constructor; Disk carries the "MB/s" suffix at
-    /// 80px and Net the 4-digit "↑ ↓ Mbps" pair at 128px — owner bug round 2026-12-12).
-    const OTHERS: f32 = 64.0 + 64.0 + 80.0 + 80.0 + 128.0;
+    /// Numeric-column default widths (see the constructor; Disk carries the one-decimal
+    /// "99999.9 MB/s" at 88px and Net the 4-digit "↑ ↓ Mbps" pair at 128px — owner
+    /// bug rounds 2026-12-12).
+    const OTHERS: f32 = 64.0 + 64.0 + 80.0 + 88.0 + 128.0;
 
     /// Mild shrink: Name absorbs the whole deficit; the numeric columns keep their widths.
     #[test]
@@ -5898,7 +5895,7 @@ mod refit_tests {
         assert_eq!(w[0], 640.0 - CHROME - OTHERS);
         assert_eq!(
             &w[1..],
-            &[64.0, 64.0, 80.0, 80.0, 128.0],
+            &[64.0, 64.0, 80.0, 88.0, 128.0],
             "numeric columns keep their widths while Name has room"
         );
         assert!(content_w(&w) <= 640.0 + 1e-3, "columns must fit the viewport");
@@ -5910,7 +5907,7 @@ mod refit_tests {
     fn extreme_squeeze_keeps_minimums_and_fits() {
         let (_app, mut win) = open_view();
         let w = win.update(|v, _, _| {
-            v.refit_columns(500.0);
+            v.refit_columns(560.0);
             v.col_w
         });
         assert_eq!(w[0], MIN_COL_W[0], "Name bottoms out at its minimum");
@@ -5920,9 +5917,9 @@ mod refit_tests {
                 "column {i} squeezed below its minimum: {w}"
             );
         }
-        // headroom (136) >= deficit (90), so the squeeze lands the total exactly on the viewport.
+        // headroom (92) >= deficit (70), so the squeeze lands the total exactly on the viewport.
         assert!(
-            (content_w(&w) - 500.0).abs() < 1e-3,
+            (content_w(&w) - 560.0).abs() < 1e-3,
             "total must fit the viewport exactly: {}",
             content_w(&w)
         );
