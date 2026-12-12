@@ -3830,8 +3830,8 @@ impl Render for ProcessesView {
                         item.series,
                         if active { theme.accent } else { theme.text_tertiary },
                         item.y_max,
-                        44.0,
-                        22.0,
+                        72.0,
+                        30.0,
                     ))
                     .child(
                         div()
@@ -3930,7 +3930,16 @@ impl Render for ProcessesView {
                     .flex()
                     .child(sidebar)
                     .child(boundary)
+                    // Page column: scroll box above, horizontal scrollbar strip at the
+                    // BOTTOM (owner round 7: "put on the bottom").
                     .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
                         div()
                             .id("perf-scroll")
                             .flex_1()
@@ -3955,12 +3964,13 @@ impl Render for ProcessesView {
                                 self.cpu_view,
                                 &self.perf_stats_scroll,
                             ))),
+                            )
+                            .child(if stats_w > 0.0 {
+                                self.h_scrollbar(theme, cx, stats_x, stats_off, stats_w)
+                            } else {
+                                div()
+                            }),
                     )
-                    .child(if stats_w > 0.0 {
-                        self.h_scrollbar(theme, cx, stats_x, stats_off, stats_w)
-                    } else {
-                        div()
-                    })
                     .child(scrollbar),
             );
         } else if self.active_page == "Startup" {

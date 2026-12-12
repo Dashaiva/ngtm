@@ -1,6 +1,12 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 6 (owner screenshot annotations)
+## Current state (2026-12-12) — Performance tab parity round 7 (owner annotations: h-bar bottom, clamp, spark size)
+
+- **Round 7:** h-scrollbar moved into a vertical page column below the scroll box (was a
+  row sibling → top strip + wrong clamp); context now clamps right of the sidebar
+  scrollbar; sidebar sparks 72×30.
+- **Round 6 (c6bebe3):** boundary distinct + locked right of scroll; sidebar scrollbar
+  visible pre-overflow; page h-scrollbar via stat-row handle.
 
 - **Round 6:** boundary re-colored (distinct from the groove, locked right of the scroll
   column); sidebar scrollbar visible pre-overflow; page pane horizontal scrollbar driven
@@ -67,7 +73,7 @@
   per-core hist cap, adaptive Kbps/Mbps, char-based truncation); headless
   `performance_tab_samples_pdh_and_renders` drives the integrated path with live PDH;
   ignored `perf_data_dump` writes `.git/perf_data_dump.txt`.
-- **Delivered:** pid 19428 via schtasks "NGTM" (WS 71.1 MB, responding).
+- **Delivered:** pid 14700 via schtasks "NGTM" (WS 71 MB, responding).
 - **Next:** owner test of round 3; then memory-composition + disk media-type + GPU-engine
   chunks; then remaining-tabs parity per the inventory.
 
