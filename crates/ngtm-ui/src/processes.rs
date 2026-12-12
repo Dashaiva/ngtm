@@ -2487,6 +2487,54 @@ impl ProcessesView {
         }
     }
 
+    /// round 15b: hover hit-test — called by the page-wrapper on_mouse_move. Looks up the
+    /// graph geometry registry (window-space rects the painters refresh each frame) and
+    /// records the hovered graph + sample index, or clears it when off-graph.
+    fn update_perf_hover(&mut self, event: &MouseMoveEvent, cx: &mut gpui::Context<Self>) {
+        if self.active_page != "Performance" {
+            return;
+        }
+        let mx = event.position.x.as_f32();
+        let my = event.position.y.as_f32();
+        let mut found: Option<(String, usize)> = None;
+        for (key, slot) in &self.perf_graph_geoms {
+            let g = slot.borrow();
+            if g.2 <= 0.0 || g.4 == 0 {
+                continue;
+            }
+            if mx >= g.0 && mx <= g.0 + g.2 && my >= g.1 && my <= g.1 + g.3 {
+                let idx = (((mx - g.0) / g.2) * (g.4 - 1) as f32)
+                    .round()
+                    .clamp(0.0, (g.4 - 1) as f32) as usize;
+                found = Some((key.clone(), idx));
+                break;
+            }
+        }
+        match found {
+            Some((k, i)) => {
+                let moved = match &self.perf_hover {
+                    Some(old) => {
+                        old.key != k
+                            || old.idx != i
+                            || (old.mx - mx).abs() > 0.5
+                            || (old.my - my).abs() > 0.5
+                    }
+                    None => true,
+                };
+                if moved {
+                    self.perf_hover =
+                        Some(performance::PerfHover { key: k, idx: i, mx, my });
+                    cx.notify();
+                }
+            }
+            None => {
+                if self.perf_hover.take().is_some() {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     /// round 15: hover tooltip value for a graph key + sample index.
     fn hover_text(&self, key: &str, idx: usize) -> Option<String> {
         let h = &self.perf_hist;
@@ -4047,7 +4095,17 @@ impl Render for ProcessesView {
                             .flex()
                             .flex_col()
                             .child(chips)
-                            .child(div().flex_shrink_0().child({
+                            .child(div()
+                                .flex_shrink_0()
+                                // round 15b: hover readout listener — always present (the
+                                // drag catcher only exists mid-drag). Normal hitbox behavior,
+                                // so clicks on the chips/graphs behind it still pass through.
+                                .on_mouse_move(cx.listener(
+                                    |this, event: &MouseMoveEvent, _, cx| {
+                                        this.update_perf_hover(event, cx);
+                                    },
+                                ))
+                                .child({
                                 // round 15: hover plumbing — take the geometry registry so
                                 // page() can hand slots to the graph painters; clear stale
                                 // keys first (selection switches leave old graphs behind).
@@ -4825,49 +4883,6 @@ impl Render for ProcessesView {
                             _ => {}
                         }
                         cx.notify();
-                    }
-                    // round 15: graph hover readout — hit-test the geometry registry the
-                    // graph painters refresh each frame (Performance tab only).
-                    if this.active_page == "Performance" {
-                        let mx = event.position.x.as_f32();
-                        let my = event.position.y.as_f32();
-                        let mut found: Option<(String, usize)> = None;
-                        for (key, slot) in &this.perf_graph_geoms {
-                            let g = slot.borrow();
-                            if g.2 <= 0.0 || g.4 == 0 {
-                                continue;
-                            }
-                            if mx >= g.0 && mx <= g.0 + g.2 && my >= g.1 && my <= g.1 + g.3 {
-                                let idx = (((mx - g.0) / g.2) * (g.4 - 1) as f32)
-                                    .round()
-                                    .clamp(0.0, (g.4 - 1) as f32) as usize;
-                                found = Some((key.clone(), idx));
-                                break;
-                            }
-                        }
-                        match found {
-                            Some((k, i)) => {
-                                let moved = match &this.perf_hover {
-                                    Some(old) => {
-                                        old.key != k
-                                            || old.idx != i
-                                            || (old.mx - mx).abs() > 0.5
-                                            || (old.my - my).abs() > 0.5
-                                    }
-                                    None => true,
-                                };
-                                if moved {
-                                    this.perf_hover =
-                                        Some(performance::PerfHover { key: k, idx: i, mx, my });
-                                    cx.notify();
-                                }
-                            }
-                            None => {
-                                if this.perf_hover.take().is_some() {
-                                    cx.notify();
-                                }
-                            }
-                        }
                     }
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -7196,6 +7211,39 @@ mod performance_tests {
     /// data. PDH rates need two collects — drive two frames ~1 s apart, then assert the
     /// snapshot landed and the sidebar grew past the CPU/Memory pair (this machine has
     /// disks + NICs + a GPU).
+    /// round 15b regression: hovering a large graph records the hover readout (which
+    /// drives the tooltip + circle marker). The hover listener lives on the page-content
+    /// wrapper (always present), NOT the drag catcher (drag-only) — this test would have
+    /// caught the round-15 "tooltip never shows" bug.
+    #[test]
+    fn perf_hover_readout_on_graph() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Performance".to_string();
+            // feed synthetic history so the graphs paint with n>0
+            for k in 0..60 {
+                let x = (k as f64) * 1.0;
+                v.perf_hist.cpu.push_back(10.0 + x);
+                v.perf_hist.mem_used.push_back(1.0e9 + x * 1.0e6);
+            }
+            v.perf_hist.mem_total = 8.0e9 as u64;
+            cx.notify();
+        });
+        win.draw();
+        let (ox, oy, w, h, n) = win
+            .read(|v, _| v.perf_graph_geoms.get("cpu-total").map(|s| *s.borrow()))
+            .expect("cpu-total graph geometry not painted");
+        assert!(w > 0.0 && n > 0, "cpu-total graph not painted (w={w}, n={n})");
+        win.simulate_mouse_move(point(px(ox + w / 2.0), px(oy + h / 2.0)));
+        win.draw();
+        let hover = win
+            .read(|v, _| v.perf_hover.clone())
+            .expect("hover not recorded over the graph");
+        assert_eq!(hover.key, "cpu-total");
+        let txt = win.read(|v, _| v.hover_text(&hover.key, hover.idx));
+        assert!(txt.is_some(), "hover tooltip text is None");
+    }
+
     #[test]
     fn performance_tab_samples_pdh_and_renders() {
         let (_app, mut win) = open_view();

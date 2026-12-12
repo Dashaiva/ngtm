@@ -744,6 +744,14 @@ pub fn page(
                             div()
                                 .flex_1()
                                 .min_w(px(MIN_CORE_W))
+                                // owner round 15b: card-style box (mirrors the sidebar
+                                // mini-graph cards) so each core reads as its own tile.
+                                .rounded(px(tokens::radii::R8))
+                                .bg(rgb(theme.card))
+                                .border_1()
+                                .border_color(rgb(theme.line))
+                                .px(px(tokens::spacing::S8))
+                                .py(px(tokens::spacing::S4))
                                 .child(sparkline(
                                     vec![SparkSeries {
                                         values: q.iter().copied().collect(),
