@@ -926,7 +926,7 @@ pub fn page(
                     .flex()
                     .flex_row()
                     .gap(px(tokens::spacing::S16))
-                    .child(div().flex_1().min_w(px(0.)).child(stat_block(theme, rows)));
+                    .child(div().flex_grow(3.0).min_w(px(0.)).child(stat_block(theme, rows)));
                 if let Some(h) = hw {
                     let reserved =
                         snap.map(|s| h.installed_bytes.saturating_sub(s.mem.total)).unwrap_or(0);
@@ -962,11 +962,11 @@ pub fn page(
                     ];
                     stats = stats.child(
                         div()
-                            .w(px(200.))
+                            .flex_grow(2.0)
+                            .min_w(px(0.))
                             .flex()
                             .flex_col()
                             .gap(px(tokens::spacing::S8))
-                            .flex_shrink_0()
                             .children(hw_rows.iter().map(|(l, v)| {
                                 div()
                                     .flex()
