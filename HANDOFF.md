@@ -593,3 +593,12 @@
     \"no network events in 120 s\" (informational); the consumer thread reports a ProcessTrace
     early exit (silent stream death). Redelivered pid 11288; owner re-toggle will localize
     provider-vs-idmap-vs-UI in one status line.
+
+**Bug round 3 resolved to root cause (00:15 UTC):** child self-test (loopback UDP burst
+through its own session) = 0 events -> Kernel-Network provider SILENT machine-wide for
+new sessions. Timeline: worked ~17:40 local (run 1 Firefox data), silent from ~17:47;
+only ETW-relevant event between = TerminateProcess on attached child 8500 during the
+77ff900 redeploy. Hard kill of an attached real-time consumer wedged the kernel provider.
+Shipped: graceful stop (stopflag file; child unwinds session; terminate only fallback),
+self-test quiet on success. REBOOT required to clear the wedged provider (owner action).
+Relaunch via schtasks after reboot, owner toggles Net to verify.

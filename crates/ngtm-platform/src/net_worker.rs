@@ -2,7 +2,7 @@
 //! Net column.
 //!
 //! Owner decision 2026-12-11 (option A): **on-demand UAC elevated child**, the established
-//! 2.c4 pattern. Enabling Net spawns `ngtm --net-worker <outfile> <parent-pid>` through the
+//! 2.c4 pattern. Enabling Net spawns `ngtm --net-worker <outfile> <parent-pid> [stopflag]` through the
 //! `runas` verb (one UAC prompt = the user's consent gate); the child runs an ETW
 //! real-time session against `Microsoft-Windows-Kernel-Network`, aggregates per-pid byte
 //! counters, and appends cumulative `NET <pid> <sent> <recv>` lines to a temp file ~1 Hz.
@@ -12,8 +12,10 @@
 //! Lifecycle guarantees:
 //! - **Orphan safety:** the child checks the parent's liveness every 500 ms and exits on
 //!   its own if the parent is gone (crash, kill, logout) — no orphaned ETW sessions.
-//! - **Stop:** the parent terminates the child (real-time ETW sessions die with their
-//!   controller process), waits briefly, then cleans the temp file.
+//! - **Stop:** the parent drops a stop-flag file and the child unwinds its ETW session
+//!   itself (graceful); TerminateProcess is only a fallback. A hard kill of an attached
+//!   real-time consumer can wedge the kernel provider machine-wide (observed 2026-12-11:
+//!   silent until reboot), so graceful stop is the default.
 //! - **House rules:** every failure returns a human-readable `Err(String)` (R7); a bad
 //!   event never aborts the session (R6); nothing here runs on the sampling tick.
 //!
@@ -223,7 +225,13 @@ pub fn start_net_worker() -> Result<NetWorker, String> {
     // Create/truncate up front so the tail thread has something to open even before the
     // child starts (and a stale file from a previous run never leaks into this one).
     File::create(&outfile).map_err(|e| format!("Cannot create the net data file: {e}"))?;
-    let params = format!("--net-worker \"{}\" {}", outfile.display(), std::process::id());
+    let stopflag = outfile.with_extension("stop");
+    let params = format!(
+        "--net-worker \"{}\" {} \"{}\"",
+        outfile.display(),
+        std::process::id(),
+        stopflag.display()
+    );
     let child = crate::launch::launch_runas(&exe.display().to_string(), &params)?;
     if child.is_null() {
         let _ = std::fs::remove_file(&outfile);
@@ -359,15 +367,24 @@ pub fn net_tail_finished(worker: &NetWorker) -> bool {
 pub fn stop_net_worker(mut worker: NetWorker) {
     worker.stop.store(true, Ordering::Relaxed);
     if !worker.child.is_null() {
-        // Real-time ETW sessions are tied to the controller process; terminating it is a
-        // clean stop. The child's own liveness check cannot see our flag, so terminate
-        // directly and give it a moment to exit.
+        // Graceful stop: drop the flag file so the child unwinds its ETW session itself.
+        // A hard kill of an attached real-time consumer can wedge the kernel provider
+        // machine-wide (observed 2026-12-11: silent until reboot), so TerminateProcess is
+        // only the fallback when the child does not exit in time.
+        let stopflag = worker.outfile.with_extension("stop");
+        let _ = std::fs::write(&stopflag, b"");
+        let exited = unsafe { WaitForSingleObject(worker.child, 3000) } == WAIT_OBJECT_0;
+        if !exited {
+            unsafe {
+                TerminateProcess(worker.child, 0);
+                WaitForSingleObject(worker.child, 1000);
+            }
+        }
         unsafe {
-            TerminateProcess(worker.child, 0);
-            WaitForSingleObject(worker.child, 2000);
             CloseHandle(worker.child);
         }
         worker.child = std::ptr::null_mut();
+        let _ = std::fs::remove_file(&stopflag);
     }
     if let Some(j) = worker.join.take() {
         let _ = j.join();
@@ -392,7 +409,7 @@ pub fn net_worker_exited(worker: &NetWorker) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Child side: the elevated collector (`ngtm --net-worker <outfile> <parent-pid>`)
+// Child side: the elevated collector (`ngtm --net-worker <outfile> <parent-pid> [stopflag]`)
 // ---------------------------------------------------------------------------
 
 /// Per-pid cumulative byte counters in the child: (sent, recv).
@@ -416,17 +433,6 @@ fn event_count() -> &'static AtomicU64Alias {
 
 fn raw_count() -> &'static AtomicU64Alias {
     RAW_COUNT.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
-}
-
-/// Distinct event ids observed by the consumer (capped at 8), for the self-test status
-/// line: the first empirical sample of this Windows build's payload ids (R3).
-static SEEN_IDS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
-
-fn seen_ids() -> std::sync::MutexGuard<'static, Vec<u16>> {
-    SEEN_IDS
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// Microsoft-Windows-Kernel-Network.
@@ -457,12 +463,6 @@ unsafe extern "system" fn record_callback(rec: *mut EVENT_RECORD) {
     // SAFETY: UserData points at `n` readable bytes for the callback's duration.
     let payload = unsafe { std::slice::from_raw_parts(r.UserData as *const u8, n) };
     let id = r.EventHeader.EventDescriptor.Id;
-    {
-        let mut ids = seen_ids();
-        if ids.len() < 8 && !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
     if let Some((pid, sent, recv)) = net_event_delta(id, payload) {
         event_count().fetch_add(1, Ordering::Relaxed);
         let mut map = net_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -476,7 +476,12 @@ unsafe extern "system" fn record_callback(rec: *mut EVENT_RECORD) {
 /// a bound so a machine where ETW IS available cannot hang the suite). Returns the
 /// process exit code: 0 = clean stop, 1 = the session could not start (a mapped NETERR
 /// line was written first — R7).
-pub fn run_net_worker_child(outfile: &Path, parent_pid: u32, limit: Option<Duration>) -> i32 {
+pub fn run_net_worker_child(
+    outfile: &Path,
+    parent_pid: u32,
+    limit: Option<Duration>,
+    stopflag: Option<&Path>,
+) -> i32 {
     let self_pid = std::process::id();
     let started = Instant::now();
 
@@ -599,15 +604,15 @@ pub fn run_net_worker_child(outfile: &Path, parent_pid: u32, limit: Option<Durat
             let _ = tx.send_to(b"ngtm-selftest", "8.8.8.8:53");
         }
         std::thread::sleep(Duration::from_millis(900));
-        let raw = raw_count().load(Ordering::Relaxed);
-        let ids = seen_ids();
-        let id_list: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
-        let msg = if raw == 0 {
-            "NETERR net self-test: 0 events from own UDP burst - provider silent for this session (OS-level; a reboot may fix)".to_string()
-        } else {
-            format!("NETERR net self-test: {raw} events from own UDP burst, ids=[{}] - provider alive", id_list.join(","))
-        };
-        let _ = append_line(outfile, &msg);
+        // Quiet on success: raw > 0 means the provider is alive (the column updates, and
+        // the 15 s id-map NETERR covers the mismatch case). Only the zero verdict - an
+        // OS-level failure no toggle can fix - is worth a status line.
+        if raw_count().load(Ordering::Relaxed) == 0 {
+            let _ = append_line(
+                outfile,
+                "NETERR net self-test: 0 events from own UDP burst - provider silent for this session (OS-level; a reboot may fix)",
+            );
+        }
     }
 
     // -- 4. Stream cumulative counters to the output file ~1 Hz ----------------------------
@@ -624,6 +629,13 @@ pub fn run_net_worker_child(outfile: &Path, parent_pid: u32, limit: Option<Durat
         // Orphan safety: the parent is gone (crash/kill/logout) -> exit cleanly.
         if !parent_alive(parent_pid) {
             break;
+        }
+        // Graceful stop: the parent drops a flag file; unwinding the session here keeps
+        // the kernel provider out of the wedged state a hard kill can cause.
+        if let Some(flag) = stopflag {
+            if flag.exists() {
+                break;
+            }
         }
         if last_write.elapsed() >= Duration::from_secs(1) {
             let map = net_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -805,7 +817,12 @@ mod tests {
     fn child_degrades_gracefully_and_never_hangs() {
         let outfile = net_outfile_path();
         // Probe our own pid as "parent" so the liveness check passes trivially.
-        let code = run_net_worker_child(&outfile, std::process::id(), Some(Duration::from_millis(1500)));
+        let code = run_net_worker_child(
+            &outfile,
+            std::process::id(),
+            Some(Duration::from_millis(1500)),
+            None,
+        );
         assert!(code == 0 || code == 1, "exit code must be 0 or 1, got {code}");
         let content = std::fs::read_to_string(&outfile).unwrap_or_default();
         if code == 1 {

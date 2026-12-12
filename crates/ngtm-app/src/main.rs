@@ -175,12 +175,16 @@ fn ui() {
 /// Like [`svc_cli`]: never a window, never the single-instance mutex; 0 = clean stop,
 /// 1 = the ETW session could not start (mapped NETERR line in the file), 2 = usage error.
 fn net_worker_cli(args: &[String]) {
+    // `--net-worker <outfile> <parent-pid> [stopflag]` - the stopflag file (optional for
+    // old callers) is the graceful-stop signal: the child unwinds its ETW session itself
+    // instead of being hard-killed while attached (a wedged kernel provider is unrecoverable).
     let code = match (args.get(2), args.get(3)) {
         (Some(out), Some(pid)) => match pid.parse::<u32>() {
             Ok(p) => ngtm_platform::net_worker::run_net_worker_child(
                 std::path::Path::new(out),
                 p,
                 None,
+                args.get(4).map(std::path::Path::new),
             ),
             Err(_) => 2,
         },
