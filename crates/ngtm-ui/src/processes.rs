@@ -155,6 +155,9 @@ pub struct ProcessesView {
     h_thumb_drag: Option<ThumbDrag>,
     /// Mem stat row horizontal offset (state-driven shift, owner 19:47).
     perf_stats_scroll_x: f32,
+    /// Disk stat card: own scroll handle + state shift (owner 20:50).
+    disk_stats_scroll: ScrollHandle,
+    disk_stats_scroll_x: f32,
     /// round 15: graph hover readout (tooltip + circle) for the Performance graphs.
     perf_hover: Option<performance::PerfHover>,
     /// round 15: per-graph geometry registry, refreshed by the graph painters each
@@ -890,6 +893,8 @@ impl ProcessesView {
             thumb_drag: None,
             h_thumb_drag: None,
         perf_stats_scroll_x: 0.0,
+        disk_stats_scroll: ScrollHandle::new(),
+        disk_stats_scroll_x: 0.0,
             perf_hover: None,
             perf_graph_geoms: Default::default(),
             scroll_x: 0.0,
@@ -4066,8 +4071,18 @@ impl Render for ProcessesView {
             let stats_off = self.perf_stats_scroll.max_offset().x.as_f32().abs();
             let stats_x = -self.perf_stats_scroll.offset().x.as_f32();
             let is_mem = self.perf_sel == performance::PerfSel::Mem;
-            if self.perf_stats_scroll_x > stats_off {
+            let is_disk = matches!(self.perf_sel, performance::PerfSel::Disk(_));
+            // Clamp only while the scroll box is laid out: with no card rendered the
+            // stored offset is inert, and zeroing it here would fight the drag tests.
+            if stats_w > 0.0 && self.perf_stats_scroll_x > stats_off {
                 self.perf_stats_scroll_x = stats_off;
+            }
+            // owner 20:50: the disk card gets the mem card's narrow-window treatment —
+            // clip inside the card + its own in-card strip (own handle + state shift).
+            let dstats_w = self.disk_stats_scroll.bounds().size.width.as_f32();
+            let dstats_off = self.disk_stats_scroll.max_offset().x.as_f32().abs();
+            if dstats_w > 0.0 && self.disk_stats_scroll_x > dstats_off {
+                self.disk_stats_scroll_x = dstats_off;
             }
             // owner 19:20: the mem stat strip rides INSIDE the card, not the page bottom.
             let hstrip = if is_mem && stats_off > 0.5 {
@@ -4078,6 +4093,15 @@ impl Render for ProcessesView {
                     stats_off,
                     stats_w,
                     "Performance",
+                ))
+            } else if is_disk && dstats_off > 0.5 {
+                Some(self.h_scrollbar(
+                    theme,
+                    cx,
+                    self.disk_stats_scroll_x,
+                    dstats_off,
+                    dstats_w,
+                    "PerformanceDisk",
                 ))
             } else {
                 None
@@ -4144,6 +4168,8 @@ impl Render for ProcessesView {
                                     &mut geoms,
                                     hstrip,
                                     self.perf_stats_scroll_x,
+                                    &self.disk_stats_scroll,
+                                    self.disk_stats_scroll_x,
                                 );
                                 self.perf_graph_geoms = geoms;
                                 el
@@ -4152,7 +4178,7 @@ impl Render for ProcessesView {
                             // owner round 12: page h-strip only when the stat row
                             // actually overflows (was painted always -> "always
                             // visible" complaint).
-                            .child(if stats_off > 0.5 && !is_mem {
+                            .child(if stats_off > 0.5 && !is_mem && !is_disk {
 
                                 self.h_scrollbar(theme, cx, stats_x, stats_off, stats_w, "Performance")
                             } else {
@@ -4899,6 +4925,7 @@ impl Render for ProcessesView {
                                     .set_offset(point(px(new_off), px(cur_y)));
                             }
                             "Performance" => this.perf_stats_scroll_x = new_off,
+                            "PerformanceDisk" => this.disk_stats_scroll_x = new_off,
                             "Processes" => this.scroll_x = new_off,
                             "Startup" => this.startup_cols.scroll_x = new_off,
                             "Services" => this.services_cols.scroll_x = new_off,
@@ -7348,6 +7375,37 @@ mod performance_tests {
         win.simulate_mouse_move(point(px(520.0), px(300.0)));
         let x = win.read(|v, _| v.perf_stats_scroll_x);
         assert!(x > 0.5, "mem strip drag must shift the stat row, got {x}");
+        win.simulate_mouse_up(point(px(520.0), px(300.0)), MouseButton::Left);
+        assert!(win.read(|v, _| v.h_thumb_drag.is_none()), "mouse-up clears the drag");
+    }
+
+    #[test]
+    fn perf_disk_stats_strip_drag_shifts_row() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Performance".to_string();
+            v.perf_sel = performance::PerfSel::Disk(0);
+            // Synthetic strip geometry (round-13 catcher pattern): this test verifies
+            // the dispatch wiring; the clamp is inert while the card is not laid out.
+            v.h_thumb_drag = Some(ThumbDrag {
+                start_mouse: 400.0,
+                start_offset: 0.0,
+                track_len: 400.0,
+                content_len: 600.0,
+                max_off: 200.0,
+                page: "PerformanceDisk".to_string(),
+            });
+            cx.notify();
+        });
+        win.draw();
+        win.simulate_mouse_move(point(px(520.0), px(300.0)));
+        let x = win.read(|v, _| v.disk_stats_scroll_x);
+        assert!(x > 0.5, "disk strip drag must shift the stat row, got {x}");
+        assert_eq!(
+            win.read(|v, _| v.perf_stats_scroll_x),
+            0.0,
+            "mem field must not move (dispatch by grabbed bar)"
+        );
         win.simulate_mouse_up(point(px(520.0), px(300.0)), MouseButton::Left);
         assert!(win.read(|v, _| v.h_thumb_drag.is_none()), "mouse-up clears the drag");
     }

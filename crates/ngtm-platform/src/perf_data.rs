@@ -884,14 +884,16 @@ pub fn prewarm_disk_extras() {
 
 /// Move any finished extras into `disks` (by index); no-op until the thread lands.
 fn merge_disk_extras(disks: &mut [DiskInfo]) {
-    if let Ok(mut g) = DISK_EXTRAS.lock() {
-        if let Some(extra) = g.take() {
+    // Non-destructive: every PerfData (and every test process) merges the same
+    // result; take() would let one consumer starve the rest.
+    if let Ok(g) = DISK_EXTRAS.lock() {
+        if let Some(extra) = g.as_ref() {
             for e in extra {
                 if let Some(d) = disks.iter_mut().find(|x| x.index == e.index) {
                     d.formatted_bytes = e.formatted_bytes;
                     d.is_system = e.is_system;
                     d.has_pagefile = e.has_pagefile;
-                    d.media = e.media;
+                    d.media = e.media.clone();
                 }
             }
         }

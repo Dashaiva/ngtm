@@ -754,6 +754,8 @@ pub fn page(
     geoms: &mut std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<GraphGeom>>>,
     hstrip: Option<gpui::Div>,
     mem_shift_x: f32,
+    disk_stats_scroll: &ScrollHandle,
+    disk_shift_x: f32,
 ) -> impl IntoElement {
     let em = "—".to_string();
     match sel {
@@ -1134,7 +1136,14 @@ pub fn page(
                     )
                 });
             if !rows.is_empty() {
-                el = el.child(stat_block_tail(theme, rows, tail, None, None, 0.0));
+                el = el.child(stat_block_tail(
+                    theme,
+                    rows,
+                    tail,
+                    Some(disk_stats_scroll),
+                    hstrip,
+                    disk_shift_x,
+                ));
             }
             el
         }
@@ -1419,12 +1428,16 @@ mod tests {
             None,
             &mut std::collections::HashMap::new(),
             None,
+            0.0,
+            &ScrollHandle::new(),
             0.0);
         let _ = empty.into_element();
         let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore, &ScrollHandle::new(),
             None,
             &mut std::collections::HashMap::new(),
             None,
+            0.0,
+            &ScrollHandle::new(),
             0.0);
         let _ = percore.into_element();
         let snap = snap_fixture();
@@ -1442,6 +1455,8 @@ mod tests {
             None,
             &mut std::collections::HashMap::new(),
             None,
+            0.0,
+            &ScrollHandle::new(),
             0.0);
                 let _ = el.into_element();
             }
