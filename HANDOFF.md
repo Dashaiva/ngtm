@@ -1,6 +1,14 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 4 (owner asks: generic labels, resize, h-scroll, scale)
+## Current state (2026-12-12) — Performance tab parity round 5 (owner asks: scrollbar visibility, width, separation, buffers, h-scroll)
+
+- **Round 5 (edb2812):** sidebar scrollbar track gets a visible groove tone + thumb-drag
+  handle fixed (PerformanceSidebar was falling through to the wrong ScrollHandle); default
+  sidebar width 220; gap between list and scrollbar; 6px hover boundary; sparks get a 2px
+  top/bottom buffer; stat row owns its horizontal scroll box (taffy doesn't report nested
+  overflow to the column handle — headless test proved x-extent stays 0 there).
+- **Round 4 (be5f6fe):** generic Ethernet/WiFi/GPU labels (hardware name on detail line);
+  boundary-drag resizable sidebar; overflow_x on page column; fixed-scale sidebar sparks.
 
 - **Round 4 (this commit):** NIC sidebar labels generic (Ethernet/WiFi, numbered per kind),
   GPU "GPU n" — hardware names on the detail line; boundary-drag resizable sidebar
@@ -53,7 +61,7 @@
   per-core hist cap, adaptive Kbps/Mbps, char-based truncation); headless
   `performance_tab_samples_pdh_and_renders` drives the integrated path with live PDH;
   ignored `perf_data_dump` writes `.git/perf_data_dump.txt`.
-- **Delivered:** pid 1016 via schtasks "NGTM" (WS 72.3 MB, responding).
+- **Delivered:** pid 7572 via schtasks "NGTM" (WS 71 MB, responding).
 - **Next:** owner test of round 3; then memory-composition + disk media-type + GPU-engine
   chunks; then remaining-tabs parity per the inventory.
 

@@ -426,7 +426,14 @@ fn sparkline(series: Vec<SparkSeries>, y_max: Option<f64>, h: f32) -> impl IntoE
                 return;
             }
             for s in &series {
-                let pts = spark_points(&s.values, w, h, y_max);
+                let mut pts = spark_points(&s.values, w, h, y_max);
+                // A few px buffer top/bottom so a pegged 100% line isn't clipped by the
+                // stroke width (owner round 5); the graph still fills the box.
+                if h > 4.0 {
+                    for p in pts.iter_mut() {
+                        p.1 = 2.0 + p.1 * (h - 4.0) / h;
+                    }
+                }
                 if pts.is_empty() {
                     continue;
                 }
@@ -480,7 +487,12 @@ pub fn mini_spark(values: Vec<f64>, color: u32, y_max: Option<f64>, w: f32, h: f
             if bw <= 0.0 || bh <= 0.0 {
                 return;
             }
-            let pts = spark_points(&values, bw, bh, y_max);
+            let mut pts = spark_points(&values, bw, bh, y_max);
+            if bh > 4.0 {
+                for p in pts.iter_mut() {
+                    p.1 = 2.0 + p.1 * (bh - 4.0) / bh;
+                }
+            }
             if pts.is_empty() {
                 return;
             }
@@ -760,14 +772,23 @@ pub fn page(
                 .child(caption_row(theme, "% Utilization", "100%"))
                 .child(graph)
                 .child(
+                    // Own horizontal scroll box: the big-stat row's min-content exceeds a
+                    // narrow pane and taffy doesn't report nested overflow to the column
+                    // handle — the row scrolls on its own (Processes-list pattern).
                     div()
-                        .flex()
-                        .justify_between()
-                        .items_start()
-                        .gap(px(tokens::spacing::S24))
-                        .flex_shrink_0()
-                        .child(left)
-                        .child(right),
+                        .id("perf-stats-scroll")
+                        .w_full()
+                        .overflow_x_scroll()
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .items_start()
+                                .gap(px(tokens::spacing::S24))
+                                .flex_shrink_0()
+                                .child(left)
+                                .child(right),
+                        ),
                 )
         }
         PerfSel::Mem => {
