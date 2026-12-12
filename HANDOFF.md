@@ -1,6 +1,18 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 14c (fixed scale everywhere %)
+## Current state (2026-12-12) — round 15 (hover tooltips + per-core grid fix)
+
+- **Round 15 (owner 17:03 UTC):** (1) hover tooltip + circle marker on ALL large
+  graphs: painters write geometry to `perf_graph_geoms` registry each frame; root
+  mouse handler hit-tests it → `PerfHover` (key/idx/mx/my); tooltip overlay follows
+  cursor, circle marker paints at the hovered sample on series[0]. Keys: cpu-total,
+  core-N, mem, disk-N-act, disk-N-rate, net-N, gpu-N. (2) Per-core grid: one graph
+  per logical core in wrapping `flex_1` cells, MIN_CORE_W=140 min-width (old w_full
+  cells overflowed the right edge → "missing cores" + out-of-bounds were one bug).
+  (3) sparkline legacy 2px remap removed; mbps pub; hover_text formatter.
+  Suite 181/0, commit 7b1b06d, pid 15620.
+
+## Previous state — round 14c (fixed scale everywhere %)
 
 - **Round 14c (owner 16:51):** Disk + GPU sidebar sparks moved to fixed 0-100 like CPU
   (low % reads low). Memory stays fixed (used/total); NICs stay autoscaled (throughput,
