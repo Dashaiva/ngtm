@@ -237,6 +237,11 @@ pub struct ProcessesView {
     hdr_cpu_pct: f64,
     hdr_mem_pct: f64,
     hdr_disk_mbps: f64,
+    /// Network aggregate (owner spec 2026-12-12): system-wide rx/tx Mbps from the
+    /// sampler's adapter counters (the same source as the Performance graphs); the header
+    /// heat-ramps the combined rate against [`NET_FULL_SCALE`].
+    hdr_net_rx_mbps: f64,
+    hdr_net_tx_mbps: f64,
     /// Users page (2.7a): activation-time snapshot (sessions + one-shot pid→session map).
     users: Option<Vec<UserRow>>,
     /// Natural (enumeration) order of the Users snapshot (2.9).
@@ -317,6 +322,9 @@ const HDR_STRIP_H: f32 = 40.0;
 /// instead of a share-of-total (100 MiB/s sustained reads red). Owner spec 2026-12-11 asked
 /// for % of total utilization; CPU and Mem use true machine totals.
 const DISK_FULL_SCALE: f64 = 100.0;
+/// Network header heat reference (owner spec 2026-12-12): a 1 Gbps-class line ramping to
+/// red around ~1000 Mbps combined (rx + tx).
+const NET_FULL_SCALE: f64 = 1000.0;
 /// App identity icon slot inside the name cell (chunk 2.4c): a fixed reserved footprint so
 /// names never shift when the icon worker delivers — or definitively finds nothing.
 const ICON_SIZE: f32 = 16.0;
@@ -859,6 +867,8 @@ impl ProcessesView {
         hdr_cpu_pct: 0.0,
         hdr_mem_pct: 0.0,
         hdr_disk_mbps: 0.0,
+        hdr_net_rx_mbps: 0.0,
+        hdr_net_tx_mbps: 0.0,
             users: None,
             users_natural: Vec::new(),
             users_cols: users_page::initial_cols(),
@@ -973,11 +983,15 @@ impl ProcessesView {
             Some(d) => {
                 self.hdr_cpu_pct = d.cpu_pct;
                 self.hdr_disk_mbps = d.disk_mbps;
+                self.hdr_net_rx_mbps = d.net_rx_mbps;
+                self.hdr_net_tx_mbps = d.net_tx_mbps;
             }
             None => {
                 // First frame: no interval delta yet — neutral totals until the next tick.
                 self.hdr_cpu_pct = 0.0;
                 self.hdr_disk_mbps = 0.0;
+                self.hdr_net_rx_mbps = 0.0;
+                self.hdr_net_tx_mbps = 0.0;
             }
         }
 
@@ -2092,6 +2106,14 @@ impl ProcessesView {
         } else {
             format!("{:.1} MB/s", self.hdr_disk_mbps)
         };
+        let net_agg = NetRates {
+            sent_mbps: self.hdr_net_tx_mbps,
+            recv_mbps: self.hdr_net_rx_mbps,
+        };
+        // Same formatter as the rows (owner unit rule: one shared "Mbps" suffix, adaptive
+        // precision, idle -> "0 Mbps"); heat ramps the combined rate like Disk does.
+        let net_val = fmt_net(Some(net_agg));
+        let net_pct = net_agg.total() / NET_FULL_SCALE * 100.0;
         let mut inner = div()
             .flex()
             .items_center()
@@ -2132,7 +2154,13 @@ impl ProcessesView {
         inner = inner.child(self.col_handle(4, cx));
         // Net (Phase 4.1): label-only header for now — the machine-total net strip arrives
         // with the perf-tab parity work; until then no heat-tinted value line is shown.
-        inner = inner.child(self.header_cell("Network", self.col_w[5], SortColumn::Net, None, cx));
+        inner = inner.child(self.header_cell(
+            "Network",
+            self.col_w[5],
+            SortColumn::Net,
+            Some((net_val, tokens::util_color(&theme, net_pct))),
+            cx,
+        ));
         inner = inner.child(self.col_handle(5, cx));
         inner = inner.child(div().w(px(RIGHT_PAD)).flex_shrink_0());
         div().w_full().overflow_hidden().flex().child(inner)
@@ -5275,6 +5303,24 @@ mod fmt_mem_tests {
 
     /// Phase 4.1: Net formatting — three states (unknown → em-dash, idle → "0 Mbps",
     /// measured → ↑sent ↓recv Mbps) with the same adaptive-precision bands as Disk.
+    /// Network header aggregate (owner spec 2026-12-12): the system rx/tx renders through
+    /// the same row formatter, heat-ramped against NET_FULL_SCALE.
+    #[test]
+    fn net_header_aggregate_matches_the_row_formatter_and_full_scale() {
+        let agg = NetRates {
+            sent_mbps: 183.0,
+            recv_mbps: 851.0,
+        };
+        assert_eq!(fmt_net(Some(agg)), "↑183 ↓851 Mbps");
+        let pct = agg.total() / NET_FULL_SCALE * 100.0;
+        assert!((pct - 103.4).abs() < 0.1, "heat pct {pct}");
+        assert_eq!(
+            fmt_net(Some(NetRates::default())),
+            "0 Mbps",
+            "idle aggregate stays a plain zero"
+        );
+    }
+
     #[test]
     fn fmt_net_bands_match_the_render_rule() {
         assert_eq!(fmt_net(None), "—", "unknown never renders as a guessed zero");
