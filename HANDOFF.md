@@ -20,11 +20,12 @@
   ~1.1s like `performance_tab_samples_pdh_and_renders`).
 - New test `perf_mem_page_hw_statics_and_composition`. Suite **183/0**, commit **3bb31d3**,
   pid **11648** (WS 72.8 MB, responding).
-- **16d3 (owner 18:22):** (16d2 put the hw column INSIDE the full-width stat card,
-  flex_grow 0.75 third zone.) narrow-window overlap fixed — big-stat columns floored at
-  270px (col_min param on stat_block_tail), hw column 200px; card wrapped in the CPU-page
-  h-scroll strip (id perf-mem-stats-scroll, reuses stats_scroll handle) so extreme widths
-  scroll instead of squishing. Suite 183/0, commit d77f407, pid 19632.
+- **16d3 (owner 18:22):** narrow-window overlap fix: col_min 270/200 column floors +
+  h-scroll strip around the card (commit d77f407).
+- **16d4 (owner 19:01):** h-strip never showed because the card stretched to wrapper
+  width (no container-level overflow). Card now floors at content min (min_w 790 when
+  tail present) → narrow windows overflow the wrapper and the scrollbar appears at the
+  card's bottom edge. Suite 183/0, commit acf9158, pid 12964.
 - **Next:** owner round-16d visual test.
 
 ## Previous state — round 15b (hover tooltip fix + per-core boxes)
