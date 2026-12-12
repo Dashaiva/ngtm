@@ -622,7 +622,7 @@ fn caption_row(theme: Theme, left: &str, right: &str) -> gpui::Div {
 /// Dense stat block: inline "label: value" rows in two columns (TM info-column style) —
 /// tight and dense so pages stay short enough to avoid scrolling.
 fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Stateful<gpui::Div> {
-    stat_block_tail(theme, rows, None, None)
+    stat_block_tail(theme, rows, None, None, None)
 }
 
 /// stat_block card + an optional third column inside the same card (mem hw stats).
@@ -633,6 +633,7 @@ fn stat_block_tail(
     rows: Vec<(&str, String)>,
     tail: Option<gpui::Div>,
     scroll: Option<&ScrollHandle>,
+    hstrip: Option<gpui::Div>,
 ) -> gpui::Stateful<gpui::Div> {
     let packed = tail.is_some();
     let half = rows.len().div_ceil(2);
@@ -679,6 +680,11 @@ fn stat_block_tail(
     d = d.child(col(left)).child(col(right));
     if let Some(t) = tail {
         d = d.child(t);
+    }
+    // owner 19:20: the custom h-strip rides inside the card (last child),
+    // not the page bottom, so the scrollbar reads as part of the box.
+    if let Some(s) = hstrip {
+        d = d.child(s);
     }
     d
 }
@@ -737,6 +743,7 @@ pub fn page(
     stats_scroll: &ScrollHandle,
     hover: Option<&PerfHover>,
     geoms: &mut std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<GraphGeom>>>,
+    hstrip: Option<gpui::Div>,
 ) -> impl IntoElement {
     let em = "—".to_string();
     match sel {
@@ -999,7 +1006,7 @@ pub fn page(
                                 .child(div().text_color(rgb(theme.text)).child(v.clone()))
                         }))
                 });
-                el = el.child(stat_block_tail(theme, rows, hw_col, Some(stats_scroll)));
+                el = el.child(stat_block_tail(theme, rows, hw_col, Some(stats_scroll), hstrip));
             }
             el
         }
@@ -1366,11 +1373,13 @@ mod tests {
         let hist = PerfHist::default();
         let empty = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::Total, &ScrollHandle::new(),
             None,
-            &mut std::collections::HashMap::new());
+            &mut std::collections::HashMap::new(),
+            None);
         let _ = empty.into_element();
         let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore, &ScrollHandle::new(),
             None,
-            &mut std::collections::HashMap::new());
+            &mut std::collections::HashMap::new(),
+            None);
         let _ = percore.into_element();
         let snap = snap_fixture();
         let mut h2 = PerfHist::default();
@@ -1385,7 +1394,8 @@ mod tests {
             for view in [CpuView::Total, CpuView::PerCore] {
                 let el = page(theme, sel, Some(&snap), &h2, None, view, &ScrollHandle::new(),
             None,
-            &mut std::collections::HashMap::new());
+            &mut std::collections::HashMap::new(),
+            None);
                 let _ = el.into_element();
             }
         }

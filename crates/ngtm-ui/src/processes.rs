@@ -4062,6 +4062,13 @@ impl Render for ProcessesView {
             let stats_w = self.perf_stats_scroll.bounds().size.width.as_f32();
             let stats_off = self.perf_stats_scroll.max_offset().x.as_f32().abs();
             let stats_x = -self.perf_stats_scroll.offset().x.as_f32();
+            let is_mem = self.perf_sel == performance::PerfSel::Mem;
+            // owner 19:20: the mem stat strip rides INSIDE the card, not the page bottom.
+            let hstrip = if is_mem && stats_off > 0.5 {
+                Some(self.h_scrollbar(theme, cx, stats_x, stats_off, stats_w, "Performance"))
+            } else {
+                None
+            };
             let scrollbar = self.scrollbar_for(theme, "Performance", cx);
             content = content.child(
                 div()
@@ -4122,6 +4129,7 @@ impl Render for ProcessesView {
                                     &self.perf_stats_scroll,
                                     hover.as_ref(),
                                     &mut geoms,
+                                    hstrip,
                                 );
                                 self.perf_graph_geoms = geoms;
                                 el
@@ -4130,7 +4138,7 @@ impl Render for ProcessesView {
                             // owner round 12: page h-strip only when the stat row
                             // actually overflows (was painted always -> "always
                             // visible" complaint).
-                            .child(if stats_off > 0.5 {
+                            .child(if stats_off > 0.5 && !is_mem {
 
                                 self.h_scrollbar(theme, cx, stats_x, stats_off, stats_w, "Performance")
                             } else {
@@ -4874,6 +4882,11 @@ impl Render for ProcessesView {
                             "PerformanceSidebar" => {
                                 let cur_y = this.perf_sidebar_scroll.offset().y.as_f32();
                                 this.perf_sidebar_scroll
+                                    .set_offset(point(px(new_off), px(cur_y)));
+                            }
+                            "Performance" => {
+                                let cur_y = this.perf_stats_scroll.offset().y.as_f32();
+                                this.perf_stats_scroll
                                     .set_offset(point(px(new_off), px(cur_y)));
                             }
                             "Processes" => this.scroll_x = new_off,
