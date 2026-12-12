@@ -20,11 +20,10 @@
   ~1.1s like `performance_tab_samples_pdh_and_renders`).
 - New test `perf_mem_page_hw_statics_and_composition`. Suite **183/0**, commit **3bb31d3**,
   pid **11648** (WS 72.8 MB, responding).
-- **16d (owner 17:52):** a/b/c approved; owner screenshot (18:13) predated this deploy.
-  hw stats moved inside the full-width text grid; big-stats zone flex_grow(4) + hw zone
-  flex_grow(2) tile the graph width (hw sits right of the Cached/Paged/Non-paged column,
-  values right-aligned inside it). 4:2 ratio chosen so the long "Committed" value never
-  wraps at 244px. Suite 183/0, commits 28633b7 + 6011c9a, pid 7032.
+- **16d2 (owner 18:17):** the "box" was stat_block's own card (bg/border/R8). Now
+  `stat_block_tail(theme, rows, tail)` puts the hw column INSIDE that card as a third
+  zone (flex_grow 0.75) and the card itself spans the full page width = bar length.
+  Suite 183/0, commits 28633b7/6011c9a/57cd3a2, pid 4248.
 - **Next:** owner round-16d visual test.
 
 ## Previous state — round 15b (hover tooltip fix + per-core boxes)
