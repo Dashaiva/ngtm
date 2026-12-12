@@ -1,7 +1,13 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 7 (owner annotations: h-bar bottom, clamp, spark size)
+## Current state (2026-12-12) — Performance tab parity round 9 (overlap fix + spark autoscale)
 
+- **Round 9 (587918b):** sidebar-over-page overlap FIXED — the sidebar scroll div's
+  min-width:auto floored it at the row min-content (~309px in a 220px sidebar), so long
+  NIC names widened it and cards+scrollbar painted over the boundary/page column. Fix:
+  min_w(0) on the scroll div + overflow_hidden() on the card text column. CPU/Disk/Gpu
+  sidebar sparks now autoscale (y_max None) so low-% series fill the box. Regression
+  tests: perf_sidebar_no_page_overlap, spark_autoscale_fills_box_at_low_values. 181/0.
 - **Round 7:** h-scrollbar moved into a vertical page column below the scroll box (was a
   row sibling → top strip + wrong clamp); context now clamps right of the sidebar
   scrollbar; sidebar sparks 72×30.
@@ -715,3 +721,4 @@ Processes tab polish complete pending owner sign-off.
 **4.1i (03:32 UTC):** header polish: Name flush-left (icon-start alignment, pad removed
 per owner); label-only headers (Name/PID) get BODY-size spacer row so labels sit at same
 y as numeric-column labels. 171 green, pid 14016.
+
