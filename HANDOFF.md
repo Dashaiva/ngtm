@@ -24,11 +24,12 @@
   h-scroll strip around the card (commit d77f407).
 - **16d4 (19:01):** card min_w 790 experiment — superseded by 16e.
 - **16e (19:13):** packed content-width columns + hw fonts matched (commit b3ee63c).
-- **16f (owner 19:20):** two root causes found in the app's own scrollbar machinery:
-  (1) the h-thumb drag dispatch match had NO "Performance" case (fell into `_ => {}`)
-  → added, sets perf_stats_scroll x; (2) strip painted at page bottom → now passed as
-  `hstrip` into page() and appended as the card's last child for Mem (bottom strip is
-  CPU-only now). Suite 183/0, commit 76df25b, pid 4072.
+- **16f (19:20):** Performance drag case added to h-thumb dispatch; strip moved from
+  page bottom toward the card (commit 76df25b).
+- **16g (owner 19:30):** strip was a 4th child INSIDE the scrolling row → wide: spurious
+  top-right bar (strip inflated content); narrow: scrolled out of sight. Now card =
+  flex_col [scroll wrapper (columns), h-strip sibling below]. stat_block back to Div.
+  Suite 183/0, commit 36b2735, pid 4796.
 - **Next:** owner round-16d visual test.
 
 ## Previous state — round 15b (hover tooltip fix + per-core boxes)
