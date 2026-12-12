@@ -1,6 +1,13 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 14b (spark inset fix)
+## Current state (2026-12-12) — Performance tab parity round 14c (fixed scale everywhere %)
+
+- **Round 14c (owner 16:51):** Disk + GPU sidebar sparks moved to fixed 0-100 like CPU
+  (low % reads low). Memory stays fixed (used/total); NICs stay autoscaled (throughput,
+  no fixed max). Geometry fix (stretch + 1px inset) already applied to all cards via
+  mini_spark. Suite 181/0, pid 6632.
+
+## Previous state — round 14b (spark inset fix)
 
 - **Round 14b (owner 16:45 UTC):** CPU mini-line measured ~13px above card bottom at
   7% (owner crop, scale 2.1x). Causes: legacy 2px center-compress remap in mini_spark

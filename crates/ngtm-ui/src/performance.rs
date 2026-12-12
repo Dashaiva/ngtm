@@ -275,7 +275,8 @@ pub fn sidebar_items(
                 label: format!("Disk {}{vol}", d.index),
                 detail,
                 series,
-                y_max: None, // autoscaled (owner round 9: low-% gap)
+                // round 14b (owner 16:51): fixed 0-100 like CPU — a low % must read low.
+                y_max: Some(100.0),
             });
         }
     }
@@ -321,7 +322,8 @@ pub fn sidebar_items(
                 label: format!("GPU {i}"),
                 detail: format!("{} · {util:.0}%", truncate(&g.name, 22)),
                 series,
-                y_max: None, // autoscaled (owner round 9: low-% gap)
+                // round 14b (owner 16:51): fixed 0-100 like CPU — a low % must read low.
+                y_max: Some(100.0),
             });
         }
     }
