@@ -295,7 +295,7 @@ fn toggle_sort(current: Option<SortSpec>, col: SortColumn) -> Option<SortSpec> {
 /// Column width minimums (px), design-language.md §5. The max is dynamic: see
 /// [`ProcessesView::max_col_w`] — a fixed cap would contradict the viewport-driven Name
 /// initial width (owner test, 2026-12-11).
-const MIN_COL_W: [f32; 6] = [120.0, 40.0, 40.0, 48.0, 48.0, 72.0];
+const MIN_COL_W: [f32; 6] = [120.0, 40.0, 40.0, 48.0, 48.0, 116.0];
 /// Boundary-strip width between columns; rows carry matching spacers so header and cells
 /// stay pixel-aligned. 7px (owner request 2026-12-11: a more generous grab target than the
 /// original 3px — +2px on either side of the boundary makes the col-resize cursor easier to
@@ -843,7 +843,7 @@ impl ProcessesView {
         key_capture: None,
             status_msg: None,
             sort: None,
-            col_w: [0.0, 64.0, 64.0, 80.0, 80.0, 96.0],
+            col_w: [0.0, 64.0, 64.0, 80.0, 80.0, 128.0],
             last_viewport: 0.0,
             col_drag: None,
             expanded: HashSet::new(),
@@ -2081,6 +2081,16 @@ impl ProcessesView {
             // slot too, or auto-fit would clip the first label.
             let slot = if idx == 0 { ICON_SIZE + ICON_GAP } else { 0.0 };
             let w = indent + measure(&text, font_size) + AUTOFIT_BUFFER + slot;
+            if w > widest {
+                widest = w;
+            }
+        }
+        // The Net header carries the aggregate at BODY size — larger than the rows'
+        // SECONDARY — so the fit must count it too, or auto-fit clips the header value.
+        if idx == 5 {
+            let w =
+                measure(&fmt_net(sum_net_rates(&self.net_map)), tokens::type_scale::BODY)
+                    + AUTOFIT_BUFFER;
             if w > widest {
                 widest = w;
             }
@@ -4978,12 +4988,12 @@ mod run_dialog_tests {
 ///
 /// Geometry for the 900×600 test window: sidebar 200 → content [200, 900]; list viewport
 /// [200, 888] (688 px; 12 px vertical scrollbar). Name initializes to viewport − fixed
-/// columns − chrome = 688 − 470 = 218 (chrome 86 = pads+caret+6 gaps; fixed columns
-/// 64+64+80+80+96 = 384 — Disk carries the "MB/s" unit and Net the "↑ ↓ Mbps" pair,
-/// owner asks 2026-12-11). Header row y [48, 88] (top bar 48 + HDR_STRIP_H 40).
-/// At scroll_x = 0: Name [232, 450] | h0 [450, 457] | PID [457, 521] | h1 [521, 528] |
-/// CPU [528, 592] | h2 [592, 599] | Mem [599, 679] | h3 [679, 686] | Disk [686, 766] |
-/// h4 [766, 773] | Net [773, 869] | h5 [869, 876].
+/// columns − chrome = 688 − 502 = 186 (chrome 86 = pads+caret+6 gaps; fixed columns
+/// 64+64+80+80+128 = 416 — Disk carries the "MB/s" unit and Net the 4-digit "↑ ↓ Mbps"
+/// pair, owner asks 2026-12-11, widened 2026-12-12). Header row y [48, 88] (top bar 48 +
+/// HDR_STRIP_H 40). At scroll_x = 0: Name [232, 418] | h0 [418, 425] | PID [425, 489] |
+/// h1 [489, 496] | CPU [496, 560] | h2 [560, 567] | Mem [567, 647] | h3 [647, 654] |
+/// Disk [654, 734] | h4 [734, 741] | Net [741, 869] | h5 [869, 876].
 #[cfg(test)]
 mod column_tests {
     use super::test_harness::{open_view, sproc, synthetic_frame};
@@ -4991,14 +5001,14 @@ mod column_tests {
 
     const HDR_Y: f32 = 60.0;
     const X_NAME: f32 = 400.0;
-    const X_PID: f32 = 490.0;
-    const X_CPU: f32 = 560.0;
+    const X_PID: f32 = 458.0;
+    const X_CPU: f32 = 528.0;
     const X_DISK: f32 = 725.0;
     const X_NET: f32 = 820.0;
-    // COL_GAP 7 geometry (Name = 218, cells/pads per column_tests doc comment above):
-    // h0 strip [450, 457] center 453.5; PID [457, 521]; h1 strip [521, 528] center 524.5.
-    const H0_X: f32 = 453.5;
-    const H1_X: f32 = 524.5;
+    // COL_GAP 7 geometry (Name = 186, cells/pads per column_tests doc comment above):
+    // h0 strip [418, 425] center 421.5; PID [425, 489]; h1 strip [489, 496] center 492.5.
+    const H0_X: f32 = 421.5;
+    const H1_X: f32 = 492.5;
 
     fn spec(col: SortColumn, desc: bool) -> SortSpec {
         SortSpec { column: col, desc }
@@ -5127,17 +5137,17 @@ mod column_tests {
         assert!(cw > 688.0, "expected horizontal overflow, content_w={cw}");
 
         // Minimum clamp: drag h1 far left. The boundary moved after the resize (PID now
-        // ends at 457 + pid1, where 457 is the PID cell's left edge under COL_GAP 7); the
+        // ends at 425 + pid1, where 425 is the PID cell's left edge under COL_GAP 7); the
         // drag-catcher receives moves anywhere in the window, but events outside the window
         // never reach the app - stay inside.
-        let h1_x2 = 457.0 + pid1 + 3.5;
+        let h1_x2 = 425.0 + pid1 + 3.5;
         win.simulate_mouse_down(point(px(h1_x2), px(HDR_Y)), MouseButton::Left);
         win.simulate_mouse_move(point(px(300.0), px(HDR_Y)));
         win.simulate_mouse_up(point(px(300.0), px(HDR_Y)), MouseButton::Left);
         assert_eq!(win.read(|v, _| v.col_w[1]), MIN_COL_W[1], "min clamp failed");
 
         // Name|PID boundary (h0): drag +50px right → Name grows (PID shifts, width kept).
-        // Name width didn't change, so h0 is still at 556.5.
+        // Name width didn't change, so h0 is still at 421.5.
         win.simulate_mouse_down(point(px(H0_X), px(HDR_Y)), MouseButton::Left);
         win.simulate_mouse_move(point(px(H0_X + 50.0), px(HDR_Y)));
         win.simulate_mouse_up(point(px(H0_X + 50.0), px(HDR_Y)), MouseButton::Left);
@@ -5753,10 +5763,10 @@ mod autofit_tests {
     use super::*;
 
     // 900×600 window geometry (see column_tests notes): boundary h0 — the strip that resizes
-    // Name (col 0) — is centered at x=453.5, header row y=60. (COL_GAP 7: Name cell ends at
-    // 232 + 218 = 450, strip [450, 457].)
+    // Name (col 0) — is centered at x=421.5, header row y=60. (COL_GAP 7: Name cell ends at
+    // 232 + 186 = 418, strip [418, 425].)
     const HDR_Y: f32 = 60.0;
-    const H0_X: f32 = 453.5;
+    const H0_X: f32 = 421.5;
 
     /// The fit math: widest content (indent + measured text + buffer), floored at MIN_COL_W.
     #[test]
@@ -5806,6 +5816,30 @@ mod autofit_tests {
         assert_eq!(name_w, expected, "indent must widen the auto-fit");
     }
 
+    /// Owner bug round (2026-12-12): the Net column must carry 4-digit up/down rates in the
+    /// rows (SECONDARY) AND the header aggregate (BODY — larger). A conservative 0.52em-per-char
+    /// fake (Segoe UI digits ~0.51em, arrows ~0.55em) pins the defaults.
+    #[test]
+    fn net_column_defaults_carry_four_digit_rates() {
+        let (_app, win) = open_view();
+        let worst = "↑9999 ↓9999 Mbps"; // 16 chars — the widest realistic render
+        // chars(), not bytes: the arrows are 3 UTF-8 bytes each.
+        let fake = |text: &str, size: f32| (text.chars().count() as f32) * size * 0.52;
+        let header_w = fake(worst, tokens::type_scale::BODY) + AUTOFIT_BUFFER;
+        let row_w = fake(worst, tokens::type_scale::SECONDARY) + AUTOFIT_BUFFER;
+        let w = win.read(|v, _| v.col_w);
+        assert!(
+            w[5] >= header_w,
+            "default Net width {} must fit the BODY-size header ({header_w:.1})",
+            w[5]
+        );
+        assert!(
+            MIN_COL_W[5] >= row_w,
+            "Net minimum {} must fit the row render ({row_w:.1})",
+            MIN_COL_W[5]
+        );
+    }
+
     /// Boundary double-click wiring: a `click_count: 2` mouse-down on the Name|PID boundary
     /// auto-fits the Name column. The headless text system is a noop, so we assert col_w becomes
     /// exactly what `auto_fit_width` yields with the window's measure (computed in-test through
@@ -5846,24 +5880,24 @@ mod refit_tests {
 
     const CHROME: f32 = LEFT_PAD + CARET_W + RIGHT_PAD + COL_GAP * 6.0;
     /// Numeric-column default widths (see the constructor; Disk carries the "MB/s" suffix at
-    /// 80px and Net the "↑ ↓ Mbps" pair at 96px).
-    const OTHERS: f32 = 64.0 + 64.0 + 80.0 + 80.0 + 96.0;
+    /// 80px and Net the 4-digit "↑ ↓ Mbps" pair at 128px — owner bug round 2026-12-12).
+    const OTHERS: f32 = 64.0 + 64.0 + 80.0 + 80.0 + 128.0;
 
     /// Mild shrink: Name absorbs the whole deficit; the numeric columns keep their widths.
     #[test]
     fn shrink_refits_name_to_fit_viewport() {
         let (_app, mut win) = open_view();
         let w = win.update(|v, _, _| {
-            v.refit_columns(620.0);
+            v.refit_columns(640.0);
             v.col_w
         });
-        assert_eq!(w[0], 620.0 - CHROME - OTHERS);
+        assert_eq!(w[0], 640.0 - CHROME - OTHERS);
         assert_eq!(
             &w[1..],
-            &[64.0, 64.0, 80.0, 80.0, 96.0],
+            &[64.0, 64.0, 80.0, 80.0, 128.0],
             "numeric columns keep their widths while Name has room"
         );
-        assert!(content_w(&w) <= 620.0 + 1e-3, "columns must fit the viewport");
+        assert!(content_w(&w) <= 640.0 + 1e-3, "columns must fit the viewport");
     }
 
     /// Extreme shrink: Name bottoms out at its minimum, then the numeric columns squeeze by
