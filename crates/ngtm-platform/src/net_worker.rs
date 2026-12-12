@@ -418,6 +418,17 @@ fn raw_count() -> &'static AtomicU64Alias {
     RAW_COUNT.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
 }
 
+/// Distinct event ids observed by the consumer (capped at 8), for the self-test status
+/// line: the first empirical sample of this Windows build's payload ids (R3).
+static SEEN_IDS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+
+fn seen_ids() -> std::sync::MutexGuard<'static, Vec<u16>> {
+    SEEN_IDS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Microsoft-Windows-Kernel-Network.
 const KERNEL_NETWORK: GUID = GUID {
     data1: 0x7DD42A49,
@@ -446,6 +457,12 @@ unsafe extern "system" fn record_callback(rec: *mut EVENT_RECORD) {
     // SAFETY: UserData points at `n` readable bytes for the callback's duration.
     let payload = unsafe { std::slice::from_raw_parts(r.UserData as *const u8, n) };
     let id = r.EventHeader.EventDescriptor.Id;
+    {
+        let mut ids = seen_ids();
+        if ids.len() < 8 && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
     if let Some((pid, sent, recv)) = net_event_delta(id, payload) {
         event_count().fetch_add(1, Ordering::Relaxed);
         let mut map = net_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -561,6 +578,37 @@ pub fn run_net_worker_child(outfile: &Path, parent_pid: u32, limit: Option<Durat
             }
         }
     });
+
+    // -- 3b. Self-test (R3): burst UDP through the provider WE just enabled - loopback
+    // pair (guaranteed send + recv events with our own pid) plus one external datagram.
+    // Zero records here means the provider is silent for this session at OS level; any
+    // records give the id map its first empirical sample. Fires ~1 s after every enable
+    // so the owner reads the verdict straight from the status bar.
+    {
+        if let Ok(rx) = std::net::UdpSocket::bind("127.0.0.1:0") {
+            if let Ok(local) = rx.local_addr() {
+                if let Ok(tx) = std::net::UdpSocket::bind("127.0.0.1:0") {
+                    let _ = tx.send_to(b"ngtm-selftest", local);
+                }
+                let _ = rx.set_read_timeout(Some(Duration::from_millis(400)));
+                let mut buf = [0u8; 64];
+                let _ = rx.recv_from(&mut buf);
+            }
+        }
+        if let Ok(tx) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            let _ = tx.send_to(b"ngtm-selftest", "8.8.8.8:53");
+        }
+        std::thread::sleep(Duration::from_millis(900));
+        let raw = raw_count().load(Ordering::Relaxed);
+        let ids = seen_ids();
+        let id_list: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+        let msg = if raw == 0 {
+            "NETERR net self-test: 0 events from own UDP burst - provider silent for this session (OS-level; a reboot may fix)".to_string()
+        } else {
+            format!("NETERR net self-test: {raw} events from own UDP burst, ids=[{}] - provider alive", id_list.join(","))
+        };
+        let _ = append_line(outfile, &msg);
+    }
 
     // -- 4. Stream cumulative counters to the output file ~1 Hz ----------------------------
     let mut last_write = Instant::now() - Duration::from_secs(1);
