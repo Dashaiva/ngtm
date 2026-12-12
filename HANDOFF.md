@@ -20,10 +20,11 @@
   ~1.1s like `performance_tab_samples_pdh_and_renders`).
 - New test `perf_mem_page_hw_statics_and_composition`. Suite **183/0**, commit **3bb31d3**,
   pid **11648** (WS 72.8 MB, responding).
-- **16d2 (owner 18:17):** the "box" was stat_block's own card (bg/border/R8). Now
-  `stat_block_tail(theme, rows, tail)` puts the hw column INSIDE that card as a third
-  zone (flex_grow 0.75) and the card itself spans the full page width = bar length.
-  Suite 183/0, commits 28633b7/6011c9a/57cd3a2, pid 4248.
+- **16d3 (owner 18:22):** (16d2 put the hw column INSIDE the full-width stat card,
+  flex_grow 0.75 third zone.) narrow-window overlap fixed — big-stat columns floored at
+  270px (col_min param on stat_block_tail), hw column 200px; card wrapped in the CPU-page
+  h-scroll strip (id perf-mem-stats-scroll, reuses stats_scroll handle) so extreme widths
+  scroll instead of squishing. Suite 183/0, commit d77f407, pid 19632.
 - **Next:** owner round-16d visual test.
 
 ## Previous state — round 15b (hover tooltip fix + per-core boxes)
