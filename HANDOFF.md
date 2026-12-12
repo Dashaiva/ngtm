@@ -1,6 +1,14 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 3 (owner asks: scroll, timeline, scaling, density)
+## Current state (2026-12-12) — Performance tab parity round 4 (owner asks: generic labels, resize, h-scroll, scale)
+
+- **Round 4 (this commit):** NIC sidebar labels generic (Ethernet/WiFi, numbered per kind),
+  GPU "GPU n" — hardware names on the detail line; boundary-drag resizable sidebar
+  (150–340px) riding the window-wide catcher; page column overflow_x_scroll (no more
+  spill-over the sidebar on short windows); sidebar sparks fixed-scale (0–100 percent
+  metrics, 0–total memory) so 6% is a blip.
+- **Round 3 (9601bd2):** scrollable sidebar; timeline dropdown 30s–24h driving PerfHist.cap;
+  running-max autoscale with caption for unknown-max metrics; dense two-column stats.
 
 - **Round 3 (this commit):** sidebar scrolls on short windows (clipped NIC/GPU rows were
   the "ethernet missing" report — data layer always had the Realtek; PDH instance list is
@@ -45,7 +53,7 @@
   per-core hist cap, adaptive Kbps/Mbps, char-based truncation); headless
   `performance_tab_samples_pdh_and_renders` drives the integrated path with live PDH;
   ignored `perf_data_dump` writes `.git/perf_data_dump.txt`.
-- **Delivered:** pid 6816 via schtasks "NGTM" (WS 72.3 MB, responding).
+- **Delivered:** pid 1016 via schtasks "NGTM" (WS 72.3 MB, responding).
 - **Next:** owner test of round 3; then memory-composition + disk media-type + GPU-engine
   chunks; then remaining-tabs parity per the inventory.
 

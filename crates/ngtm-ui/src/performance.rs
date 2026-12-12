@@ -16,7 +16,7 @@ use gpui::{
     canvas, div, point, prelude::*, px, rgb, Bounds, IntoElement, PathBuilder, Pixels, Window,
 };
 use ngtm_platform::perf_data::{PerfData, PerfSnapshot};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::tokens::{self, accents, Theme};
 
@@ -138,12 +138,25 @@ impl PerfHist {
     }
 }
 
-/// One sidebar row: selection, name line, detail line, and the mini-graph series.
+/// One sidebar row: selection, name line, detail line, mini-graph series + its y scale
+/// (Some = fixed 0..max; None = autoscale).
 pub struct SidebarItem {
     pub sel: PerfSel,
     pub label: String,
     pub detail: String,
     pub series: Vec<f64>,
+    pub y_max: Option<f64>,
+}
+
+/// Generic sidebar kind for a NIC (owner 2026-12-12: "Ethernet"/"WiFi" labels; the
+/// hardware name rides the detail line).
+fn net_kind(name: &str) -> &'static str {
+    let l = name.to_lowercase();
+    if l.contains("wi-fi") || l.contains("wifi") || l.contains("wireless") || l.contains("802.11") {
+        "WiFi"
+    } else {
+        "Ethernet"
+    }
 }
 
 fn mbps(bps: f64) -> f64 {
@@ -206,7 +219,13 @@ pub fn sidebar_items(
         }
         _ => (em.to_string(), Vec::new()),
     };
-    out.push(SidebarItem { sel: PerfSel::Cpu, label: "CPU".into(), detail: cpu_detail, series: cpu_series });
+    out.push(SidebarItem {
+        sel: PerfSel::Cpu,
+        label: "CPU".into(),
+        detail: cpu_detail,
+        series: cpu_series,
+        y_max: Some(100.0),
+    });
     // Memory
     let mem_detail = snap
         .map(|s| {
@@ -228,6 +247,11 @@ pub fn sidebar_items(
         label: "Memory".into(),
         detail: mem_detail,
         series: hist.mem_used.iter().copied().collect(),
+        y_max: if snap.map(|s| s.mem.total).unwrap_or(0) > 0 {
+            Some(snap.map(|s| s.mem.total).unwrap_or(0) as f64)
+        } else {
+            None
+        },
     });
     // Disks
     if let Some(data) = data {
@@ -248,12 +272,24 @@ pub fn sidebar_items(
                 label: format!("Disk {}{vol}", d.index),
                 detail,
                 series,
+                y_max: Some(100.0),
             });
         }
     }
-    // NICs (PDH instance order, names on the snapshot rows)
+    // NICs: generic kind labels (Ethernet/WiFi); the hardware name rides the detail line.
     if let Some(s) = snap {
+        let mut per_kind: HashMap<&str, usize> = HashMap::new();
+        for n in &s.net {
+            *per_kind.entry(net_kind(&n.name)).or_default() += 1;
+        }
         for (i, n) in s.net.iter().enumerate() {
+            let kind = net_kind(&n.name);
+            let label = if per_kind[kind] > 1 {
+                let nth = s.net.iter().take(i + 1).filter(|m| net_kind(&m.name) == kind).count();
+                format!("{kind} {nth}")
+            } else {
+                kind.to_string()
+            };
             let series = hist
                 .nets
                 .get(i)
@@ -261,9 +297,10 @@ pub fn sidebar_items(
                 .unwrap_or_default();
             out.push(SidebarItem {
                 sel: PerfSel::Net(i),
-                label: truncate(&n.name, 24),
-                detail: fmt_rate_pair(n.rx_bps, n.tx_bps),
+                label,
+                detail: format!("{} · {}", truncate(&n.name, 22), fmt_rate_pair(n.rx_bps, n.tx_bps)),
                 series,
+                y_max: None,
             });
         }
     }
@@ -278,9 +315,10 @@ pub fn sidebar_items(
                 .unwrap_or_default();
             out.push(SidebarItem {
                 sel: PerfSel::Gpu(i),
-                label: truncate(&g.name, 24),
-                detail: format!("{util:.0}%"),
+                label: format!("GPU {i}"),
+                detail: format!("{} · {util:.0}%", truncate(&g.name, 22)),
                 series,
+                y_max: Some(100.0),
             });
         }
     }
@@ -429,8 +467,9 @@ fn sparkline(series: Vec<SparkSeries>, y_max: Option<f64>, h: f32) -> impl IntoE
     .flex_shrink_0()
 }
 
-/// Fixed-size mini sparkline for sidebar thumbnails (autoscaled, line only).
-pub fn mini_spark(values: Vec<f64>, color: u32, w: f32, h: f32) -> impl IntoElement {
+/// Fixed-size mini sparkline for sidebar thumbnails; `y_max` Some = fixed scale (a 6%
+/// CPU reads as a blip, 100% pegs), None = autoscale.
+pub fn mini_spark(values: Vec<f64>, color: u32, y_max: Option<f64>, w: f32, h: f32) -> impl IntoElement {
     canvas(
         move |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
@@ -441,7 +480,7 @@ pub fn mini_spark(values: Vec<f64>, color: u32, w: f32, h: f32) -> impl IntoElem
             if bw <= 0.0 || bh <= 0.0 {
                 return;
             }
-            let pts = spark_points(&values, bw, bh, None);
+            let pts = spark_points(&values, bw, bh, y_max);
             if pts.is_empty() {
                 return;
             }

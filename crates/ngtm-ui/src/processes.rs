@@ -139,6 +139,10 @@ pub struct ProcessesView {
     perf_menu_open: bool,
     /// Perf sidebar vertical scroll handle (rows clipped out of view on short windows).
     perf_sidebar_scroll: ScrollHandle,
+    /// Perf sidebar width (boundary-drag resizable, owner 2026-12-12 round 4).
+    perf_sidebar_w: f32,
+    /// Active perf-sidebar boundary drag: (grab x, width at grab).
+    perf_sidebar_drag: Option<(f32, f32)>,
     pub(crate) startup_scroll: ScrollHandle,
     pub(crate) services_scroll: ScrollHandle,
     pub(crate) details_scroll: ScrollHandle,
@@ -863,6 +867,8 @@ impl ProcessesView {
             perf_window: performance::DEFAULT_WINDOW,
             perf_menu_open: false,
             perf_sidebar_scroll: ScrollHandle::new(),
+            perf_sidebar_w: 190.0,
+            perf_sidebar_drag: None,
             startup_scroll: ScrollHandle::new(),
             services_scroll: ScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
@@ -3808,6 +3814,7 @@ impl Render for ProcessesView {
                     .child(performance::mini_spark(
                         item.series,
                         if active { theme.accent } else { theme.text_tertiary },
+                        item.y_max,
                         44.0,
                         22.0,
                     ))
@@ -3840,7 +3847,7 @@ impl Render for ProcessesView {
             // Scrollable sidebar (owner 2026-12-12: on short windows the NIC/GPU rows
             // clipped out of view — the "ethernet adapter is missing" report).
             let sidebar = div()
-                .w(px(190.))
+                .w(px(self.perf_sidebar_w))
                 .flex_shrink_0()
                 .flex()
                 .child(
@@ -3853,6 +3860,20 @@ impl Render for ProcessesView {
                         .child(sidebar_rows),
                 )
                 .child(self.scrollbar_for(theme, "PerformanceSidebar", cx));
+            // Boundary strip: drag to resize the hardware sidebar (owner round 4 — the
+            // page column shifts over as it resizes; the catcher keeps events window-wide).
+            let boundary = div()
+                .id("perf-sidebar-boundary")
+                .w(px(4.))
+                .flex_shrink_0()
+                .cursor_col_resize()
+                .bg(rgb(theme.line))
+                .on_mouse_down(MouseButton::Left, cx.listener(
+                    move |this, event: &MouseDownEvent, _, cx| {
+                        this.perf_sidebar_drag = Some((event.position.x.as_f32(), this.perf_sidebar_w));
+                        cx.notify();
+                    },
+                ));
             // CPU page: Total <-> Logical-processors toggle chips (TM parity).
             let chips = if self.perf_sel == performance::PerfSel::Cpu {
                 let total_active = self.cpu_view == performance::CpuView::Total;
@@ -3886,6 +3907,7 @@ impl Render for ProcessesView {
                     .min_h(px(0.))
                     .flex()
                     .child(sidebar)
+                    .child(boundary)
                     .child(
                         div()
                             .id("perf-scroll")
@@ -3893,6 +3915,7 @@ impl Render for ProcessesView {
                             .min_h(px(0.))
                             .min_w(px(0.))
                             .overflow_y_scroll()
+                            .overflow_x_scroll()
                             .track_scroll(&self.perf_scroll)
                             .p(px(tokens::spacing::S16))
                             // flex_col + shrink_0 child: the proven Processes-list pattern -
@@ -4527,13 +4550,20 @@ impl Render for ProcessesView {
         // paint-phase-only and the root render runs in prepaint — so the overlay carries the
         // drag listeners instead; its hitbox is hovered everywhere, so listeners fire
         // window-wide.)
-        if self.col_drag.is_some() || self.thumb_drag.is_some() || self.h_thumb_drag.is_some() {
+        if self.col_drag.is_some() || self.thumb_drag.is_some() || self.h_thumb_drag.is_some()
+            || self.perf_sidebar_drag.is_some()
+        {
             let catcher = div()
                 .absolute()
                 .top(px(0.0))
                 .left(px(0.0))
                 .size_full()
                 .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    if let Some((grab_x, start_w)) = this.perf_sidebar_drag {
+                        this.perf_sidebar_w =
+                            (start_w + (event.position.x.as_f32() - grab_x)).clamp(150.0, 340.0);
+                        cx.notify();
+                    }
                     if let Some(drag) = this.col_drag {
                         // Uniform: every strip resizes the column to its left; columns right
                         // of it shift over (they're pulled along with the boundary). Applied
@@ -4645,6 +4675,7 @@ impl Render for ProcessesView {
                     this.col_drag = None;
                     this.thumb_drag = None;
                     this.h_thumb_drag = None;
+                    this.perf_sidebar_drag = None;
                     cx.notify();
                 }));
             root = root.child(catcher);
