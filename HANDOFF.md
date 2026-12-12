@@ -1,6 +1,17 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — round 15 (hover tooltips + per-core grid fix)
+## Current state (2026-12-12) — round 15b (hover tooltip fix + per-core boxes)
+
+- **Round 15b (owner 17:14 UTC):** (1) Tooltip bug root cause: the on_mouse_move
+  hover block was on the drag-catcher overlay, which only renders *during a drag* —
+  no listener on hover. Moved to an always-present listener on the page-content
+  wrapper div (Normal hitbox behavior => clicks pass through); extracted
+  `update_perf_hover`. Verified headlessly via simulate_mouse_move over cpu-total
+  (new regression test `perf_hover_readout_on_graph`). (2) Per-core graphs now in
+  card-style boxes (theme.card bg + R8 + border + padding, mirrors sidebar cards).
+  Suite 182/0, commit 6516f4f, pid 16576.
+
+## Previous state — round 15 (hover tooltips + per-core grid fix)
 
 - **Round 15 (owner 17:03 UTC):** (1) hover tooltip + circle marker on ALL large
   graphs: painters write geometry to `perf_graph_geoms` registry each frame; root
