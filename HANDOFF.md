@@ -1,6 +1,11 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 9 (overlap fix + spark autoscale)
+## Current state (2026-12-12) — Performance tab parity round 10 (overlap fix + spark autoscale)
+
+- **Round 10:** boundary strip moved INSIDE the sidebar (cards | boundary | scrollbar | page;
+  owner: resize handle left of the scrollbar). Default sidebar width 220 -> 200 (fits generic
+  names; drag boundary wider for hardware-name detail). 181/0, pid 16536.
+
 
 - **Round 9 (587918b):** sidebar-over-page overlap FIXED — the sidebar scroll div's
   min-width:auto floored it at the row min-content (~309px in a 220px sidebar), so long
