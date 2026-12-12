@@ -611,6 +611,7 @@ pub struct PerfData {
     pub disks: Vec<DiskInfo>,
     pub nets: Vec<NetInfo>,
     pub gpus: Vec<GpuInfo>,
+    pub mem_hw: MemHardware,
     q: PDH_HQUERY,
     ctrs: HashMap<Key, PDH_HCOUNTER>,
     cap_cache: HashMap<char, u64>,
@@ -619,12 +620,84 @@ pub struct PerfData {
     first_sample: bool,
 }
 
+/// Static memory-hardware facts (installed size, speed, slots, form factor),
+/// sourced from WMI once at startup. Any failed query degrades to zeros /
+/// "Unknown" — never a panic (R6/R7 rule).
+pub struct MemHardware {
+    pub installed_bytes: u64,
+    pub speed_mts: u32,
+    pub slots_used: u32,
+    pub slots_total: u32,
+    pub form_factor: String,
+}
+
+fn wmi_num(row: &HashMap<String, wmi::Variant>, key: &str) -> u64 {
+    match row.get(key) {
+        Some(wmi::Variant::UI8(v)) => *v,
+        Some(wmi::Variant::UI4(v)) => *v as u64,
+        Some(wmi::Variant::UI2(v)) => *v as u64,
+        Some(wmi::Variant::UI1(v)) => *v as u64,
+        _ => 0,
+    }
+}
+
+/// Win32_PhysicalMemory (per-stick) + Win32_PhysicalMemoryArray (total slots).
+fn mem_hw_static() -> MemHardware {
+    let mut hw = MemHardware {
+        installed_bytes: 0,
+        speed_mts: 0,
+        slots_used: 0,
+        slots_total: 0,
+        form_factor: "Unknown".into(),
+    };
+    let Ok(con) = wmi::WMIConnection::new() else {
+        return hw;
+    };
+    let Ok(sticks): Result<Vec<HashMap<String, wmi::Variant>>, _> =
+        con.raw_query("SELECT Speed, FormFactor, Capacity FROM Win32_PhysicalMemory")
+    else {
+        return hw;
+    };
+    for s in &sticks {
+        hw.slots_used += 1;
+        hw.installed_bytes += wmi_num(s, "Capacity");
+        let spd = wmi_num(s, "Speed") as u32;
+        if spd > hw.speed_mts {
+            hw.speed_mts = spd;
+        }
+    }
+    if let Some(first) = sticks.first() {
+        hw.form_factor = match wmi_num(first, "FormFactor") {
+            6 => "SODIMM",
+            8 => "DIMM",
+            _ => "Unknown",
+        }
+        .into();
+    }
+    let Ok(arr): Result<Vec<HashMap<String, wmi::Variant>>, _> =
+        con.raw_query("SELECT MemoryDevices FROM Win32_PhysicalMemoryArray")
+    else {
+        return hw;
+    };
+    for a in &arr {
+        let n = wmi_num(a, "MemoryDevices") as u32;
+        if n > hw.slots_total {
+            hw.slots_total = n;
+        }
+    }
+    if hw.slots_total == 0 {
+        hw.slots_total = hw.slots_used;
+    }
+    hw
+}
+
 impl PerfData {
     pub fn new() -> PerfData {
         let cpu = cpu_info();
         let disks = disks_static();
         let nets = nets_static();
         let gpus = gpus_static();
+        let mem_hw = mem_hw_static();
         let mut q: PDH_HQUERY = unsafe { mem::zeroed() };
         let mut ctrs = HashMap::new();
         // SAFETY: query handle from PdhOpenQueryW; counter handles stored alongside it.
@@ -640,7 +713,7 @@ impl PerfData {
                 }
             }
         }
-        PerfData { cpu, disks, nets, gpus, q, ctrs, cap_cache: HashMap::new(), handles_total: 0, last_handles: None, first_sample: true }
+        PerfData { cpu, disks, nets, gpus, mem_hw, q, ctrs, cap_cache: HashMap::new(), handles_total: 0, last_handles: None, first_sample: true }
     }
 
     /// One live tick. `procs`/`threads` are the frame's totals (no extra enumeration).

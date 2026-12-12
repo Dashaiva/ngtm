@@ -865,25 +865,129 @@ pub fn page(
                     ("Cached", fmt_bytes(s.mem.cache)),
                     ("Paged pool", fmt_bytes(s.mem.paged_pool)),
                     ("Non-paged pool", fmt_bytes(s.mem.nonpaged_pool)),
-                    ("Total", fmt_bytes(s.mem.total)),
                 ],
                 None => vec![],
             };
             let mem_scale =
                 if hist.mem_total > 0 { fmt_bytes(hist.mem_total) } else { String::new() };
+            // Installed size comes from the WMI statics; it sits in the header across
+            // from the title while the caption row keeps the visible total on the right.
+            let hw = data.map(|d| &d.mem_hw);
+            let header_dev = match hw.map(|h| h.installed_bytes) {
+                Some(b) if b > 0 => fmt_bytes(b),
+                _ => String::new(),
+            };
+            // Composition bar: graph width, chunky height, in-use vs available split
+            // with proportional flex-grow weights and distinct colours.
+            let comp_bar = match snap {
+                Some(s) if s.mem.total > 0 => {
+                    let used = s.mem.total.saturating_sub(s.mem.avail);
+                    let (wu, wa) = (used as f32, s.mem.avail as f32);
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(tokens::spacing::S4))
+                        .child(
+                            div()
+                                .text_size(px(tokens::type_scale::CAPTION))
+                                .text_color(rgb(theme.text_tertiary))
+                                .child("Memory composition"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(56.))
+                                .flex()
+                                .rounded(px(tokens::radii::R8))
+                                .border_1()
+                                .border_color(rgb(theme.line_strong))
+                                .overflow_hidden()
+                                .child(div().flex_grow(wu).min_w(px(0.)).bg(rgb(accents::BLUE)))
+                                .child(div().flex_grow(wa).min_w(px(0.)).bg(rgb(theme.wash)))
+                        )
+                }
+                _ => div(),
+            };
             let mut el = div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .gap(px(tokens::spacing::S8))
-                .child(header(theme, "Memory", ""))
-                .child(caption_row(theme, "Usage in use", &mem_scale))
+                .child(header(theme, "Memory", &header_dev))
+                .child(caption_row(theme, "Memory usage", &mem_scale))
                 .child({
                     let (geom, hi) = slot_for(geoms, hover, "mem");
                     sparkline(series, y_max, GRAPH_H, geom, hi)
-                });
+                })
+                .child(comp_bar);
             if !rows.is_empty() {
-                el = el.child(stat_block(theme, rows));
+                let mut stats = div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(tokens::spacing::S16))
+                    .child(div().flex_1().min_w(px(0.)).child(stat_block(theme, rows)));
+                if let Some(h) = hw {
+                    let reserved =
+                        snap.map(|s| h.installed_bytes.saturating_sub(s.mem.total)).unwrap_or(0);
+                    let hw_rows: Vec<(&str, String)> = vec![
+                        (
+                            "Speed:",
+                            if h.speed_mts > 0 {
+                                format!("{} MT/s", h.speed_mts)
+                            } else {
+                                em.clone()
+                            },
+                        ),
+                        (
+                            "Slots used:",
+                            if h.slots_used > 0 {
+                                format!("{} of {}", h.slots_used, h.slots_total)
+                            } else {
+                                em.clone()
+                            },
+                        ),
+                        (
+                            "Form factor:",
+                            if h.form_factor == "Unknown" {
+                                em.clone()
+                            } else {
+                                h.form_factor.clone()
+                            },
+                        ),
+                        (
+                            "Hardware reserved:",
+                            if reserved > 0 { fmt_bytes(reserved) } else { em.clone() },
+                        ),
+                    ];
+                    stats = stats.child(
+                        div()
+                            .w(px(200.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(tokens::spacing::S8))
+                            .flex_shrink_0()
+                            .children(hw_rows.iter().map(|(l, v)| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(tokens::type_scale::CAPTION))
+                                            .text_color(rgb(theme.text_tertiary))
+                                            .child(l.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(tokens::type_scale::CAPTION))
+                                            .text_color(rgb(theme.text_secondary))
+                                            .child(v.clone()),
+                                    )
+                            })),
+                    );
+                }
+                el = el.child(stats);
             }
             el
         }

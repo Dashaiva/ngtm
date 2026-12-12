@@ -8,3 +8,4 @@ publish = false
 [dependencies]
 ngtm-core = { workspace = true }
 windows-sys = { workspace = true }
+wmi = "0.18.4"

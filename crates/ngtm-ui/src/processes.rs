@@ -7215,6 +7215,53 @@ mod performance_tests {
     /// drives the tooltip + circle marker). The hover listener lives on the page-content
     /// wrapper (always present), NOT the drag catcher (drag-only) — this test would have
     /// caught the round-15 "tooltip never shows" bug.
+    /// round 16 regression: the memory page resolves WMI hardware statics
+    /// (installed / speed / slots / form factor) and the Mem arm renders with the
+    /// composition bar without panicking.
+    #[test]
+    fn perf_mem_page_hw_statics_and_composition() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Performance".to_string();
+            v.perf_sel = performance::PerfSel::Mem;
+            for k in 0..60 {
+                v.perf_hist.mem_used.push_back(1.0e9 + k as f64 * 1.0e6);
+            }
+            v.perf_hist.mem_total = 8.0e9 as u64;
+            cx.notify();
+        });
+        // perf_data is lazily constructed inside apply_frame while the tab is active.
+        for _ in 0..2 {
+            win.update(|v, _, cx| {
+                v.apply_frame(synthetic_frame(vec![sproc(999_102, 4, "perf-drive.exe", false)]));
+                cx.notify();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        win.draw();
+        let hw = win
+            .read(|v, _| {
+                v.perf_data.as_ref().map(|d| {
+                    (
+                        d.mem_hw.installed_bytes,
+                        d.mem_hw.speed_mts,
+                        d.mem_hw.slots_used,
+                        d.mem_hw.slots_total,
+                        d.mem_hw.form_factor.clone(),
+                    )
+                })
+            })
+            .expect("no perf data");
+        let (installed, speed, used, total_slots, ff) = hw;
+        assert!(installed > 0, "installed memory not resolved");
+        assert!(speed > 0, "memory speed not resolved");
+        assert!(used >= 1 && total_slots >= used, "slot counts inconsistent");
+        assert!(
+            ff == "DIMM" || ff == "SODIMM" || ff == "Unknown",
+            "bad form factor {ff}"
+        );
+    }
+
     #[test]
     fn perf_hover_readout_on_graph() {
         let (_app, mut win) = open_view();
