@@ -69,6 +69,7 @@ enum Key {
     DiskActive,
     DiskRead,
     DiskWrite,
+    DiskResp,
     NetRx,
     NetTx,
     GpuDed,
@@ -89,6 +90,7 @@ const COUNTERS: &[(Key, &str)] = &[
     (Key::DiskActive, "\\PhysicalDisk(*)\\% Disk Time"),
     (Key::DiskRead, "\\PhysicalDisk(*)\\Disk Read Bytes/sec"),
     (Key::DiskWrite, "\\PhysicalDisk(*)\\Disk Write Bytes/sec"),
+    (Key::DiskResp, "\\PhysicalDisk(*)\\Avg. Disk sec/Transfer"),
     (Key::NetRx, "\\Network Interface(*)\\Bytes Received/sec"),
     (Key::NetTx, "\\Network Interface(*)\\Bytes Sent/sec"),
     (Key::GpuDed, "\\GPU Adapter Memory(*)\\Dedicated Usage"),
@@ -133,6 +135,14 @@ pub struct DiskInfo {
     pub model: String,
     /// Bus label: "NVMe", "SATA", or "Bus <n>" for anything else (honest, not guessed).
     pub bus: String,
+    /// Sum of the disk's formatted volume sizes (0 = unknown / query failed).
+    pub formatted_bytes: u64,
+    /// Disk hosts the system (boot) volume.
+    pub is_system: bool,
+    /// Disk hosts a page file.
+    pub has_pagefile: bool,
+    /// "HDD" / "SSD"; empty when the storage provider reports unspecified.
+    pub media: String,
 }
 
 /// One network adapter: PDH instance name (= `MIB_IF_ROW2.Description`) + link speed.
@@ -405,14 +415,172 @@ fn disks_static() -> Vec<DiskInfo> {
                     index: n,
                     model: if model.is_empty() { format!("Disk {n}") } else { model },
                     bus,
+                    formatted_bytes: 0,
+                    is_system: false,
+                    has_pagefile: false,
+                    media: String::new(),
                 });
             } else {
-                out.push(DiskInfo { index: n, model: format!("Disk {n}"), bus: "unknown".into() });
+                out.push(DiskInfo {
+                index: n,
+                model: format!("Disk {n}"),
+                bus: "unknown".into(),
+                formatted_bytes: 0,
+                is_system: false,
+                has_pagefile: false,
+                media: String::new(),
+            });
             }
             CloseHandle(h);
         }
     }
     out
+}
+
+fn wmi_str(row: &HashMap<String, wmi::Variant>, key: &str) -> String {
+    match row.get(key) {
+        Some(wmi::Variant::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Drive letter from "F:\pagefile.sys" / "\\??\F:\pagefile.sys" / "C:\Windows".
+fn drive_letter_of(path: &str) -> Option<char> {
+    let head = path.split(':').next()?;
+    let c = head.chars().last()?;
+    if c.is_alphabetic() {
+        Some(c.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Disk index from an association path like `...Win32_DiskDrive.DeviceID="\\\\.\\PHYSICALDRIVE0"`.
+fn parse_physicaldrive_idx(path: &str) -> Option<usize> {
+    let i = path.find("PHYSICALDRIVE")? + "PHYSICALDRIVE".len();
+    let nums: String = path[i..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    if nums.is_empty() {
+        None
+    } else {
+        nums.parse().ok()
+    }
+}
+
+/// Volume letter from "E:" or `...Win32_LogicalDisk.DeviceID="E:"`.
+fn parse_logicaldisk_letter(s: &str) -> Option<char> {
+    let tail = match s.rfind("DeviceID=\"") {
+        Some(i) => &s[i + "DeviceID=\"".len()..],
+        None => s,
+    };
+    let mut it = tail.chars();
+    let c = it.next()?;
+    if !c.is_alphabetic() || it.next() != Some(':') {
+        return None;
+    }
+    Some(c.to_ascii_lowercase())
+}
+
+/// WMI one-shot enrichment for [`DiskInfo`]: formatted size (sum of the disk's
+/// volume sizes), system-disk / page-file flags (drive -> partition -> volume
+/// association chain), and media type (HDD/SSD) from the Storage namespace.
+/// Any failed query degrades to defaults — never a panic (R6/R7).
+fn disk_extras(mut disks: Vec<DiskInfo>) -> Vec<DiskInfo> {
+    let mut sys_letter: Option<char> = None;
+    let mut pf_letters: Vec<char> = Vec::new();
+    let mut disk_parts: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut part_vols: HashMap<String, Vec<char>> = HashMap::new();
+    let mut vol_sizes: HashMap<char, u64> = HashMap::new();
+
+    if let Ok(con) = wmi::WMIConnection::new() {
+        if let Ok(rows) =
+            con.raw_query::<HashMap<String, wmi::Variant>>("SELECT SystemDirectory FROM Win32_OperatingSystem")
+        {
+            sys_letter = rows
+                .first()
+                .and_then(|r| drive_letter_of(&wmi_str(r, "SystemDirectory")));
+        }
+        let mut pf =
+            con.raw_query("SELECT Name FROM Win32_PageFileUsage");
+        if pf.as_ref().map(|v| v.is_empty()).unwrap_or(true) {
+            pf = con.raw_query("SELECT Name FROM Win32_PageFileSetting");
+        }
+        if let Ok(rows) = pf {
+            for r in &rows {
+                if let Some(c) = drive_letter_of(&wmi_str(r, "Name")) {
+                    pf_letters.push(c);
+                }
+            }
+        }
+        if let Ok(rows) =
+            con.raw_query::<HashMap<String, wmi::Variant>>("SELECT Antecedent, Dependent FROM Win32_DiskDriveToDiskPartition")
+        {
+            for r in &rows {
+                if let Some(idx) = parse_physicaldrive_idx(&wmi_str(r, "Antecedent")) {
+                    disk_parts.entry(idx).or_default().push(wmi_str(r, "Dependent"));
+                }
+            }
+        }
+        if let Ok(rows) =
+            con.raw_query::<HashMap<String, wmi::Variant>>("SELECT Antecedent, Dependent FROM Win32_LogicalDiskToPartition")
+        {
+            for r in &rows {
+                if let Some(letter) = parse_logicaldisk_letter(&wmi_str(r, "Dependent")) {
+                    part_vols.entry(wmi_str(r, "Antecedent")).or_default().push(letter);
+                }
+            }
+        }
+        if let Ok(rows) =
+            con.raw_query::<HashMap<String, wmi::Variant>>("SELECT DeviceID, Size FROM Win32_LogicalDisk")
+        {
+            for r in &rows {
+                if let Some(letter) = parse_logicaldisk_letter(&wmi_str(r, "DeviceID")) {
+                    vol_sizes.insert(letter, wmi_num(r, "Size"));
+                }
+            }
+        }
+    }
+
+    for d in &mut disks {
+        let mut letters: Vec<char> = Vec::new();
+        let mut formatted = 0u64;
+        if let Some(parts) = disk_parts.get(&d.index) {
+            for part in parts {
+                if let Some(vs) = part_vols.get(part.as_str()) {
+                    for &l in vs {
+                        if !letters.contains(&l) {
+                            letters.push(l);
+                        }
+                        formatted =
+                            formatted.saturating_add(vol_sizes.get(&l).copied().unwrap_or(0));
+                    }
+                }
+            }
+        }
+        d.formatted_bytes = formatted;
+        d.is_system = sys_letter.map(|s| letters.contains(&s)).unwrap_or(false);
+        d.has_pagefile = pf_letters.iter().any(|l| letters.contains(l));
+    }
+
+    if let Ok(st) =
+        wmi::WMIConnection::with_namespace_path("ROOT\\Microsoft\\Windows\\Storage")
+    {
+        if let Ok(rows) =
+            st.raw_query::<HashMap<String, wmi::Variant>>("SELECT DeviceId, MediaType FROM MSFT_PhysicalDisk")
+        {
+            for r in &rows {
+                if let Ok(idx) = wmi_str(r, "DeviceId").parse::<usize>() {
+                    if let Some(d) = disks.iter_mut().find(|x| x.index == idx) {
+                        d.media = match wmi_num(r, "MediaType") {
+                            3 => "HDD".into(),
+                            4 => "SSD".into(),
+                            _ => String::new(),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    disks
 }
 
 fn nets_static() -> Vec<NetInfo> {
@@ -484,6 +652,8 @@ pub struct DiskLive {
     pub active_pct: f64,
     pub read_bps: f64,
     pub write_bps: f64,
+    /// Avg. Disk sec/Transfer x 1000 (TM "Average response time").
+    pub resp_ms: f64,
     pub volume: Option<char>,
     pub capacity_bytes: u64,
 }
@@ -694,7 +864,7 @@ fn mem_hw_static() -> MemHardware {
 impl PerfData {
     pub fn new() -> PerfData {
         let cpu = cpu_info();
-        let disks = disks_static();
+        let disks = disk_extras(disks_static());
         let nets = nets_static();
         let gpus = gpus_static();
         let mem_hw = mem_hw_static();
@@ -743,6 +913,7 @@ impl PerfData {
         let active = read_ctr(&self.ctrs, Key::DiskActive);
         let read = read_ctr(&self.ctrs, Key::DiskRead);
         let write = read_ctr(&self.ctrs, Key::DiskWrite);
+        let resp = read_ctr(&self.ctrs, Key::DiskResp);
         let rx = read_ctr(&self.ctrs, Key::NetRx);
         let tx = read_ctr(&self.ctrs, Key::NetTx);
         let ded = read_ctr(&self.ctrs, Key::GpuDed);
@@ -825,6 +996,14 @@ impl PerfData {
                     disk.push(DiskLive::default());
                 }
                 disk[idx].write_bps = *v;
+            }
+        }
+        for (name, v) in &resp {
+            if let Some((idx, _)) = parse_disk_instance_clean(name) {
+                while disk.len() <= idx {
+                    disk.push(DiskLive::default());
+                }
+                disk[idx].resp_ms = *v * 1000.0;
             }
         }
 
@@ -935,6 +1114,22 @@ mod tests {
     }
 
     #[test]
+    fn disk_extras_parsing() {
+        assert_eq!(
+            parse_physicaldrive_idx(r#"Win32_DiskDrive.DeviceID=PHYSICALDRIVE12 x"#),
+            Some(12)
+        );
+        assert_eq!(parse_physicaldrive_idx("nope"), None);
+        assert_eq!(parse_logicaldisk_letter(r#"x DeviceID="c: trailing"#), Some('c'));
+        assert_eq!(parse_logicaldisk_letter("E:"), Some('e'));
+        assert_eq!(parse_logicaldisk_letter("garbage"), None);
+        assert_eq!(drive_letter_of("F:\\pagefile.sys"), Some('f'));
+        assert_eq!(drive_letter_of("\\??\\F:\\pagefile.sys"), Some('f'));
+        assert_eq!(drive_letter_of("C:\\Windows"), Some('c'));
+        assert_eq!(drive_letter_of("123"), None);
+    }
+
+    #[test]
     fn disk_instance_parse() {
         assert_eq!(parse_disk_instance_clean("3 C:"), Some((3, Some('C'))));
         assert_eq!(parse_disk_instance_clean("0 D:"), Some((0, Some('D'))));
@@ -952,9 +1147,13 @@ mod tests {
         // GLPIEx cache records; only sanity-check the shape here.
         assert!(!cpu.caches.is_empty(), "no cache records decoded");
         assert!(cpu.caches.windows(2).all(|w| w[0].level < w[1].level), "cache levels unordered");
-        let disks = disks_static();
+        let disks = disk_extras(disks_static());
         assert!(!disks.is_empty(), "no physical disks probed");
         assert!(disks.iter().all(|d| !d.model.is_empty()), "empty disk model");
+        assert!(disks.iter().any(|d| d.formatted_bytes > 0), "no formatted sizes resolved");
+        assert!(disks.iter().any(|d| d.is_system), "system disk not resolved");
+        assert!(disks.iter().any(|d| d.has_pagefile), "page-file disk not resolved");
+        assert!(disks.iter().any(|d| d.media == "HDD" || d.media == "SSD"), "no media types resolved");
         let nets = nets_static();
         assert!(!nets.is_empty(), "no interfaces from GetIfTable2");
         assert!(nets.iter().all(|n| !n.name.is_empty()), "empty interface name");

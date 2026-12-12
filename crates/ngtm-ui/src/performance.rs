@@ -1052,22 +1052,55 @@ pub fn page(
                     .max(write.iter().fold(0.0f64, |a, b| a.max(*b)));
                 if mx > 0.0 { format!("{mx:.1} MiB/s") } else { String::new() }
             };
+            // owner round 18: TM-parity rows packed left (Active time / Read speed |
+            // Average response time / Write speed) + kv column right of Active time
+            // (Capacity / Formatted / System disk / Page file / Type).
             let rows = match (info, live) {
-                (Some(info), Some(l)) => vec![
-                    ("Type", info.bus.clone()),
-                    (
-                        "Capacity",
-                        if l.capacity_bytes > 0 { fmt_bytes(l.capacity_bytes) } else { em.clone() },
-                    ),
-                    (
-                        "Volume",
-                        l.volume.map(|c| c.to_string()).unwrap_or_else(|| em.clone()),
-                    ),
+                (Some(_), Some(l)) => vec![
                     ("Active time", format!("{:.0}%", l.active_pct)),
-                    ("Read", fmt_rate_mibs(l.read_bps)),
-                    ("Write", fmt_rate_mibs(l.write_bps)),
+                    ("Read speed", fmt_rate_mibs(l.read_bps)),
+                    ("Average response time", format!("{:.0} ms", l.resp_ms)),
+                    ("Write speed", fmt_rate_mibs(l.write_bps)),
                 ],
                 _ => vec![],
+            };
+            let tail = match (info, live) {
+                (Some(i), Some(l)) => {
+                    let type_label = if i.media.is_empty() {
+                        i.bus.clone()
+                    } else {
+                        format!("{} ({})", i.media, i.bus)
+                    };
+                    let kv: Vec<(&str, String)> = vec![
+                        (
+                            "Capacity:",
+                            if l.capacity_bytes > 0 { fmt_bytes(l.capacity_bytes) } else { em.clone() },
+                        ),
+                        (
+                            "Formatted:",
+                            if i.formatted_bytes > 0 { fmt_bytes(i.formatted_bytes) } else { em.clone() },
+                        ),
+                        ("System disk:", if i.is_system { "Yes".into() } else { "No".into() }),
+                        ("Page file:", if i.has_pagefile { "Yes".into() } else { "No".into() }),
+                        ("Type:", type_label),
+                    ];
+                    Some(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(tokens::spacing::S8))
+                            .children(kv.iter().map(|(kl, v)| {
+                                div()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .text_size(px(tokens::type_scale::SECONDARY))
+                                    .child(div().text_color(rgb(theme.text_secondary)).child(kl.to_string()))
+                                    .child(div().text_color(rgb(theme.text)).child(v.clone()))
+                            })),
+                    )
+                }
+                _ => None,
             };
             let mut el = div()
                 .w_full()
@@ -1101,7 +1134,7 @@ pub fn page(
                     )
                 });
             if !rows.is_empty() {
-                el = el.child(stat_block(theme, rows));
+                el = el.child(stat_block_tail(theme, rows, tail, None, None, 0.0));
             }
             el
         }
@@ -1306,6 +1339,7 @@ mod tests {
                 active_pct: 12.0,
                 read_bps: 1024.0,
                 write_bps: 2048.0,
+                resp_ms: 3.0,
                 volume: Some('C'),
                 capacity_bytes: 500 * 1024 * 1024 * 1024,
             }],
