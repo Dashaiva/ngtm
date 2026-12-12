@@ -3837,6 +3837,9 @@ impl Render for ProcessesView {
                         div()
                             .flex_1()
                             .min_w(px(0.))
+                            // Clip: at narrow sidebar widths the label/detail would
+                            // otherwise paint past the card edge (owner round 9).
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap(px(1.))
@@ -3871,6 +3874,10 @@ impl Render for ProcessesView {
                         .id("perf-sidebar")
                         .flex_1()
                         .min_h(px(0.))
+                        // min_w(0): the row content's min-content must NOT floor the
+                        // scroll box — otherwise long NIC names widen it past the fixed
+                        // sidebar and cards paint over the page column (owner round 9).
+                        .min_w(px(0.))
                         .overflow_y_scroll()
                         .track_scroll(&self.perf_sidebar_scroll)
                         .child(sidebar_rows),
@@ -7046,6 +7053,31 @@ mod performance_tests {
         // Smoke only: the stat row owns its horizontal scroll box (nested overflow is
         // not reported to the column handle by taffy), so extents here stay 0 by design.
         let _ = win.read(|v, _| (v.perf_sel, v.perf_snap.is_some()));
+    }
+
+    /// Regression (owner round-9 overlap report): the sidebar scroll box must never be
+    /// wider than the sidebar, and the page column must start at/after its right edge.
+    /// Long NIC names used to floor it at min-content (~309px) and paint cards over the
+    /// page column.
+    #[test]
+    fn perf_sidebar_no_page_overlap() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Performance".to_string();
+            v.apply_frame(synthetic_frame(vec![sproc(999_101, 4, "perf-drive.exe", false)]));
+            cx.notify();
+        });
+        win.draw();
+        win.update(|v, _, _| {
+            let sb = v.perf_sidebar_scroll.bounds();
+            let pg = v.perf_scroll.bounds();
+            let sb_w = sb.size.width.as_f32();
+            let sb_r = sb.origin.x.as_f32() + sb_w;
+            assert!(sb_w <= v.perf_sidebar_w,
+                "sidebar scroll box {sb_w:.1} > sidebar width {:.0}", v.perf_sidebar_w);
+            assert!(pg.origin.x.as_f32() >= sb_r - 0.5,
+                "page column x {:.1} overlaps sidebar right edge {sb_r:.1}", pg.origin.x.as_f32());
+        });
     }
 
     /// Timeline dropdown + scrollable sidebar render (owner 2026-12-12 round-3 asks):

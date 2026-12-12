@@ -224,7 +224,9 @@ pub fn sidebar_items(
         label: "CPU".into(),
         detail: cpu_detail,
         series: cpu_series,
-        y_max: Some(100.0),
+        // Autoscaled (owner round 9): at low % a fixed 0-100 axis leaves a large
+        // dead gap above the line; autoscale fills the spark box like TM thumbnails.
+        y_max: None,
     });
     // Memory
     let mem_detail = snap
@@ -272,7 +274,7 @@ pub fn sidebar_items(
                 label: format!("Disk {}{vol}", d.index),
                 detail,
                 series,
-                y_max: Some(100.0),
+                y_max: None, // autoscaled (owner round 9: low-% gap)
             });
         }
     }
@@ -318,7 +320,7 @@ pub fn sidebar_items(
                 label: format!("GPU {i}"),
                 detail: format!("{} · {util:.0}%", truncate(&g.name, 22)),
                 series,
-                y_max: Some(100.0),
+                y_max: None, // autoscaled (owner round 9: low-% gap)
             });
         }
     }
@@ -998,6 +1000,18 @@ pub fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (owner round 9): autoscaled sparks must fill the box at low values —
+    /// a fixed 0-100 axis left a many-pixel dead gap above a 6% line.
+    #[test]
+    fn spark_autoscale_fills_box_at_low_values() {
+        let pts = spark_points(&[6.0; 20], 72.0, 30.0, None);
+        let ymin = pts.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        assert!(ymin < 30.0 * 0.25, "autoscaled low series must reach near the top, ymin={ymin}");
+        // Fixed-axis control: the same series on 0-100 hugs the bottom.
+        let pts = spark_points(&[6.0; 20], 72.0, 30.0, Some(100.0));
+        assert!(pts.iter().all(|p| p.1 > 30.0 * 0.8), "fixed-axis low series stays at bottom");
+    }
 
     #[test]
     fn spark_points_empty_and_degenerate() {
