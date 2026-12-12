@@ -357,10 +357,11 @@ pub fn spark_points(values: &[f64], w: f32, h: f32, y_max: Option<f64>) -> Vec<(
             (m * 1.1).max(f64::EPSILON)
         }
     };
-    // owner round 14: fixed scales inset 5px top/bottom (0% 5px above the box
-    // bottom, 100% 5px from the top); autoscale still fills the box (round 9).
+    // owner round 14 (follow-up): fixed scales inset 1px top/bottom — sidebar cards
+    // add py(S4)=4px around the spark, so 1px reads as 5px from the card edge (0% 5px
+    // above the card bottom, 100% 5px below the top). Autoscale fills the box (r9).
     let pad = if y_max.map(|m| m > 0.0).unwrap_or(false) {
-        5.0f32.min(h * 0.25)
+        1.0f32.min(h * 0.25)
     } else {
         0.0
     };
@@ -497,12 +498,10 @@ pub fn mini_spark(values: Vec<f64>, color: u32, y_max: Option<f64>, w: f32, h: f
             if bw <= 0.0 || bh <= 0.0 {
                 return;
             }
-            let mut pts = spark_points(&values, bw, bh, y_max);
-            if bh > 4.0 {
-                for p in pts.iter_mut() {
-                    p.1 = 2.0 + p.1 * (bh - 4.0) / bh;
-                }
-            }
+            // owner round 14 follow-up: the legacy 2px center-compress remap is gone —
+            // it fought the spark_points inset and lifted low-% lines mid-card. The box
+            // now self-stretches to the card content height (see .self_stretch()).
+            let pts = spark_points(&values, bw, bh, y_max);
             if pts.is_empty() {
                 return;
             }
@@ -521,7 +520,9 @@ pub fn mini_spark(values: Vec<f64>, color: u32, y_max: Option<f64>, w: f32, h: f
         },
     )
     .w(px(w))
-    .h(px(h))
+    // owner round 14 follow-up: stretch to the row content height so the box bottom
+    // sits at the card inner edge; the 1px inset then reads as ~5px from the card.
+    .self_stretch()
     .flex_shrink_0()
 }
 
@@ -995,7 +996,7 @@ mod tests {
         assert!(ymin < 30.0 * 0.25, "autoscaled low series must reach near the top, ymin={ymin}");
         // Fixed-axis control: the same series on 0-100 hugs the bottom.
         let pts = spark_points(&[6.0; 20], 72.0, 30.0, Some(100.0));
-        // round 14: fixed axis insets 5px — 6% of 100 on h=30 lands at 23.8.
+        // round 14: fixed axis insets 1px — 6% of 100 on h=30 lands at 27.0.
         assert!(pts.iter().all(|p| p.1 > 20.0), "fixed-axis low series stays at bottom");
     }
 
@@ -1021,17 +1022,17 @@ mod tests {
         assert_eq!(pts[0].0, 0.0);
         assert_eq!(pts[1].0, 100.0);
         assert_eq!(pts[2].0, 200.0);
-        assert_eq!(pts[0].1, 35.0); // round 14: 0% sits 5px above the box bottom
+        assert_eq!(pts[0].1, 39.0); // round 14: 0% sits 1px above the box bottom
         assert_eq!(pts[1].1, 20.0);
-        assert_eq!(pts[2].1, 5.0); // round 14: 100% sits 5px from the top
+        assert_eq!(pts[2].1, 1.0); // round 14: 100% sits 1px from the top
     }
 
     #[test]
     fn spark_points_clamp_overflow_and_auto_scale() {
         let pts = spark_points(&[100.0, 200.0], 100.0, 10.0, Some(100.0));
-        // round 14: h=10 -> pad = min(5, 2.5) = 2.5; full scale lands at 2.5.
-        assert_eq!(pts[0].1, 2.5);
-        assert_eq!(pts[1].1, 2.5);
+        // round 14: h=10 -> pad = min(1, 2.5) = 1; full scale lands at 1.0.
+        assert_eq!(pts[0].1, 1.0);
+        assert_eq!(pts[1].1, 1.0);
         let pts = spark_points(&[0.0, 10.0], 100.0, 10.0, None);
         assert!(pts[1].1 < 1.0);
         let pts = spark_points(&[0.0, 0.0], 100.0, 10.0, None);

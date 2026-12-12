@@ -1,6 +1,14 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — Performance tab parity round 14 (clip + CPU spark scale)
+## Current state (2026-12-12) — Performance tab parity round 14b (spark inset fix)
+
+- **Round 14b (owner 16:45 UTC):** CPU mini-line measured ~13px above card bottom at
+  7% (owner crop, scale 2.1x). Causes: legacy 2px center-compress remap in mini_spark
+  fought the round-14 pad; 30px box centered in taller text column. Fix: remap removed,
+  spark self_stretches to card content height, 1px inset (4px py + 1px = 5px from card
+  edge). Tests updated (pad 5→1). Suite 181/0, pid 6140.
+
+## Previous state — round 14 (clip + CPU spark scale)
 
 - **Round 14 (owner 16:38 UTC):** card text clips at the card edge again (min_w(0)+
   overflow_hidden restored; round-12 min-content floor painted text outside cards);
