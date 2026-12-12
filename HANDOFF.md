@@ -1,6 +1,19 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — round 18b (AppHang fix)
+## Current state (2026-12-12) — round 18c (real hang fix)
+
+- **18c (owner 20:38, froze again):** 18b was INCOMPLETE — it added the prewarm thread
+  but left `let disks = disk_extras(disks_static());` synchronous inside `PerfData::new()`
+  (~63 s on the UI thread every perf-tab open). My 75 s responsiveness check missed it
+  because the owner had not opened the tab (new() never ran). Fix: new() uses plain
+  `disks_static()`; enrichment only via prewarm thread + `sample()` merge. New guard
+  `perf_data_new_is_fast` asserts construction < 5 s. Suite platform **62/0**, UI **185/0**,
+  commit **0f4b00d**, pid **22016**.
+- **Lesson:** when fixing a UI-thread block, grep for EVERY call site of the slow function
+  (the patch added a path without removing the old one); verify by exercising the actual
+  trigger path (open the tab), not just process liveness.
+
+## Previous state — round 18b (AppHang fix)
 
 - **18b (owner 20:21):** perf tab click → **AppHang** (event 1002: "stopped interacting
   with Windows and was closed"). Root cause: `disk_extras()` WMI association chain takes
