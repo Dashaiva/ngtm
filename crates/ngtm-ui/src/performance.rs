@@ -660,6 +660,10 @@ fn stat_block_tail(
         .bg(rgb(theme.card))
         .border_1()
         .border_color(rgb(theme.line))
+        // With the hw tail the card floors at its content min (270*2 + 200 + gaps +
+        // padding + border) so narrow windows overflow the scroll wrapper and the
+        // h-strip shows instead of clipping the columns.
+        .when(tail.is_some(), |d| d.min_w(px(790.)))
         .child(col(left))
         .child(col(right));
     if let Some(t) = tail {
