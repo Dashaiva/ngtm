@@ -1,6 +1,21 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — round 18 (disk card parity)
+## Current state (2026-12-12) — round 18b (AppHang fix)
+
+- **18b (owner 20:21):** perf tab click → **AppHang** (event 1002: "stopped interacting
+  with Windows and was closed"). Root cause: `disk_extras()` WMI association chain takes
+  ~63 s (probe-measured) and ran synchronously on the UI thread inside `PerfData::new()`
+  (lazy on first perf-tab open). Fix: `prewarm_disk_extras()` spawns a detached collector
+  thread (Once-guarded, called from `main.rs ui()` at startup + `PerfData::new()` fallback);
+  result cached in `static DISK_EXTRAS: Mutex<Option<Vec<DiskInfo>>>`, merged by index in
+  `sample()` when it lands. UI shows degraded defaults ("—"/bus-only) meanwhile. wmi crate
+  inits COM per-thread (CoIncrementMTAUsage) so the background thread is safe. UI disk test
+  now polls up to 90 s for the async extras. Verified: app responsive 75 s past deploy
+  (WMI window elapsed). Suite platform 61/0, UI 185/0, commit **c4f6a3d**, pid **8640**.
+- **Lesson:** anything WMI/association-shaped on the perf path must never run on the UI
+  thread — probe-time cost is 60 s+, UI hangs within ~20 s.
+
+## Previous state — round 18 (disk card parity)
 
 - **Round 18 (owner 19:57):** disk card TM parity. Missing elements were:
   Average response time, Formatted, System disk, Page file, Type as "HDD (SATA)".
