@@ -625,3 +625,8 @@ MIN 72->116; auto_fit header-aware (BODY aggregate counted); geometry tests re-m
 Realtek x4 (filter bindings) + WireGuard tunnel double-count. Header now = physical-NIC
 rate (sample_net_split filter: IfType 6/71, no '-0000' suffix, no 'Virtual'), worker-gated.
 sum_net_rates removed. 171/57 green, pid 2164. Awaiting owner confirm; then Perf-tab parity.
+
+**4.1g (05:20 UTC):** Disk col: rows+header one decimal ("24.0 MB/s"), idle "0 MB/s";
+width 88 (fits "99999.9 MB/s" at BODY). Geometry re-measured (+8px shift). Extreme-squeeze
+viewport 560. 171 green, pid 18280. Network section owner-confirmed done. Next: owner
+confirms Disk, then Performance-tab parity (standing order).
