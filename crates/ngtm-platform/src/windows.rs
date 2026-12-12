@@ -38,7 +38,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
-use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     GetProcessIoCounters, GetProcessTimes, GetSystemTimes, OpenProcess, IO_COUNTERS,
@@ -852,6 +852,62 @@ pub fn sample_net() -> (u64, u64) {
     }
 }
 
+/// One `GetIfTable2` walk: (all-interface rx, tx, physical-NIC rx, tx).
+///
+/// The physical filter is derived empirically from the owner's machine (R3 probe,
+/// 2026-12-12): IfType 6 (Ethernet) / 71 (802.11), minus NDIS filter-binding duplicates
+/// (every WFP/QoS/WiFi-filter row mirrors the base adapter's counters; their Description
+/// ends "-0000") and virtual overlays (Description contains "Virtual" — Hamachi, Wi-Fi
+/// Direct). Tunnels (WireGuard 53, Teredo/6to4/SSTP 131), loopback (24) and PPPoE (23)
+/// fall out via IfType. This is the true wire rate: the process-level ETW sum double-
+/// counts VPN traffic (app layer + tunnel layer see the same bytes).
+pub fn sample_net_split() -> (u64, u64, u64, u64) {
+    // SAFETY: GetIfTable2 fills the table pointer on success; FreeMibTable releases it. The
+    // row walk stays inside NumEntries, which the API itself writes.
+    unsafe {
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table) == 0 && !table.is_null() {
+            let t = &*table;
+            let rows = t.Table.as_ptr();
+            let (mut rx, mut tx, mut prx, mut ptx) = (0u64, 0u64, 0u64, 0u64);
+            for i in 0..t.NumEntries as usize {
+                let row = &*rows.add(i);
+                rx = rx.saturating_add(row.InOctets);
+                tx = tx.saturating_add(row.OutOctets);
+                if is_physical_nic(row) {
+                    prx = prx.saturating_add(row.InOctets);
+                    ptx = ptx.saturating_add(row.OutOctets);
+                }
+            }
+            FreeMibTable(table as *const c_void);
+            (rx, tx, prx, ptx)
+        } else {
+            (0, 0, 0, 0)
+        }
+    }
+}
+
+/// Description of an interface row as a UTF-8 string (NDIS rows carry UTF-16 names).
+fn if_row_desc(row: &MIB_IF_ROW2) -> String {
+    let mut v = Vec::new();
+    for &c in &row.Description {
+        if c == 0 {
+            break;
+        }
+        v.push(c);
+    }
+    String::from_utf16_lossy(&v)
+}
+
+/// True for real NICs only — the filter contract lives on [`sample_net_split`].
+fn is_physical_nic(row: &MIB_IF_ROW2) -> bool {
+    if row.Type != 6 && row.Type != 71 {
+        return false;
+    }
+    let desc = if_row_desc(row);
+    !desc.ends_with("-0000") && !desc.contains("Virtual")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,6 +928,76 @@ mod tests {
         assert!(full.net_rx_bytes >= rx0 && full.net_rx_bytes <= rx1, "rx {} outside [{rx0}, {rx1}]", full.net_rx_bytes);
         assert!(full.net_tx_bytes >= tx0 && full.net_tx_bytes <= tx1, "tx {} outside [{tx0}, {tx1}]", full.net_tx_bytes);
         assert!(full.mem_total_bytes > 0);
+    }
+
+    fn wchar_str<const N: usize>(a: &[u16; N]) -> String {
+        let mut v = Vec::new();
+        for &c in a {
+            if c == 0 {
+                break;
+            }
+            v.push(c);
+        }
+        String::from_utf16_lossy(&v)
+    }
+
+    /// Owner probe (2026-12-12): the physical filter keeps base NIC rows and drops filter
+    /// bindings, virtual overlays, and tunnels. Synthetic rows — no live table needed.
+    #[test]
+    fn physical_nic_filter_matches_the_owner_probe() {
+        fn row(if_type: u32, desc: &str) -> MIB_IF_ROW2 {
+            let mut r = MIB_IF_ROW2::default();
+            r.Type = if_type;
+            for (i, c) in desc.encode_utf16().chain(std::iter::once(0u16)).enumerate() {
+                r.Description[i] = c;
+            }
+            r
+        }
+        assert!(is_physical_nic(&row(6, "Realtek Gaming 2.5GbE Family Controller")));
+        assert!(is_physical_nic(&row(71, "RZ616 Wi-Fi 6E 160MHz")));
+        assert!(!is_physical_nic(&row(
+            6,
+            "Realtek Gaming 2.5GbE Family Controller-WFP Native MAC Layer LightWeight Filter-0000"
+        )));
+        assert!(!is_physical_nic(&row(71, "Microsoft Wi-Fi Direct Virtual Adapter")));
+        assert!(!is_physical_nic(&row(6, "LogMeIn Hamachi Virtual Ethernet Adapter")));
+        assert!(!is_physical_nic(&row(53, "WireGuard Tunnel")));
+        assert!(!is_physical_nic(&row(24, "Software Loopback Interface 1")));
+        assert!(!is_physical_nic(&row(131, "Microsoft 6to4 Adapter")));
+    }
+
+    /// Diagnostic (R3, owner machine 2026-12-12): dump the full interface table so the
+    /// physical-vs-virtual filter is derived from observation, not guesswork. Run:
+    /// `cargo test -p ngtm-platform dump_interface_table -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn dump_interface_table() {
+        // SAFETY: GetIfTable2 fills the pointer on success; FreeMibTable releases it.
+        unsafe {
+            let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+            assert_eq!(GetIfTable2(&mut table), 0, "GetIfTable2 failed");
+            let t = &*table;
+            let rows = t.Table.as_ptr();
+            for i in 0..t.NumEntries as usize {
+                let row = &*rows.add(i);
+                let g = &row.InterfaceGuid;
+                println!(
+                    "IFACE {i}: Idx={} Guid={:08x}-{:04x}-{:04x} IfType={} PhysMedia={} Conn={} Tun={} In={} Out={} Desc='{}'",
+                    row.InterfaceIndex,
+                    g.data1,
+                    g.data2,
+                    g.data3,
+                    row.Type,
+                    row.PhysicalMediumType,
+                    row.ConnectionType,
+                    row.TunnelType,
+                    row.InOctets,
+                    row.OutOctets,
+                    wchar_str(&row.Description),
+                );
+            }
+            FreeMibTable(table as *const c_void);
+        }
     }
 
     #[test]

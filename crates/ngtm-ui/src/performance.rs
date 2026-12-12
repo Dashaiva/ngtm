@@ -346,6 +346,8 @@ mod tests {
                 mem_total_bytes: 32 * 1024 * 1024 * 1024,
                 net_rx_mbps: 1.5,
                 net_tx_mbps: 0.3,
+                net_phys_rx_mbps: 1.4,
+                net_phys_tx_mbps: 0.2,
                 disk_mbps: 4.2,
             };
             5

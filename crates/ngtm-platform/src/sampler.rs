@@ -137,7 +137,8 @@ fn run(
     // tick divides the delta by the true net interval (exact 2-tick average), a held tick
     // repeats the previous rate. CPU/mem/disk keep the full frame cadence.
     let mut net_parity = false;
-    let mut net_state: Option<(Instant, u64, u64, (f64, f64))> = None; // at, rx, tx, rate
+    let mut net_state: Option<(Instant, u64, u64, u64, u64, (f64, f64), (f64, f64))> =
+        None; // at, rx, tx, prx, ptx, rate, phys_rate
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -163,22 +164,25 @@ fn run(
             let mut sys = crate::sample_system_core();
 
             if !net_parity {
-                let (rx, tx) = crate::sample_net();
-                let rate = match &net_state {
-                    Some((nat, prx, ptx, _)) => {
+                let (rx, tx, prx, ptx) = crate::sample_net_split();
+                let (rate, prate) = match &net_state {
+                    Some((nat, orx, otx, oprx, optx, _, _)) => {
                         let nwall = at.duration_since(*nat).as_nanos() as u64;
-                        net_mbps(*prx, rx, *ptx, tx, nwall)
+                        (
+                            net_mbps(*orx, rx, *otx, tx, nwall),
+                            net_mbps(*oprx, prx, *optx, ptx, nwall),
+                        )
                     }
-                    None => (0.0, 0.0),
+                    None => ((0.0, 0.0), (0.0, 0.0)),
                 };
-                net_state = Some((at, rx, tx, rate));
+                net_state = Some((at, rx, tx, prx, ptx, rate, prate));
             }
             net_parity = !net_parity;
-            let net_rate = match &net_state {
-                Some((_, _, _, rate)) => *rate,
-                None => (0.0, 0.0),
+            let (net_rate, net_prate) = match &net_state {
+                Some((_, _, _, _, _, rate, prate)) => (*rate, *prate),
+                None => ((0.0, 0.0), (0.0, 0.0)),
             };
-            if let Some((_, rx, tx, _)) = &net_state {
+            if let Some((_, rx, tx, _, _, _, _)) = &net_state {
                 sys.net_rx_bytes = *rx;
                 sys.net_tx_bytes = *tx;
             }
@@ -200,6 +204,8 @@ fn run(
                     mem_total_bytes: s.mem_total_bytes,
                     net_rx_mbps: s.net_rx_mbps,
                     net_tx_mbps: s.net_tx_mbps,
+                    net_phys_rx_mbps: net_prate.0,
+                    net_phys_tx_mbps: net_prate.1,
                     disk_mbps: total_disk_mbps(&pv, &procs, wall_ns),
                 }
             });

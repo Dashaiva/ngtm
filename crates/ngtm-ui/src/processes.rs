@@ -237,6 +237,11 @@ pub struct ProcessesView {
     hdr_cpu_pct: f64,
     hdr_mem_pct: f64,
     hdr_disk_mbps: f64,
+    /// Physical-NIC line rate (owner bug round 2, 2026-12-12): the sampler's physical-
+    /// adapter filter — the true wire rate. The process sum double-counts VPN (app +
+    /// tunnel layers see the same bytes). Gated on the Net toggle like the rows.
+    hdr_net_rx_mbps: f64,
+    hdr_net_tx_mbps: f64,
     /// Users page (2.7a): activation-time snapshot (sessions + one-shot pid→session map).
     users: Option<Vec<UserRow>>,
     /// Natural (enumeration) order of the Users snapshot (2.9).
@@ -560,21 +565,6 @@ pub(crate) fn fmt_net(net: Option<NetRates>) -> String {
     }
 }
 
-/// Fold of the per-process net map — the single source of the Network header aggregate
-/// (owner bug round 2026-12-12): the header must equal the column sum and follow the
-/// toggle. An empty map (worker off) folds to None, so the header renders the same dash
-/// as the rows instead of a stale or guessed number.
-fn sum_net_rates(map: &HashMap<u32, NetRates>) -> Option<NetRates> {
-    if map.is_empty() {
-        return None;
-    }
-    let mut agg = NetRates::default();
-    for n in map.values() {
-        agg.sent_mbps += n.sent_mbps;
-        agg.recv_mbps += n.recv_mbps;
-    }
-    Some(agg)
-}
 
 /// Display label of a data row — the single source of truth shared by the row renderer and
 /// the auto-fit measurer ([`col_content`]) so they can never diverge. Owner rule
@@ -878,6 +868,8 @@ impl ProcessesView {
         hdr_cpu_pct: 0.0,
         hdr_mem_pct: 0.0,
         hdr_disk_mbps: 0.0,
+        hdr_net_rx_mbps: 0.0,
+        hdr_net_tx_mbps: 0.0,
             users: None,
             users_natural: Vec::new(),
             users_cols: users_page::initial_cols(),
@@ -992,11 +984,15 @@ impl ProcessesView {
             Some(d) => {
                 self.hdr_cpu_pct = d.cpu_pct;
                 self.hdr_disk_mbps = d.disk_mbps;
+                self.hdr_net_rx_mbps = d.net_phys_rx_mbps;
+                self.hdr_net_tx_mbps = d.net_phys_tx_mbps;
             }
             None => {
                 // First frame: no interval delta yet — neutral totals until the next tick.
                 self.hdr_cpu_pct = 0.0;
                 self.hdr_disk_mbps = 0.0;
+                self.hdr_net_rx_mbps = 0.0;
+                self.hdr_net_tx_mbps = 0.0;
             }
         }
 
@@ -2087,10 +2083,17 @@ impl ProcessesView {
         }
         // The Net header carries the aggregate at BODY size — larger than the rows'
         // SECONDARY — so the fit must count it too, or auto-fit clips the header value.
+        // Same worker-gated physical-rate string the header renders.
         if idx == 5 {
-            let w =
-                measure(&fmt_net(sum_net_rates(&self.net_map)), tokens::type_scale::BODY)
-                    + AUTOFIT_BUFFER;
+            let hdr = if self.net_worker.is_some() {
+                fmt_net(Some(NetRates {
+                    sent_mbps: self.hdr_net_tx_mbps,
+                    recv_mbps: self.hdr_net_rx_mbps,
+                }))
+            } else {
+                fmt_net(None)
+            };
+            let w = measure(&hdr, tokens::type_scale::BODY) + AUTOFIT_BUFFER;
             if w > widest {
                 widest = w;
             }
@@ -2121,11 +2124,18 @@ impl ProcessesView {
         } else {
             format!("{:.1} MB/s", self.hdr_disk_mbps)
         };
-        // Owner bug round (2026-12-12): the aggregate is the fold of the SAME per-process
-        // ETW rates the rows render — not the sampler's all-adapter octets, which
-        // double-count VPN/virtual/loopback interfaces and keep moving while the Net
-        // toggle is off. Worker off -> empty map -> the header mirrors the rows' dash.
-        let net_agg = sum_net_rates(&self.net_map);
+        // Owner bug round 2 (2026-12-12): the aggregate is the PHYSICAL-NIC line rate (the
+        // sampler's physical-adapter filter), not the process sum — the process sum
+        // double-counts VPN traffic (app layer + tunnel layer see the same bytes). Gated
+        // on the Net toggle: off -> the header mirrors the rows' dash.
+        let net_agg = if self.net_worker.is_some() {
+            Some(NetRates {
+                sent_mbps: self.hdr_net_tx_mbps,
+                recv_mbps: self.hdr_net_rx_mbps,
+            })
+        } else {
+            None
+        };
         // Same formatter as the rows (owner unit rule: one shared "Mbps" suffix, adaptive
         // precision, idle -> "0 Mbps", worker off -> dash); heat ramps the combined rate.
         let net_val = fmt_net(net_agg);
@@ -5319,22 +5329,16 @@ mod fmt_mem_tests {
 
     /// Phase 4.1: Net formatting — three states (unknown → em-dash, idle → "0 Mbps",
     /// measured → ↑sent ↓recv Mbps) with the same adaptive-precision bands as Disk.
-    /// Network header aggregate (owner bug round 2026-12-12): the fold of the per-process
-    /// net map renders through the same row formatter, heat-ramped against NET_FULL_SCALE;
-    /// an empty map (worker off) folds to None -> the dash, never a stale or guessed number.
+    /// Network header aggregate (owner bug round 2, 2026-12-12): the physical-NIC rate
+    /// renders through the same row formatter, heat-ramped against NET_FULL_SCALE; the
+    /// toggle gate maps worker-off to None -> the dash, never a stale or guessed number.
     #[test]
     fn net_header_aggregate_matches_the_row_formatter_and_full_scale() {
-        let mut map = HashMap::new();
-        map.insert(11916, NetRates { sent_mbps: 183.0, recv_mbps: 851.0 });
-        let agg = sum_net_rates(&map).expect("non-empty map folds");
+        let agg = NetRates { sent_mbps: 183.0, recv_mbps: 851.0 };
         assert_eq!(fmt_net(Some(agg)), "↑183 ↓851 Mbps");
         let pct = agg.total() / NET_FULL_SCALE * 100.0;
         assert!((pct - 103.4).abs() < 0.1, "heat pct {pct}");
-        assert!(
-            sum_net_rates(&HashMap::new()).is_none(),
-            "worker off -> dash, not zero"
-        );
-        assert_eq!(fmt_net(None), "—");
+        assert_eq!(fmt_net(None), "—", "worker off -> dash, not zero");
         assert_eq!(
             fmt_net(Some(NetRates::default())),
             "0 Mbps",

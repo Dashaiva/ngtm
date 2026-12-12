@@ -233,6 +233,11 @@ pub struct HistorySample {
     pub net_rx_mbps: f64,
     /// Transmit throughput, megabits per second.
     pub net_tx_mbps: f64,
+    /// Physical-NIC receive rate (Mbps) — the sampler's physical-adapter filter: the true
+    /// wire rate (all-interface sums double-count VPN/virtual/filter-duplicate adapters).
+    pub net_phys_rx_mbps: f64,
+    /// Physical-NIC transmit rate (Mbps).
+    pub net_phys_tx_mbps: f64,
     /// System disk throughput, MiB/s (sum of per-process IO).
     pub disk_mbps: f64,
 }
