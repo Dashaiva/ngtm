@@ -608,3 +608,10 @@ Root cause chain closed: provider wedge (reboot-cleared) + UAC-launch frame-pump
 (e38072a, launch off-thread) + my Set-Content encoding mishap (restored via git).
 4.1c (3916c45): Network header = system rx/tx aggregate via row formatter, heat vs
 NET_FULL_SCALE=1000. Next: owner confirms header, then Performance-tab parity.
+
+**Bug round (00:59 UTC):** owner re-reported header inaccuracy + runs-when-toggle-off
+(3x). Root cause: 4.1c used sampler sample_net() = ALL GetIfTable2 interfaces -> PIA
+virtual adapter + loopback double-count (4489 vs ~1540 real), and sampler ignores the
+toggle. Fix 4.1d: header aggregate = sum_net_rates(net_map) fold -> equals column sum,
+worker off -> dash. Fields hdr_net_rx/tx removed. Suite 170/56 green, pid 9144.
+Next: owner confirms header; then Performance-tab parity.
