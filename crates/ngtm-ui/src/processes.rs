@@ -250,6 +250,15 @@ pub struct ProcessesView {
     /// 7.2: the resident rules (rules.ini); empty when absent/malformed — the enforcement
     /// hook is gated off entirely then.
     rules: Vec<ngtm_core::rules::Rule>,
+    /// 7.3: pids a rules match put under EcoQoS watch, with the applied mode — re-asserted
+    /// every 5 s (Chromium-family apps re-apply throttling when windows minimize). Pruned
+    /// to live pids every frame.
+    eco_watch: HashMap<u32, ngtm_core::rules::EcoQosMode>,
+    /// 7.3: re-assertion clock (see [`Self::eco_watch`]).
+    last_eco_reassert: std::time::Instant,
+    /// 7.3: pid -> ppid of the latest frame (tree walk for "Apply rules to tree"; rows
+    /// carry no ppid).
+    last_ppid_map: HashMap<u32, u32>,
     /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
     /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
     run_dialog: Option<RunDialog>,
@@ -1164,6 +1173,9 @@ impl ProcessesView {
             view_focused: false,
             suspended: HashSet::new(),
             rules: ngtm_core::rules::load_rules(&rules_ini_path()).unwrap_or_default(),
+            eco_watch: HashMap::new(),
+            last_eco_reassert: std::time::Instant::now(),
+            last_ppid_map: HashMap::new(),
             run_dialog: None,
             lock_finder: None,
             settings,
@@ -1641,6 +1653,9 @@ impl ProcessesView {
         // 7.1: prune suspended tracking to live pids (pid reuse would otherwise badge a
         // fresh process as suspended).
         self.suspended.retain(|pid| live.contains(pid));
+        // 7.3: prune + refill the tree-walk ppid map (rows carry no ppid).
+        self.eco_watch.retain(|pid, _| live.contains(pid));
+        self.last_ppid_map = frame.procs.iter().map(|p| (p.pid, p.ppid)).collect();
         // 7.2: rules enforcement — pids new to this frame are matched once against the
         // resident rules (exe path + cmdline read per new pid, role_map pattern; the whole
         // hook is gated off when rules.ini is absent/empty).
@@ -1658,6 +1673,19 @@ impl ProcessesView {
                 .collect();
             for (pid, name) in fresh {
                 self.enforce_rules(pid, &name);
+            }
+        }
+        // 7.3: periodic re-assertion — watched pids get their EcoQoS mode re-applied every
+        // 5 s (Chromium-family apps re-enable throttling when their windows minimize).
+        if !self.eco_watch.is_empty()
+            && std::time::Instant::now()
+                >= self.last_eco_reassert + std::time::Duration::from_secs(5)
+        {
+            self.last_eco_reassert = std::time::Instant::now();
+            let watch: Vec<(u32, ngtm_core::rules::EcoQosMode)> =
+                self.eco_watch.iter().map(|(p, m)| (*p, *m)).collect();
+            for (pid, mode) in watch {
+                let _ = self.apply_ecoqos(pid, mode);
             }
         }
         Self::update_role_tags(&mut self.role_map, &self.row_group, &self.rows, &frame.procs);
@@ -2912,19 +2940,27 @@ impl ProcessesView {
         let mut applied = 0usize;
         let mut denied = 0usize;
         for &i in &hits {
-            for action in &self.rules[i].actions {
+            // Clone: the actions loop calls `self.apply_ecoqos` (&mut self) below.
+            for action in self.rules[i].actions.clone() {
                 let res = match action {
                     ngtm_core::rules::RuleAction::Priority(class) => {
-                        ngtm_platform::set_priority_class(pid, *class)
+                        ngtm_platform::set_priority_class(pid, class)
                     }
                     ngtm_core::rules::RuleAction::IoPriority(hint) => {
-                        ngtm_platform::set_io_priority(pid, *hint)
+                        ngtm_platform::set_io_priority(pid, hint)
                     }
                     ngtm_core::rules::RuleAction::SoftCpuSets(ids) => {
-                        ngtm_platform::set_soft_cpu_sets(pid, ids)
+                        ngtm_platform::set_soft_cpu_sets(pid, &ids)
                     }
                     ngtm_core::rules::RuleAction::HardAffinity(mask) => {
-                        ngtm_platform::set_affinity(pid, *mask)
+                        ngtm_platform::set_affinity(pid, mask)
+                    }
+                    ngtm_core::rules::RuleAction::EcoQos(mode) => {
+                        let res = self.apply_ecoqos(pid, mode);
+                        if res.is_ok() {
+                            self.eco_watch.insert(pid, mode);
+                        }
+                        res
                     }
                 };
                 match res {
@@ -2938,6 +2974,87 @@ impl ProcessesView {
         } else {
             format!("rules for {name} ({pid}): {applied} applied, {denied} denied")
         });
+    }
+
+    /// 7.3: apply one EcoQoS mode to a pid. ForceDisable also restores Normal priority
+    /// when throttling dropped the process to Idle. SystemDefault is a deliberate no-op
+    /// (the OS decides). Failures surface as Err (R6).
+    fn apply_ecoqos(&mut self, pid: u32, mode: ngtm_core::rules::EcoQosMode) -> Result<(), String> {
+        match mode {
+            ngtm_core::rules::EcoQosMode::SystemDefault => Ok(()),
+            ngtm_core::rules::EcoQosMode::ForceEnable => {
+                ngtm_platform::set_efficiency_mode(pid, true)
+            }
+            ngtm_core::rules::EcoQosMode::ForceDisable => {
+                ngtm_platform::set_efficiency_mode(pid, false)?;
+                // Throttling can drop the process to Idle; restore Normal so it keeps
+                // running unthrottled (roadmap 7.3).
+                if let Ok(class) = ngtm_platform::priority_class_of(pid) {
+                    if class == 0x40 {
+                        ngtm_platform::set_priority_class(pid, 0x20)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 7.3: re-apply the resident rules (name-only matching — trees can be wide) to every
+    /// descendant of `root` plus the root itself. Children come from the last frame's
+    /// ppid map (rows carry no ppid).
+    fn apply_rules_to_tree(&mut self, root: u32, root_name: &str) {
+        if self.rules.is_empty() {
+            return;
+        }
+        let mut queue: Vec<u32> = vec![root];
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut matches = 0usize;
+        while let Some(p) = queue.pop() {
+            if !visited.insert(p) {
+                continue;
+            }
+            let name = if p == root {
+                root_name.to_string()
+            } else {
+                match self.rows.iter().find(|r| r.pid == p).map(|r| r.name.clone()) {
+                    Some(n) => n,
+                    None => continue,
+                }
+            };
+            let hits = ngtm_core::rules::matching_rules(&self.rules, &name, None, None);
+            for &i in &hits {
+                for action in self.rules[i].actions.clone() {
+                    match action {
+                        ngtm_core::rules::RuleAction::Priority(class) => {
+                            let _ = ngtm_platform::set_priority_class(p, class);
+                        }
+                        ngtm_core::rules::RuleAction::IoPriority(hint) => {
+                            let _ = ngtm_platform::set_io_priority(p, hint);
+                        }
+                        ngtm_core::rules::RuleAction::SoftCpuSets(ids) => {
+                            let _ = ngtm_platform::set_soft_cpu_sets(p, &ids);
+                        }
+                        ngtm_core::rules::RuleAction::HardAffinity(mask) => {
+                            let _ = ngtm_platform::set_affinity(p, mask);
+                        }
+                        ngtm_core::rules::RuleAction::EcoQos(mode) => {
+                            let _ = self.apply_ecoqos(p, mode);
+                        }
+                    }
+                }
+                matches += 1;
+            }
+            let kids: Vec<u32> = self
+                .last_ppid_map
+                .iter()
+                .filter(|(_, parent)| **parent == p)
+                .map(|(pid, _)| *pid)
+                .collect();
+            queue.extend(kids);
+        }
+        self.status_msg = Some(format!(
+            "rules applied to tree of {root_name} ({root}): {matches} matches"
+        ));
     }
 
     /// 7.1: suspend/resume one pid via ntdll. The suspended set tracks what this view
@@ -4421,11 +4538,11 @@ impl ProcessesView {
         // 4 items + a separator; the services menu (2.c2) has 3 items, no separator.
         let est_h = match &menu.target {
             MenuTarget::Process { .. } => {
-                // 11 items + three separators: End task/tree/End process | Efficiency mode |
+                // 12 items + three separators: End task/tree/End process | Efficiency mode |
                 // Open file location, Create dump file | Copy path/command line/PID |
-                // Open Folder in Terminal | Suspend/Resume (7.1 — appended, earlier
-                // positions kept).
-                header_h + 11.0 * item_h + 3.0 * sep_h + pad_h
+                // Open Folder in Terminal | Suspend/Resume | Apply rules to tree
+                // (7.1/7.3 — appended, earlier positions kept).
+                header_h + 12.0 * item_h + 3.0 * sep_h + pad_h
             }
             // 5 items + separator: Start/Stop/Restart | Open services, Go to details.
             MenuTarget::Service { .. } => header_h + 5.0 * item_h + sep_h + pad_h,
@@ -4673,6 +4790,15 @@ impl ProcessesView {
                     cx.notify();
                 });
                 panel = panel.child(self.menu_item(&susp_lbl, susp, susp_l, cx));
+                // 7.3: re-apply the resident rules (name-based) across the whole tree.
+                let tree_pid = pid;
+                let tree_name = name.clone();
+                let tree_l = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    this.apply_rules_to_tree(tree_pid, &tree_name);
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Apply rules to tree", false, tree_l, cx));
             }
             MenuTarget::Service {
                 name,
@@ -8572,6 +8698,70 @@ mod keyboard_tests {
             v.apply_frame(synthetic_frame(vec![sproc(3_999_999, 0, "ghost.exe", true)]));
         });
         assert!(win.read(|v, _| v.status_msg.is_some()));
+    }
+
+    #[test]
+    fn ecoqos_rule_force_disables_and_restores_idle_priority() {
+        let (_app, mut win) = open_view();
+        let mut child = spawn_busy_child();
+        let pid = child.id();
+        // Drop the child to Idle first: ForceDisable must restore Normal.
+        ngtm_platform::set_priority_class(pid, 0x40).expect("drop to idle");
+        win.update(|v, _, _| {
+            v.rules = vec![ngtm_core::rules::Rule {
+                name: "no-throttle".into(),
+                match_name: Some("cmd.exe".into()),
+                match_path: None,
+                match_cmdline: None,
+                actions: vec![ngtm_core::rules::RuleAction::EcoQos(
+                    ngtm_core::rules::EcoQosMode::ForceDisable,
+                )],
+            }];
+            v.apply_frame(synthetic_frame(vec![sproc(pid, 0, "cmd.exe", true)]));
+        });
+        let class = ngtm_platform::priority_class_of(pid).expect("read priority");
+        assert_eq!(class, 0x20, "ForceDisable restored Normal over Idle");
+        assert!(
+            win.read(|v, _| v.eco_watch.contains_key(&pid)),
+            "watched for periodic re-assertion"
+        );
+        // Re-assertion path: drop to Idle again, rewind the clock; the next frame
+        // re-applies the watched mode and restores Normal.
+        ngtm_platform::set_priority_class(pid, 0x40).expect("drop to idle again");
+        win.update(|v, _, _| {
+            v.last_eco_reassert = std::time::Instant::now() - std::time::Duration::from_secs(6);
+            v.apply_frame(synthetic_frame(vec![sproc(pid, 0, "cmd.exe", true)]));
+        });
+        let class = ngtm_platform::priority_class_of(pid).expect("read priority");
+        assert_eq!(class, 0x20, "periodic re-assertion restored Normal again");
+        let _ = ngtm_platform::set_priority_class(pid, 0x20);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn apply_rules_to_tree_reports_matches() {
+        let (_app, mut win) = open_view();
+        let mut child = spawn_busy_child();
+        let pid = child.id();
+        win.update(|v, _, _| {
+            v.rules = vec![ngtm_core::rules::Rule {
+                name: "high".into(),
+                match_name: Some("cmd.exe".into()),
+                match_path: None,
+                match_cmdline: None,
+                actions: vec![ngtm_core::rules::RuleAction::Priority(0x80)],
+            }];
+            v.apply_frame(synthetic_frame(vec![sproc(pid, 0, "cmd.exe", true)]));
+            v.last_ppid_map = [(pid, 0u32)].into();
+            v.apply_rules_to_tree(pid, "cmd.exe");
+        });
+        let msg = win
+            .read(|v, _| v.status_msg.clone().unwrap_or_default());
+        assert!(msg.contains("1 matches"), "tree match count, got: {msg}");
+        let _ = ngtm_platform::set_priority_class(pid, 0x20);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

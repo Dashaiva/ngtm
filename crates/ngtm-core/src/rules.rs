@@ -19,6 +19,31 @@ pub enum RuleAction {
     SoftCpuSets(Vec<u32>),
     /// Hard affinity mask (SetProcessAffinityMask).
     HardAffinity(u64),
+    /// EcoQoS (power throttling) override — 7.3.
+    EcoQos(EcoQosMode),
+}
+
+/// EcoQoS override mode (rules.ini `ecoqos = …`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcoQosMode {
+    /// Leave throttling to the OS (no platform call — the OS decides).
+    SystemDefault,
+    /// Block power throttling (StateMask bit clear) — anti-stutter for background apps.
+    ForceDisable,
+    /// Force throttling on (Energy-Saver style).
+    ForceEnable,
+}
+
+impl EcoQosMode {
+    /// Parse `system_default` / `force_enable` / `force_disable` (case-insensitive).
+    pub fn parse(s: &str) -> Option<EcoQosMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system_default" | "default" => Some(EcoQosMode::SystemDefault),
+            "force_enable" | "enable" => Some(EcoQosMode::ForceEnable),
+            "force_disable" | "disable" => Some(EcoQosMode::ForceDisable),
+            _ => None,
+        }
+    }
 }
 
 /// A declarative rule: match keys (AND) + ordered actions.
@@ -232,6 +257,11 @@ pub fn parse_rules(text: &str) -> Vec<Rule> {
                             r.actions.push(RuleAction::HardAffinity(v));
                         }
                     }
+                    "ecoqos" => {
+                        if let Some(v) = EcoQosMode::parse(val) {
+                            r.actions.push(RuleAction::EcoQos(v));
+                        }
+                    }
                     _ => {} // unknown key: degrade silently
                 }
             }
@@ -251,7 +281,8 @@ pub fn render_rules(rules: &[Rule]) -> String {
     out.push_str("; NGTM process rules — applied to new processes by the resident engine.\n");
     out.push_str("; Keys: match_name, match_path (glob), match_cmdline (substring),\n");
     out.push_str(";       priority (idle/below_normal/normal/high/realtime), io_priority,\n");
-    out.push_str(";       cpu_sets (e.g. 0-3,8), affinity (0x hex or decimal).\n");
+    out.push_str(";       cpu_sets (e.g. 0-3,8), affinity (0x hex or decimal),\n");
+    out.push_str(";       ecoqos (system_default/force_enable/force_disable).\n");
     for r in rules {
         out.push_str(&format!("\n[{}]\n", r.name));
         if let Some(m) = &r.match_name {
@@ -293,6 +324,14 @@ pub fn render_rules(rules: &[Rule]) -> String {
                 }
                 RuleAction::HardAffinity(mask) => {
                     out.push_str(&format!("affinity = {mask:#X}\n"));
+                }
+                RuleAction::EcoQos(mode) => {
+                    let name = match mode {
+                        EcoQosMode::SystemDefault => "system_default",
+                        EcoQosMode::ForceEnable => "force_enable",
+                        EcoQosMode::ForceDisable => "force_disable",
+                    };
+                    out.push_str(&format!("ecoqos = {name}\n"));
                 }
             }
         }
@@ -380,6 +419,7 @@ priority = high
 io_priority = low
 cpu_sets = 0-3,8
 affinity = 0xFFFF
+ecoqos = force_disable
 
 [broken]
 match_name = x.exe
@@ -391,11 +431,12 @@ cpu_sets = ???
         let rules = parse_rules(text);
         assert_eq!(rules.len(), 1, "only the section with usable actions survives");
         assert_eq!(rules[0].name, "builder");
-        assert_eq!(rules[0].actions.len(), 4);
+        assert_eq!(rules[0].actions.len(), 5);
         assert_eq!(rules[0].actions[0], RuleAction::Priority(0x80));
         assert_eq!(rules[0].actions[1], RuleAction::IoPriority(1));
         assert_eq!(rules[0].actions[2], RuleAction::SoftCpuSets(vec![0, 1, 2, 3, 8]));
         assert_eq!(rules[0].actions[3], RuleAction::HardAffinity(0xFFFF));
+        assert_eq!(rules[0].actions[4], RuleAction::EcoQos(EcoQosMode::ForceDisable));
         // "broken" has match_name but zero usable actions -> dropped.
         assert!(rules.iter().all(|r| r.name != "broken"));
         // Round-trip: render -> parse yields the same rules.

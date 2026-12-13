@@ -122,8 +122,15 @@
   sampler diff → `enforce_rules` (exe path + cmdline read once per new pid, role_map
   pattern; no tick syscalls). Tests: core 5, topology 2 (live machine), rule_actions 3,
   ui rules_enforce 1 (real child priority round-trip + junk degrade).
-  NEXT: 7.3 EcoQoS rules (actions.rs has set/get; add ecoqos rule key + force modes +
-  tree apply + Chromium re-assert), 7.4 power/keep-awake, 7.5 governor.
+- **7.3 EcoQoS RULES LANDED (commit pending):** core `EcoQosMode` (system_default/
+  force_enable/force_disable) + `ecoqos` ini key; UI `apply_ecoqos` (ForceDisable =
+  set_efficiency_mode(false) + restore Normal over Idle; SystemDefault = deliberate no-op),
+  `eco_watch` (pruned to live pids) + 5 s periodic re-assertion in apply_frame (Chromium
+  re-throttles on minimize), "Apply rules to tree" menu item (name-only matching, children
+  from new `last_ppid_map` — rows carry no ppid; appended, est_h 12). Tests: core 5,
+  ui 5 (ecoqos idle-restore + re-assertion rewind; tree match count).
+  NEXT: 7.4 power plan/keep-awake (pure core PowerTracker refcount + powrprof/SetThreadExecutionState),
+  7.5 governor + EmptyWorkingSet.
 
 - **Search caret (owner: "blinking cursor so the user knows they can type"):**
   `widgets::top_bar` gained `caret: bool`; the pill renders a 1.5×16 accent caret bar

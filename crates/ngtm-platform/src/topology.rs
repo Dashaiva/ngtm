@@ -40,7 +40,7 @@ pub fn cpu_topology() -> Vec<CpuSetInfo> {
             std::ptr::null_mut(),
             0,
             &mut needed,
-            unsafe { GetCurrentProcess() },
+            GetCurrentProcess(),
             0,
         )
     };
@@ -59,7 +59,7 @@ pub fn cpu_topology() -> Vec<CpuSetInfo> {
             buf.as_mut_ptr(),
             needed,
             &mut again,
-            unsafe { GetCurrentProcess() },
+            GetCurrentProcess(),
             0,
         )
     };
