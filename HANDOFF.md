@@ -129,7 +129,7 @@
   re-throttles on minimize), "Apply rules to tree" menu item (name-only matching, children
   from new `last_ppid_map` — rows carry no ppid; appended, est_h 12). Tests: core 5,
   ui 5 (ecoqos idle-restore + re-assertion rewind; tree match count).
-- **7.4 POWER PLANS + KEEP-AWAKE LANDED (commit pending):** core `power.rs` pure
+- **7.4 POWER PLANS + KEEP-AWAKE LANDED (`cfb4211`):** core `power.rs` pure
   ref-counted `PowerTracker` (Activate on first watcher, Restore only on last exit /
   graceful Drop; `mark_awake` is the UI's job after the platform call succeeds);
   platform `power.rs` (powrprof `PowerGetActiveScheme`/`PowerSetActiveScheme` + GUID
@@ -141,7 +141,21 @@
   this pair (verified: ok=0 + valid GUID + err 0); SetThreadExecutionState keeps the
   nonzero-prev-state convention. Tests: core power 4 + rules 5, platform 4 (live GUID
   round-trip, same-scheme switch is the mutation-safe probe), ui keep_awake 1.
-  NEXT: 7.5 governor + EmptyWorkingSet, then full suite + single deploy + phase report.
+- **7.5 GOVERNOR + TRIM LANDED (commit pending):** core `governor.rs` pure state machine
+  (opt-in, default OFF + dry-run; hot-counter -> one-step demote via `step_down` ladder
+  Realtime->High->Normal->BelowNormal floor; restore on CPU drop / focus gain / whitelist;
+  64-entry ring buffer; `[governor]` ini section parse). Platform `restraint.rs`
+  (`foreground_pid` GetForegroundWindow+GetWindowThreadProcessId; `trim_working_set`
+  OpenProcess+EmptyWorkingSet+CloseHandle). UI: governor tick in apply_frame (enabled-only;
+  foreground = 1 syscall/tick; priority classes read lazily via `gov_class_cache` role_map
+  pattern — only over-threshold pids), "Trim working set" + "Smart restraint log..." menu
+  items (est_h 14 items/4 seps), gov-log modal (Escape/Enter/outside-close; caret pump
+  gates on it). Tests: core governor 8, platform restraint 3, ui 2.
+  GOTCHA: `EmptyWorkingSet` needs `PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION` — MSDN
+  names only SET_QUOTA; a SET_QUOTA-only handle fails with error 5 (probe-verified).
+  GOTCHA: menu-item click tests must use the CLAMPED panel y (menu.y.min(WIN_H-est_h-8)),
+  not the raw menu.y.
+  PHASE 7 COMPLETE — next: FULL suite once, single deploy, final phase report.
 
 - **Search caret (owner: "blinking cursor so the user knows they can type"):**
   `widgets::top_bar` gained `caret: bool`; the pill renders a 1.5×16 accent caret bar

@@ -77,6 +77,11 @@ pub mod power;
 pub use power::{active_scheme, parse_guid, set_keep_awake, set_scheme};
 
 #[cfg(windows)]
+pub mod restraint;
+#[cfg(windows)]
+pub use restraint::{foreground_pid, trim_working_set};
+
+#[cfg(windows)]
 pub mod rule_actions;
 #[cfg(windows)]
 pub use rule_actions::{

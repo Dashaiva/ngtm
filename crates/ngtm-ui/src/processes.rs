@@ -263,6 +263,13 @@ pub struct ProcessesView {
     power_tracker: ngtm_core::power::PowerTracker,
     /// 7.4: watched pids -> (plan, keep_awake) of the rule that caught them.
     power_watch: HashMap<u32, (Option<String>, bool)>,
+    /// 7.5: opt-in smart-restraint governor (off unless rules.ini `[governor]` opts in).
+    governor: ngtm_core::governor::Governor,
+    /// 7.5: lazily-read priority classes (role_map pattern: once per pid, no tick syscalls
+    /// for untouched pids).
+    gov_class_cache: HashMap<u32, u32>,
+    /// 7.5: the audit-log modal (menu item "Smart restraint log...").
+    gov_log_open: bool,
     /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
     /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
     run_dialog: Option<RunDialog>,
@@ -1182,6 +1189,13 @@ impl ProcessesView {
             last_ppid_map: HashMap::new(),
             power_tracker: ngtm_core::power::PowerTracker::default(),
             power_watch: HashMap::new(),
+            governor: ngtm_core::governor::Governor::new(
+                ngtm_core::governor::parse_governor_config(
+                    &std::fs::read_to_string(rules_ini_path()).unwrap_or_default(),
+                ),
+            ),
+            gov_class_cache: HashMap::new(),
+            gov_log_open: false,
             run_dialog: None,
             lock_finder: None,
             settings,
@@ -1675,6 +1689,46 @@ impl ProcessesView {
             if let Some(ev) = self.power_tracker.remove(pid) {
                 self.apply_power_restore(&ev);
             }
+        }
+        // 7.5: opt-in governor — one tick per frame while enabled. Foreground is a single
+        // user32 call; priority classes are read lazily (role_map pattern) only for pids
+        // over the threshold, so untouched pids cost zero syscalls.
+        if self.governor.config().enabled {
+            let fg = ngtm_platform::foreground_pid();
+            let threshold = self.governor.config().threshold_pct;
+            let mut samples: Vec<ngtm_core::governor::GovSample> = Vec::new();
+            for p in &frame.procs {
+                let cpu = *cpu_map.get(&p.pid).unwrap_or(&0.0);
+                let class = if cpu >= threshold {
+                    match self.gov_class_cache.get(&p.pid) {
+                        Some(&c) => Some(c),
+                        None => match ngtm_platform::priority_class_of(p.pid) {
+                            Ok(c) => {
+                                self.gov_class_cache.insert(p.pid, c);
+                                Some(c)
+                            }
+                            Err(_) => None,
+                        },
+                    }
+                } else {
+                    self.gov_class_cache.get(&p.pid).copied()
+                };
+                samples.push(ngtm_core::governor::GovSample {
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    cpu_pct: cpu,
+                    class,
+                });
+            }
+            let ops = self.governor.tick(fg, &samples);
+            for (pid, action) in ops {
+                let to = match action {
+                    ngtm_core::governor::GovAction::Demote { to, .. } => to,
+                    ngtm_core::governor::GovAction::Restore { to } => to,
+                };
+                let _ = ngtm_platform::set_priority_class(pid, to);
+            }
+            self.gov_class_cache.retain(|pid, _| live.contains(pid));
         }
         // 7.2: rules enforcement — pids new to this frame are matched once against the
         // resident rules (exe path + cmdline read per new pid, role_map pattern; the whole
@@ -2531,6 +2585,14 @@ impl ProcessesView {
         // While the run dialog is open it owns the keyboard (design-language.md §6): the
         // command line edits (printable chars, backspace, caret moves), Enter submits,
         // Escape cancels. Search typing stays gated off so keys never leak into the query.
+        // 7.5: the restraint-log modal owns the keyboard — Escape (or Enter) closes it.
+        if self.gov_log_open {
+            if ks.key == "escape" || ks.key == "enter" {
+                self.gov_log_open = false;
+                cx.notify();
+            }
+            return;
+        }
         if self.run_dialog.is_some() {
             match ks.key.as_str() {
                 "escape" => {
@@ -4624,11 +4686,11 @@ impl ProcessesView {
         // 4 items + a separator; the services menu (2.c2) has 3 items, no separator.
         let est_h = match &menu.target {
             MenuTarget::Process { .. } => {
-                // 12 items + three separators: End task/tree/End process | Efficiency mode |
-                // Open file location, Create dump file | Copy path/command line/PID |
-                // Open Folder in Terminal | Suspend/Resume | Apply rules to tree
-                // (7.1/7.3 — appended, earlier positions kept).
-                header_h + 12.0 * item_h + 3.0 * sep_h + pad_h
+                // 14 items + four separators: End task/tree/End process | Efficiency mode |
+                // Open file location, Create dump file | Copy path/command line/PID/Terminal |
+                // Suspend/Resume, Apply rules to tree | Trim working set, Smart restraint log
+                // (7.1/7.3/7.5 — appended, earlier positions kept).
+                header_h + 14.0 * item_h + 4.0 * sep_h + pad_h
             }
             // 5 items + separator: Start/Stop/Restart | Open services, Go to details.
             MenuTarget::Service { .. } => header_h + 5.0 * item_h + sep_h + pad_h,
@@ -4885,6 +4947,49 @@ impl ProcessesView {
                     cx.notify();
                 });
                 panel = panel.child(self.menu_item("Apply rules to tree", false, tree_l, cx));
+                panel = panel.child(
+                    div()
+                        .h(px(1.0))
+                        .mx(px(tokens::spacing::S8))
+                        .my(px(tokens::spacing::S4))
+                        .bg(rgb(theme.line)),
+                );
+                // 7.5: on-demand working-set trim (pages move to standby/pagefile cache —
+                // noted in the status line; batch-aware like suspend, reversible-ish and
+                // non-destructive, so never confirm-gated).
+                let trim_l = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    let pids: Vec<u32> = if this.sel_set.len() > 1 && this.sel_set.contains(&pid) {
+                        this.selected_pids()
+                    } else {
+                        vec![pid]
+                    };
+                    let mut ok = 0usize;
+                    let mut errs = 0usize;
+                    for p in pids {
+                        match ngtm_platform::trim_working_set(p) {
+                            Ok(()) => ok += 1,
+                            Err(_) => errs += 1,
+                        }
+                    }
+                    this.status_msg = Some(if errs == 0 {
+                        format!(
+                            "Trimmed {ok} working set{} (pages moved to standby/pagefile).",
+                            if ok == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        format!("Trim working set: {ok} ok, {errs} denied")
+                    });
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Trim working set", false, trim_l, cx));
+                // 7.5: the governor's ring-buffered audit log (observe before enabling).
+                let log_l = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    this.gov_log_open = true;
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Smart restraint log...", false, log_l, cx));
             }
             MenuTarget::Service {
                 name,
@@ -6304,6 +6409,151 @@ impl ProcessesView {
         layer
     }
 
+    /// 7.5: the smart-restraint audit-log modal — ring-buffer entries newest-first, with
+    /// the dry-run/enabled state of the governor in the subtitle. Same layer idiom as the
+    /// confirm modal (full-window dismiss layer + centered panel).
+    fn gov_log_layer(&self, window: &mut Window, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        if !self.gov_log_open {
+            return div();
+        }
+        let cfg = self.governor.config();
+        let entries: Vec<(u32, String, String, bool)> = self
+            .governor
+            .log()
+            .take(14)
+            .map(|e| {
+                let act = match &e.action {
+                    ngtm_core::governor::GovAction::Demote { from, to } => format!(
+                        "demote {:#06X} -> {:#06X}",
+                        from, to
+                    ),
+                    ngtm_core::governor::GovAction::Restore { to } => {
+                        format!("restore {:#06X}", to)
+                    }
+                };
+                (e.pid, e.name.clone(), act, e.dry_run)
+            })
+            .collect();
+        let subtitle = if !cfg.enabled {
+            "governor disabled — rules.ini [governor] enabled = true opts in".to_string()
+        } else if cfg.dry_run {
+            "dry-run: observing only, nothing applied".to_string()
+        } else {
+            "enforcing".to_string()
+        };
+        let row_h = 18.0f32;
+        let body_h = if entries.is_empty() {
+            row_h
+        } else {
+            entries.len() as f32 * row_h
+        };
+        let w = 380.0f32;
+        let h = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S4 + 14.0 + tokens::spacing::S8
+            + body_h
+            + tokens::spacing::S12
+            + tokens::heights::CTRL_MD as f32;
+        let win = window.bounds().size;
+        let x = ((win.width.as_f32() - w) / 2.0).max(8.0);
+        let y = ((win.height.as_f32() - h) / 2.0).max(8.0);
+        let (dx, dy, dw, dh) = (x, y, w, h);
+        let dismiss = || cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            let ex = event.position.x.as_f32();
+            let ey = event.position.y.as_f32();
+            if !(ex >= dx && ex <= dx + dw && ey >= dy && ey <= dy + dh) {
+                this.gov_log_open = false;
+                cx.notify();
+            }
+        });
+        let mut layer = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(MouseButton::Left, dismiss())
+            .on_mouse_down(MouseButton::Right, dismiss());
+        let done_l = cx.listener(move |this, _, _, cx| {
+            this.gov_log_open = false;
+            cx.notify();
+        });
+        let done = div()
+            .id("gov-log-done")
+            .px(px(tokens::spacing::S12))
+            .h(px(tokens::heights::CTRL_MD))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(theme.accent))
+            .bg(rgb(theme.accent_wash))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(theme.accent))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child("Done")
+            .on_mouse_down(MouseButton::Left, done_l);
+        let mut body = div().flex().flex_col();
+        if entries.is_empty() {
+            body = body.child(
+                div()
+                    .h(px(row_h))
+                    .text_size(px(tokens::type_scale::SECONDARY))
+                    .text_color(rgb(theme.text_tertiary))
+                    .child("No events yet — the log fills as the governor observes."),
+            );
+        } else {
+            for (pid, name, act, dry) in entries {
+                let tag = if dry { "would " } else { "" };
+                body = body.child(
+                    div()
+                        .h(px(row_h))
+                        .text_size(px(tokens::type_scale::SECONDARY))
+                        .text_color(rgb(theme.text))
+                        .child(format!("{tag}{act}: {name} (pid {pid})")),
+                );
+            }
+        }
+        let panel = div()
+            .absolute()
+            .top(px(y))
+            .left(px(x))
+            .w(px(w))
+            .flex()
+            .flex_col()
+            .p(px(DLG_PAD))
+            .bg(rgb(theme.overlay))
+            .rounded(px(tokens::radii::R12))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .shadow_lg()
+            .child(
+                div()
+                    .h(px(DLG_TITLE_H))
+                    .text_size(px(tokens::type_scale::BODY))
+                    .text_color(rgb(theme.text))
+                    .child("Smart restraint log"),
+            )
+            .child(
+                div()
+                    .mb(px(tokens::spacing::S8))
+                    .text_size(px(tokens::type_scale::CAPTION))
+                    .text_color(rgb(theme.text_tertiary))
+                    .child(subtitle),
+            )
+            .child(body)
+            .child(
+                div()
+                    .mt(px(tokens::spacing::S12))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(done),
+            );
+        layer = layer.child(panel);
+        layer
+    }
+
     /// Round 36: toggle the search caret when its 530 ms deadline passes and the view
     /// owns the keyboard (no modal open). Returns true when the caret state changed.
     fn pump_caret_blink(&mut self) -> bool {
@@ -6313,6 +6563,7 @@ impl ProcessesView {
             || self.lock_finder.is_some()
             || self.settings_open
             || self.pending_confirm.is_some()
+            || self.gov_log_open
         {
             return false;
         }
@@ -8204,6 +8455,10 @@ impl Render for ProcessesView {
         if self.pending_confirm.is_some() {
             root = root.child(self.confirm_layer(window, cx));
         }
+        // 7.5 restraint-log modal: same z-layer family.
+        if self.gov_log_open {
+            root = root.child(self.gov_log_layer(window, cx));
+        }
         // Settings dialog (3.1): same z-layer family as the run dialog; they are mutually
         // exclusive in practice (opening one clears the other's trigger).
         if self.settings_open {
@@ -8639,7 +8894,7 @@ mod menu_tests {
 /// row pipeline, so navigation sees a fixed table.
 #[cfg(test)]
 mod keyboard_tests {
-    use super::test_harness::{open_view, sproc, synthetic_frame};
+    use super::test_harness::{open_view, sproc, synthetic_frame, WIN_H};
     use super::*;
     use crate::settings::{Action, KeyChord};
 
@@ -8903,6 +9158,59 @@ mod keyboard_tests {
         assert!(!win.read(|v, _| v.power_tracker.active()), "tracker idle");
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn governor_is_off_by_default_and_dry_run_when_enabled() {
+        let (_app, win) = open_view();
+        let (enabled, dry_run) = win.read(|v, _| {
+            (v.governor.config().enabled, v.governor.config().dry_run)
+        });
+        assert!(!enabled, "governor must be opt-in (roadmap 7.5)");
+        assert!(dry_run, "dry-run first");
+    }
+
+    #[test]
+    fn gov_log_modal_opens_from_menu_and_escape_closes() {
+        let (_app, mut win) = open_view();
+        win.simulate_mouse_down(point(px(400.0), px(150.0)), MouseButton::Left);
+        // Right-click down the list until a process-row menu opens.
+        let mut found = false;
+        for y in [120.0, 160.0, 200.0, 240.0, 280.0, 320.0] {
+            win.simulate_mouse_down(point(px(400.0), px(y)), MouseButton::Right);
+            if win.read(|v, _| v.menu.is_some()) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "menu never opened");
+        // The new items sit at the end of the process menu. The panel renders at the
+        // CLAMPED y (menu.y limited by est_h), so replicate that before computing the
+        // item geometry the renderer uses (padding + header + items + separators).
+        let (mx, my_raw) = win.read(|v, _| (v.menu.as_ref().unwrap().x, v.menu.as_ref().unwrap().y));
+        let item_h = tokens::heights::CTRL_MD as f32;
+        let sep_h = tokens::spacing::S4 as f32 * 2.0 + 1.0;
+        let header_h = 26.0;
+        let pad_h = tokens::spacing::S4 as f32 * 2.0;
+        let est_h = header_h + 14.0 * item_h + 4.0 * sep_h + pad_h;
+        let my = my_raw.min(WIN_H - est_h - 8.0).max(8.0);
+        // Items: 3 End | sep | 1 Eco | sep | 2 dump | sep | 4 copy/term | 1 suspend |
+        // 1 tree | sep | Trim | Log — the log item is the 14th, with four separators
+        // before it.
+        let log_y = my
+            + tokens::spacing::S4 as f32
+            + header_h
+            + 13.0 * item_h
+            + 4.0 * sep_h
+            + item_h / 2.0;
+        win.simulate_mouse_down(point(px(mx + 60.0), px(log_y)), MouseButton::Left);
+        assert!(
+            win.read(|v, _| v.gov_log_open),
+            "Smart restraint log item must open the modal"
+        );
+        // Escape closes it (the modal owns the keyboard while open).
+        win.simulate_keystroke("escape");
+        assert!(!win.read(|v, _| v.gov_log_open), "escape closes the log modal");
     }
 
     #[test]
