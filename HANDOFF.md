@@ -31,6 +31,25 @@
   failed on char count) and added a BOM. Repaired via Python cp1252 reverse-conversion
   (`.git\fix_mojibake.py`) + byte-level BOM strip. NEVER use PS text pipelines on
   source; edit tool or explicit UTF-8 Python scripts only.
+- **Round 28b (owner: "another line by line code review ... pure speed"; telemetry
+  question answered):**
+  1. **GPU Engine raw buffer scan** — the round-28 fix had only removed the *second*
+     copy: `read_ctr(GpuUtil)` still materialized ~437 instance-name Strings per
+     tick. New `read_gpu_engine_raw`/`parse_engine_name_raw` extract LUID + engtype
+     slot straight from the UTF-16 PDH buffer (zero Strings; unit-tested, incl. the
+     `luid_0x` prefix skip). `parse_eng_idx(&str)` replaced by `eng_key_idx(&[u16])`
+     (single source of truth, tests updated).
+  2. `GpuLive.engines` / `PerfHist.gpu_engines` are now `&'static str` labels —
+     engine-label `to_string()` per tick gone; comparisons use `*l == metric`.
+  3. NV_TEMPS: lock held + values copied instead of cloning the vec every tick.
+  4. Dead `big_stat` removed (the only compiler dead-code warning).
+  5. GPU slot option list (`opts`) built only while the menu is open (was every
+     frame on the GPU page).
+  6. Stale poller doc ("every 5 s") corrected to 15 s.
+  - **Telemetry audit:** no ETW/net-worker code (main.rs child, lib.rs) touched
+    since round 4.1-era `c4f6a3d`; build.rs only compiles icon resources — the
+    build process never modifies telemetry code.
+  - Suites platform 68/0/10 (new raw-parse test), UI 187/0; deployed pid 9348.
 - Next: owner visual pass of GPU page (hover readouts now live on slots + fixed mem
   graphs at narrow widths).
 

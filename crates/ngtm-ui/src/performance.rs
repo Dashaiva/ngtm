@@ -57,7 +57,7 @@ pub struct PerfHist {
     pub nets: Vec<VecDeque<[f64; 2]>>,
     pub gpus: Vec<VecDeque<f64>>,
     /// Per GPU: per-engine series (label, ring) in first-seen order.
-    pub gpu_engines: Vec<Vec<(String, VecDeque<f64>)>>,
+    pub gpu_engines: Vec<Vec<(&'static str, VecDeque<f64>)>>,
     /// Per GPU: dedicated/shared usage bytes (memory graph slots).
     pub gpu_ded: Vec<VecDeque<f64>>,
     pub gpu_shared: Vec<VecDeque<f64>>,
@@ -170,7 +170,7 @@ impl PerfHist {
                 } else {
                     let mut q = VecDeque::new();
                     push_cap(&mut q, *v, cap);
-                    self.gpu_engines[i].push((label.clone(), q));
+                    self.gpu_engines[i].push((*label, q));
                 }
             }
             push_cap(&mut self.gpu_ded[i], g.dedicated_bytes as f64, cap);
@@ -767,26 +767,6 @@ fn stat_block_tail(
 }
 
 /// Big-number stat (TM CPU page style): caption over a large value.
-fn big_stat(theme: Theme, label: &str, value: String) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(tokens::spacing::S2))
-        .flex_shrink_0()
-        .child(
-            div()
-                .text_size(px(tokens::type_scale::CAPTION))
-                .text_color(rgb(theme.text_secondary))
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .text_size(px(tokens::type_scale::WINDOW_TITLE))
-                .text_color(rgb(theme.text))
-                .child(value.to_string()),
-        )
-}
-
 /// A toggle chip (Total / Logical processors): active = accent border + wash. The view
 /// attaches the click listener (gpui listeners need `cx` at render time).
 pub fn toggle_chip(theme: Theme, label: &str, active: bool, id: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -1390,14 +1370,14 @@ pub fn page(
                         .and_then(|g| {
                             g.engines
                                 .iter()
-                                .find(|(l, _)| l == metric)
+                                .find(|(l, _)| *l == metric)
                                 .map(|(_, v)| *v)
                         })
                         .unwrap_or(0.0);
                     let series = hist
                         .gpu_engines
                         .get(i)
-                        .and_then(|es| es.iter().find(|(l, _)| l == metric))
+                        .and_then(|es| es.iter().find(|(l, _)| *l == metric))
                         .map(|(_, q)| q.iter().copied().collect())
                         .unwrap_or_default();
                     (series, format!("{:.0}%", cur))
@@ -1687,7 +1667,7 @@ mod tests {
                 util_pct: 30.0,
                 dedicated_bytes: 8 * 1024 * 1024 * 1024,
                 shared_bytes: 0,
-                engines: vec![("3D".to_string(), 12.0)],
+                engines: vec![("3D", 12.0)],
                 temp_c: -1,
             }],
             uptime_ms: 1000,

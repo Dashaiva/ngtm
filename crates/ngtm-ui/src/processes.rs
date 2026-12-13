@@ -2647,7 +2647,7 @@ impl ProcessesView {
                         _ => h
                             .gpu_engines
                             .get(i)
-                            .and_then(|es| es.iter().find(|(l, _)| l == metric))
+                            .and_then(|es| es.iter().find(|(l, _)| *l == metric))
                             .and_then(|(_, q)| q.get(idx))
                             .map(|v| format!("{:.0}%", v)),
                     }
@@ -4158,18 +4158,9 @@ impl Render for ProcessesView {
                     )
             } else if let performance::PerfSel::Gpu(gi) = self.perf_sel {
                 // GPU page: four slot chips; clicking one expands its metric list
-                // (live engine types + the two memory graphs).
-                let mut opts: Vec<String> = self
-                    .perf_snap
-                    .as_ref()
-                    .and_then(|s| s.gpu.get(gi))
-                    .map(|g| g.engines.iter().map(|(l, _)| l.clone()).collect())
-                    .unwrap_or_default();
-                if opts.is_empty() {
-                    opts = ngtm_platform::perf_data::gpu_engine_labels();
-                }
-                opts.push("Dedicated GPU memory".into());
-                opts.push("Shared GPU memory".into());
+                // (live engine types + the two memory graphs). The option list is
+                // only built while a menu is open (round 28 sweep: it used to be
+                // rebuilt every frame on the GPU page).
                 let menu_open = self.gpu_slot_menu;
                 let mut chip_row = div().flex().gap(px(tokens::spacing::S4)).flex_shrink_0();
                 for k in 0..4usize {
@@ -4197,6 +4188,17 @@ impl Render for ProcessesView {
                     .child(chip_row);
                 if let Some(k) = menu_open {
                     let cur = self.gpu_slots[k].clone();
+                    let mut opts: Vec<String> = self
+                        .perf_snap
+                        .as_ref()
+                        .and_then(|s| s.gpu.get(gi))
+                        .map(|g| g.engines.iter().map(|(l, _)| l.to_string()).collect())
+                        .unwrap_or_default();
+                    if opts.is_empty() {
+                        opts = ngtm_platform::perf_data::gpu_engine_labels();
+                    }
+                    opts.push("Dedicated GPU memory".into());
+                    opts.push("Shared GPU memory".into());
                     let mut opt_row = div()
                         .flex()
                         .flex_wrap()

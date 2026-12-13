@@ -955,7 +955,7 @@ pub struct GpuLive {
     pub dedicated_bytes: u64,
     pub shared_bytes: u64,
     /// Per-engine utilization labels (canonical order, see [`ENGINE_LABELS`]).
-    pub engines: Vec<(String, f64)>,
+    pub engines: Vec<(&'static str, f64)>,
     /// Die temperature in °C (-1 = unknown / non-NVIDIA).
     pub temp_c: i32,
 }
@@ -1101,15 +1101,115 @@ fn gpu_agg(agg: &mut Vec<GpuAgg>, l: (u32, u32)) -> &mut GpuAgg {
     agg.last_mut().unwrap()
 }
 
-/// engtype suffix -> ENGINE_LABELS index (None = unknown suffix, skipped; never
-/// observed on real GPUs, and skipping keeps the tick allocation-free).
-fn parse_eng_idx(instance: &str) -> Option<usize> {
-    let i = instance.find("engtype_")? + "engtype_".len();
-    let t = &instance[i..];
+/// engtype suffix (UTF-16, no NUL) -> ENGINE_LABELS index (None = unknown suffix,
+/// skipped; never observed on real GPUs, and skipping keeps the tick
+/// allocation-free). Single source of truth for the raw buffer scanner and tests.
+fn eng_key_idx(t: &[u16]) -> Option<usize> {
     if t.is_empty() {
         return None;
     }
-    ENGINE_LABELS.iter().position(|(k, _)| *k == t)
+    ENGINE_LABELS.iter().position(|(k, _)| {
+        let kb = k.as_bytes();
+        kb.len() == t.len() && kb.iter().enumerate().all(|(i, b)| t[i] as u8 == *b)
+    })
+}
+
+const LUID_KEY: [u16; 7] = [0x6C, 0x75, 0x69, 0x64, 0x5F, 0x30, 0x78]; // "luid_0x"
+const UNDER_0X: [u16; 3] = [0x5F, 0x30, 0x78]; // "_0x"
+const ENGTYPE_KEY: [u16; 8] = [0x65, 0x6E, 0x67, 0x74, 0x79, 0x70, 0x65, 0x5F]; // "engtype_"
+
+fn find_w(s: &[u16], needle: &[u16]) -> Option<usize> {
+    if needle.len() > s.len() {
+        return None;
+    }
+    (0..=s.len() - needle.len()).find(|&i| s[i..i + needle.len()] == *needle)
+}
+
+fn hex8_w(s: &[u16]) -> Option<u32> {
+    if s.len() < 8 {
+        return None;
+    }
+    let mut v = 0u32;
+    for &c in &s[..8] {
+        if c > 0xFF {
+            return None; // non-ASCII can never be a hex digit.
+        }
+        let c = c as u8;
+        let d = match c {
+            b'0'..=b'9' => (c - b'0') as u32,
+            b'a'..=b'f' => (c - b'a' + 10) as u32,
+            b'A'..=b'F' => (c - b'A' + 10) as u32,
+            _ => return None,
+        };
+        v = v * 16 + d;
+    }
+    Some(v)
+}
+
+/// Parse `"pid_123_luid_0xHI_0xLO_phys_0_eng_1_engtype_xxx"` in place (UTF-16LE,
+/// NUL-terminated; PDH guarantees termination). Returns (luid, engtype slot) with
+/// no heap allocation - the hot path never materializes instance names.
+unsafe fn parse_engine_name_raw(
+    name: windows_sys::core::PWSTR,
+) -> Option<((u32, u32), Option<usize>)> {
+    let mut w = [0u16; 192];
+    let mut n = 0;
+    while n < w.len() {
+        let c = *name.add(n);
+        if c == 0 {
+            break;
+        }
+        w[n] = c;
+        n += 1;
+    }
+    let s = &w[..n];
+    let i = find_w(s, &LUID_KEY)? + LUID_KEY.len();
+    let hi = hex8_w(&s[i..])?;
+    let rest = &s[i + 8..];
+    let j = find_w(rest, &UNDER_0X)? + UNDER_0X.len();
+    let lo = hex8_w(&rest[j..])?;
+    let eng = find_w(s, &ENGTYPE_KEY)
+        .map(|k| eng_key_idx(&s[k + ENGTYPE_KEY.len()..]))
+        .flatten();
+    Some(((hi, lo), eng))
+}
+
+/// Raw scan of the `\GPU Engine(*)` buffer: per instance the adapter LUID and
+/// engine-type slot are extracted straight from the UTF-16 name - no instance-name
+/// String is ever materialized (the ~437-instance counter was the last String
+/// factory on the hot path; round 28 sweep, second half).
+unsafe fn read_gpu_engine_raw(h: PDH_HCOUNTER) -> Vec<((u32, u32), Option<usize>, f64)> {
+    let mut size = 0u32;
+    let mut count = 0u32;
+    let rc1 = PdhGetFormattedCounterArrayW(h, 512, &mut size, &mut count, std::ptr::null_mut());
+    if rc1 != PDH_MORE_DATA || count == 0 || size == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size as usize];
+    let rc2 = PdhGetFormattedCounterArrayW(
+        h,
+        512,
+        &mut size,
+        &mut count,
+        buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
+    );
+    if rc2 != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let base = i * 24;
+        if base + 24 > buf.len() {
+            break;
+        }
+        let name =
+            u64::from_ne_bytes(buf[base..base + 8].try_into().unwrap()) as windows_sys::core::PWSTR;
+        let v = f64::from_ne_bytes(buf[base + 16..base + 24].try_into().unwrap());
+        if let Some((l, eng)) = parse_engine_name_raw(name) {
+            out.push((l, eng, v));
+        }
+    }
+    out
 }
 
 /// Canonical engine display labels (the GPU page slot menu falls back to this when
@@ -1496,8 +1596,9 @@ fn fmt_dx_level(fl: u32) -> String {
 }
 
 /// nvidia-smi poller state: die temperature (°C) + total VRAM (bytes), per NVIDIA
-/// GPU in nvidia-smi index order. The poller thread runs every 5 s (cheap query,
-/// off the UI thread); empty vectors = no data yet / non-NVIDIA machine.
+/// GPU in nvidia-smi index order. The poller thread runs every 15 s (round 28:
+/// temps/VRAM totals change slowly; 5 s was churn), off the UI thread; empty
+/// vectors = no data yet / non-NVIDIA machine.
 static NV_TEMPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 static NV_TOTALS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static NV_SMI_SPAWNED: Once = Once::new();
@@ -1644,7 +1745,12 @@ impl PerfData {
         let tx = read_ctr(&self.ctrs, Key::NetTx);
         let ded = read_ctr(&self.ctrs, Key::GpuDed);
         let shared = read_ctr(&self.ctrs, Key::GpuShared);
-        let util = read_ctr(&self.ctrs, Key::GpuUtil);
+        // GPU Engine: raw buffer scan - LUID + engtype slot per instance, zero Strings
+        // (the old path materialized ~437 instance names per tick).
+        let util: Vec<((u32, u32), Option<usize>, f64)> = match self.ctrs.get(&Key::GpuUtil) {
+            Some(h) => unsafe { read_gpu_engine_raw(*h) },
+            None => Vec::new(),
+        };
         let mem_committed = single_ctr(&self.ctrs, Key::MemCommitted);
         let mem_limit = single_ctr(&self.ctrs, Key::MemLimit);
         let mem_cache = single_ctr(&self.ctrs, Key::MemCache);
@@ -1767,20 +1873,17 @@ impl PerfData {
             }
         }
         // Per-engine utilization: max across processes per engine type.
-        for (n, v) in &util {
-            let Some(l) = parse_pdh_luid(n) else {
-                continue;
-            };
-            let e = gpu_agg(&mut agg, l);
+        for (l, eng, v) in &util {
+            let e = gpu_agg(&mut agg, *l);
             e.util = e.util.max(*v);
-            if let Some(idx) = parse_eng_idx(n) {
-                e.seen[idx] = true;
-                e.engs[idx] = e.engs[idx].max(*v);
+            if let Some(idx) = eng {
+                e.seen[*idx] = true;
+                e.engs[*idx] = e.engs[*idx].max(*v);
             }
         }
         let mut ranked = agg;
         ranked.sort_by(|a, b| b.ded.cmp(&a.ded));
-        let temps = NV_TEMPS.lock().map(|t| t.clone()).unwrap_or_default();
+        let temps = NV_TEMPS.lock().ok();
         let mut gpu = vec![GpuLive::default(); self.gpus.len()];
         for (i, g) in gpu.iter_mut().enumerate() {
             if let Some(a) = ranked.get(i) {
@@ -1788,15 +1891,16 @@ impl PerfData {
                 g.shared_bytes = a.shared;
                 g.util_pct = a.util;
                 // ENGINE_LABELS order is the display order - no sort needed.
-                let mut ev: Vec<(String, f64)> = Vec::with_capacity(ENG_N);
+                // &'static str labels: zero allocation per tick (round 28 sweep).
+                let mut ev: Vec<(&'static str, f64)> = Vec::with_capacity(ENG_N);
                 for (idx, seen) in a.seen.iter().enumerate() {
                     if *seen {
-                        ev.push((ENGINE_LABELS[idx].1.to_string(), a.engs[idx]));
+                        ev.push((ENGINE_LABELS[idx].1, a.engs[idx]));
                     }
                 }
                 g.engines = ev;
             }
-            g.temp_c = temps.get(i).copied().unwrap_or(-1);
+            g.temp_c = temps.as_ref().and_then(|t| t.get(i)).copied().unwrap_or(-1);
         }
 
         PerfSnapshot {
@@ -1912,15 +2016,31 @@ mod tests {
 
     #[test]
     fn gpu_engine_type_parse_and_labels() {
-        let inst = "pid_10252_luid_0x00000000_0x00013a0e_phys_0_eng_1_engtype_videodecode";
+        let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
         let pos = |label: &str| ENGINE_LABELS.iter().position(|(_, v)| *v == label).unwrap();
-        assert_eq!(parse_eng_idx(inst), Some(pos("Video Decode")));
-        assert_eq!(parse_eng_idx("pid_1_luid_0x00000000_0x00013a0e_phys_0_eng_0_engtype_3d"), Some(pos("3D")));
-        assert_eq!(parse_eng_idx("pid_1_luid_0x0_phys_0_eng_0"), None);
-        assert_eq!(parse_eng_idx("pid_1_luid_0x0_phys_0_eng_0_engtype_weird_type"), None);
+        assert_eq!(eng_key_idx(&utf16("videodecode")), Some(pos("Video Decode")));
+        assert_eq!(eng_key_idx(&utf16("3d")), Some(pos("3D")));
+        assert_eq!(eng_key_idx(&utf16("")), None);
+        assert_eq!(eng_key_idx(&utf16("weird_type")), None);
         // Canonical display order matches ENGINE_LABELS.
         assert!(pos("3D") < pos("Copy"));
         assert!(pos("Copy") < pos("Video Encode"));
+    }
+
+    #[test]
+    fn engine_name_raw_parse() {
+        let pos = |label: &str| ENGINE_LABELS.iter().position(|(_, v)| *v == label).unwrap();
+        let name = "pid_10252_luid_0x00000000_0x00013a0e_phys_0_eng_1_engtype_videodecode\0";
+        let w: Vec<u16> = name.encode_utf16().collect();
+        let r = unsafe { parse_engine_name_raw(w.as_ptr() as windows_sys::core::PWSTR) }.unwrap();
+        assert_eq!(r.0, (0, 0x00013a0e));
+        assert_eq!(r.1, Some(pos("Video Decode")));
+        // No engtype segment -> None slot (utilization still aggregates by LUID).
+        let name2 = "pid_1_luid_0x00000000_0x00000001_phys_0_eng_0\0";
+        let w2: Vec<u16> = name2.encode_utf16().collect();
+        let r2 = unsafe { parse_engine_name_raw(w2.as_ptr() as windows_sys::core::PWSTR) }.unwrap();
+        assert_eq!(r2.0, (0, 1));
+        assert_eq!(r2.1, None);
     }
 
     #[test]
