@@ -11,7 +11,7 @@ pub mod window_picker;
 #[cfg(windows)]
 pub use window_picker::{
     destroy_highlight, left_button_down, pid_at_cursor, pid_at_screen_point, show_highlight,
-    window_rect_for_pid,
+    start_pick, window_rect_for_pid, PickEvent, PickHandle,
 };
 
 #[cfg(windows)]

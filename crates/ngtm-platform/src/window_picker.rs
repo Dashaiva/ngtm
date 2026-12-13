@@ -142,6 +142,87 @@ pub fn left_button_down() -> bool {
     (unsafe { GetAsyncKeyState(0x01) } & 0x8000u16 as i16) != 0
 }
 
+// ---------------------------------------------------------------------------
+// Hold-to-pick session (background thread: global cursor tracking)
+// ---------------------------------------------------------------------------
+//
+// gpui only delivers mouse events inside its own window, so a view-driven crosshair freezes
+// the moment the pointer leaves NGTM. The pick session therefore rides its own thread:
+// it polls the GLOBAL cursor + button state, paints the overlay from that thread (the
+// overlay's thread_local state stays single-threaded by construction), and reports the
+// outcome over a channel the UI frame pump drains (the shell.rs pattern).
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PickEvent {
+    /// Released over a resolvable window: the owning pid.
+    Done(u32),
+    /// Released over nothing (or the gesture was abandoned): no target.
+    Cancelled,
+}
+
+/// Pure release decision (unit-testable): a target always finishes; a targetless release
+/// finishes the gesture once past the quick-click window (a bare click cancels cleanly
+/// instead of leaving the crosshair armed forever).
+pub fn pick_release_action(target: Option<u32>, elapsed_ms: u128) -> Option<PickEvent> {
+    if let Some(pid) = target {
+        return Some(PickEvent::Done(pid));
+    }
+    if elapsed_ms > 400 {
+        return Some(PickEvent::Cancelled);
+    }
+    None // quick click with no target: stay armed (the button re-press / Esc cancels)
+}
+
+pub struct PickHandle {
+    pub rx: std::sync::mpsc::Receiver<PickEvent>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PickHandle {
+    /// Ask the session thread to wind down (it destroys its own overlay on exit — the
+    /// overlay window belongs to that thread, so the UI must NOT destroy it directly).
+    pub fn stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Arm a hold-to-pick session: the thread tracks the global cursor until the button is
+/// released (Done/Cancelled) or `stop` is called.
+pub fn start_pick() -> PickHandle {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
+    std::thread::Builder::new()
+        .name("ngtm-picker".into())
+        .spawn(move || {
+            let own = std::process::id();
+            let armed = std::time::Instant::now();
+            let mut target: Option<u32> = None;
+            while !stop2.load(Ordering::Relaxed) {
+                let pid = pid_at_cursor().filter(|p| *p != own);
+                if let Some(pid) = pid {
+                    target = Some(pid);
+                    if let Some(rect) = window_rect_for_pid(pid) {
+                        show_highlight(rect);
+                    }
+                }
+                if !left_button_down() {
+                    if let Some(ev) = pick_release_action(target, armed.elapsed().as_millis()) {
+                        let _ = tx.send(ev);
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            // Same thread as the overlay creation — the thread_local teardown is exact.
+            destroy_highlight();
+        })
+        .expect("spawn picker thread");
+    PickHandle { rx, stop }
+}
+
 struct RectFinder {
     pid: u32,
     rect: Option<RECT>,
@@ -389,6 +470,16 @@ mod tests {
         assert_eq!(basename_of(r"C:\Windows\System32\notepad.exe"), "notepad.exe");
         assert_eq!(basename_of("C:/app/bin/tool.exe"), "tool.exe");
         assert_eq!(basename_of("bare.exe"), "bare.exe");
+    }
+
+    #[test]
+    fn release_decision() {
+        // A target always finishes, however fast.
+        assert_eq!(pick_release_action(Some(42), 10), Some(PickEvent::Done(42)));
+        // No target + quick click: stay armed.
+        assert_eq!(pick_release_action(None, 100), None);
+        // No target + dragged-and-dropped nowhere: cancel.
+        assert_eq!(pick_release_action(None, 500), Some(PickEvent::Cancelled));
     }
 
     /// Live smoke (owner machine): the cursor sits somewhere on the desktop — resolve it

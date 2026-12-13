@@ -61,6 +61,16 @@
   Finish clears a conflicting query, expands the target's app group, `select_only` +
   `scroll_handle.scroll_to_item`. Esc / re-press cancels. Tests: 3 platform (pure unwrap
   decisions) + 1 UI state-machine. Overlay render + multi-monitor DPI = owner visual pass.
+- **5.5 FIX (owner report 2026-12-13, same day):** the original gesture was view-driven —
+  gpui only delivers mouse events INSIDE the NGTM window, so the crosshair froze the moment
+  the pointer left and release-outside-window never completed (owner: "drag over an app and
+  it did nothing"; a bare click armed then instant-cancelled). Redesigned: `start_pick()`
+  spawns a session THREAD polling the GLOBAL cursor + `GetAsyncKeyState` every 40 ms; the
+  thread paints the overlay (thread_local stays exact; UI only calls `stop()`) and reports
+  `PickEvent::{Done(pid), Cancelled}` over a channel the frame pump drains (shell.rs pattern).
+  Quick click (<400 ms, no target) stays ARMED (sticky crosshair — click a window to jump,
+  Esc/re-press cancels); targetless release past 400 ms cancels. Status line shows the hint
+  and outcome ("Picked pid N" / "Pick cancelled"). Pure `pick_release_action` test added.
 - **Toolbar geometry after 5.5 (right-anchored slot):** the Pick button (92px + 8 gap) joins
   page_actions, shifting run/end/freeze/switcher LEFT by 100px: RUN 574→474, END 694→594,
   Grouped 360→260, Flat 422→322, Tree 474→374; gear stays 870. Suites 32 + 72/0/11 +
@@ -70,7 +80,9 @@
   (gpui 0.3 has no clean modifier-state hook; menu-open freeze covers the main case).
 - **Next:** Phase 6 (6.1 Ports, 6.2 lock finder, 6.3 Details CWD/env/modules, 6.4 threads/
   wait chains, 6.5 Chromium/WSL attribution, 6.6 --json CLI).
-  5.6 IFEO takeover SKIPPED (needs owner explicit go — mutates system registry).
+  5.6 IFEO takeover: owner decision 2026-12-13 — **push to the END of the project**; when
+  built, the Shift escape hatch AND the Settings toggle must ship together with the feature
+  (no enablement without both).
   Batch Suspend/Resume waits on 7.1 platform NtSuspendProcess (not wired).
 
 ## Previous state — round 29 (tab feature parity: Startup/Services/Users/Details/Process menus)
