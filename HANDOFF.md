@@ -1341,14 +1341,11 @@ Harness-vs-live gaps found by reproduction tests (not assumption):
 
 ## Next task (exact, in order)
 
-1. **Phase 7 build** (`docs/post_parity_roadmap.md` §6): 7.1 suspend/resume DONE (`69e6863`),
-   7.2 topology+rules DONE (`3d7d46b`), 7.3 EcoQoS DONE (`13add29`), 7.4 power plans+
-   keep-awake DONE (this commit). REMAINING: **7.5 opt-in restraint governor** (disabled by
-   default, dry-run + ring-buffer audit log, foreground/whitelist never demoted, pure core
-   state-machine tests) + on-demand EmptyWorkingSet/SetProcessWorkingSetSizeEx menu action;
-   then FULL suite once (`cargo test --release -p ngtm-core -p ngtm-platform -p ngtm-ui
-   -p ngtm-app`), single deploy (Stop-Process ngtm, cargo build --release -p ngtm-app,
-   schtasks /Run /TN "NGTM"), RAM ≤80 MB check, final phase report (present final products only).
+1. **Phase 7 COMPLETE + deployed** (7.1 69e6863, 7.2 3d7d46b, 7.3 13add29, 7.4
+   cfb4211, 7.5 26e9a5). FULL suite 416/0/15 green; single deploy done: pid **3988**,
+   RAM 75.7 MB. Final phase report delivered to owner. Owner visual pass pending (new menu
+   items, governor opt-in via rules.ini [governor]). Next roadmap phase: 8 (bounded flight
+   recorder, pluggable sensors, security) on owner steer.
 2. **Owner to-do (not agent action):** Inno Setup install decision; code-signing cert and
    Scoop bucket deferred by owner — revisit only if owner raises them.
 3. **Optional follow-ups (values-aligned, do not act without steer):** event-driven sampler
