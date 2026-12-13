@@ -318,6 +318,13 @@ pub struct Settings {
     pub freeze_list: bool,
     /// Processes-page view mode (5.2).
     pub view_mode: ViewMode,
+    /// 6.4b: Microsoft symbol-server resolution for stack snapshots (OFF by default —
+    /// remote downloads are opt-in). No settings-dialog row exists for it (the dialog's
+    /// hardcoded test geometry forbids new rows); toggle it from the Threads tab chip or
+    /// by hand in settings.ini.
+    pub symbols_enabled: bool,
+    /// 6.4b: symbol cache dir; empty = the platform default (%LOCALAPPDATA%\NGTM\symbols).
+    pub symbol_cache_dir: String,
     /// Remappable shortcuts (3.2), indexed by [`Action`] as usize; `None` = unassigned.
     pub bindings: [Option<KeyChord>; Action::COUNT],
 }
@@ -337,6 +344,8 @@ impl Default for Settings {
             show_end_button: true,
             freeze_list: false,
             view_mode: ViewMode::Grouped,
+            symbols_enabled: false,
+            symbol_cache_dir: String::new(),
             bindings,
         }
     }
@@ -380,6 +389,8 @@ impl Settings {
                 "show_end_task" => s.show_end_button = parse_bool(value, true),
                 "freeze_list" => s.freeze_list = parse_bool(value, false),
                 "view_mode" => s.view_mode = ViewMode::parse(value),
+                "symbols" => s.symbols_enabled = parse_bool(value, false),
+                "symbol_cache_dir" => s.symbol_cache_dir = value.trim().to_string(),
                 "accent" => {
                     if let Some(color) = parse_hex(value) {
                         if tokens::accents::ALL.contains(&color) {
@@ -396,7 +407,7 @@ impl Settings {
     /// The serialized form (round-trips through [`Settings::parse`]).
     pub fn to_string_form(&self) -> String {
         let mut out = format!(
-            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\nshow_run_task={}\nshow_end_task={}\nfreeze_list={}\nview_mode={}\n",
+            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\nshow_run_task={}\nshow_end_task={}\nfreeze_list={}\nview_mode={}\nsymbols={}\nsymbol_cache_dir={}\n",
             self.theme_mode.as_str(),
             self.accent,
             self.density.as_str(),
@@ -404,7 +415,9 @@ impl Settings {
             self.show_run_button,
             self.show_end_button,
             self.freeze_list,
-            self.view_mode.as_str()
+            self.view_mode.as_str(),
+            self.symbols_enabled,
+            self.symbol_cache_dir
         );
         for action in Action::ALL {
             let chord = self.bindings[action as usize]
@@ -612,6 +625,25 @@ mod tests {
         // Lenient: garbage keeps the default.
         assert!(!Settings::parse("freeze_list=maybe\n").freeze_list);
         assert!(Settings::parse("freeze_list=1\n").freeze_list);
+    }
+
+    #[test]
+    fn symbols_opt_in_round_trips_and_degrades() {
+        // Default: symbol server OFF, cache dir empty (platform default at use time).
+        let s = Settings::default();
+        assert!(!s.symbols_enabled);
+        assert!(s.symbol_cache_dir.is_empty());
+        // Enabled + custom dir round-trips.
+        let on = Settings {
+            symbols_enabled: true,
+            symbol_cache_dir: r"D:\ngtm-sym".to_string(),
+            ..Settings::default()
+        };
+        assert_eq!(Settings::parse(&on.to_string_form()), on);
+        // Lenient: garbage keeps the OFF default.
+        assert!(!Settings::parse("symbols=maybe\n").symbols_enabled);
+        assert!(Settings::parse("symbols=1\n").symbols_enabled);
+        assert_eq!(Settings::parse("symbol_cache_dir=\n").symbol_cache_dir, "");
     }
 
     #[test]

@@ -329,6 +329,9 @@ pub struct ProcessesView {
     details_thread_base: HashMap<u32, u64>,
     details_chains: Option<(u32, Vec<ngtm_platform::WaitChain>)>,
     details_refresh_ctr: u32,
+    /// 6.4b: per-row stack capture — the tid whose frames are shown (toggle) + frames.
+    details_stack_tid: Option<u32>,
+    details_stack_frames: Option<(u32, Vec<ngtm_platform::stacks::StackFrame>)>,
     /// Per-pid CPU% from the latest frame (built in `apply_frame` for the row CPU column;
     /// retained so the Users page can aggregate per session without a second delta pass).
     last_cpu_map: HashMap<u32, f64>,
@@ -1128,6 +1131,8 @@ impl ProcessesView {
             details_thread_base: HashMap::new(),
             details_chains: None,
             details_refresh_ctr: 0,
+            details_stack_tid: None,
+            details_stack_frames: None,
             last_cpu_map: HashMap::new(),
         net_map: HashMap::new(),
         net_worker: None,
@@ -2076,6 +2081,8 @@ impl ProcessesView {
             self.details_threads = None;
             self.details_thread_base.clear();
             self.details_chains = None;
+            self.details_stack_tid = None;
+            self.details_stack_frames = None;
             return;
         };
         if self.details_env.as_ref().map(|e| e.pid) != Some(pid) {
@@ -2100,6 +2107,8 @@ impl ProcessesView {
         {
             self.details_thread_base.clear();
             self.details_chains = None;
+            self.details_stack_tid = None;
+            self.details_stack_frames = None;
             let snap = ngtm_platform::thread_snapshot(pid);
             for t in &snap {
                 self.details_thread_base.entry(t.tid).or_insert(t.cpu_ticks);
@@ -5313,6 +5322,31 @@ impl ProcessesView {
     }
 }
 
+/// Threads sub-tab column helpers (6.4b): a caption header cell and a body cell at a fixed
+/// width. `width == 0` means the flex column (no fixed w).
+fn hdr_cell(theme: tokens::Theme, text: &'static str, width: f32) -> gpui::Div {
+    let mut d = div()
+        .text_size(px(tokens::type_scale::CAPTION))
+        .text_color(rgb(theme.text_tertiary))
+        .child(text);
+    if width > 0.0 {
+        d = d.w(px(width)).flex_shrink_0();
+    } else {
+        d = d.flex_1().min_w(px(0.));
+    }
+    d
+}
+fn row_cell(text: String, width: f32, color: tokens::Color, mono: bool) -> gpui::Div {
+    let mut d = div()
+        .text_size(px(if mono { tokens::type_scale::BODY } else { tokens::type_scale::SECONDARY }))
+        .text_color(rgb(color))
+        .child(text);
+    if width > 0.0 {
+        d = d.w(px(width)).flex_shrink_0();
+    }
+    d
+}
+
 /// Section caption inside the settings dialog (fixed height keeps the dialog estimate exact).
 fn settings_section_label(theme: &tokens::Theme, text: &'static str) -> gpui::Div {
     div()
@@ -6134,9 +6168,20 @@ impl Render for ProcessesView {
                     ))
                 }
                 DetailsTab::Threads => {
-                    // 6.4a: Analyze button (synchronous kernel wait-chain query for the
-                    // selected pid) above the thread rows; cycle rows get the danger wash.
-                    let btn = div()
+                    // 6.4a/6.4b: rendered inline (like the Ports table) because each thread
+                    // row carries a per-row "Stacks" toggle listener. Action row = Analyze
+                    // Wait Chain + the MS-symbol opt-in chip (settings.symbols_enabled).
+                    let tid_w = 70.0_f32;
+                    let start_w = 150.0_f32;
+                    let prio_w = 120.0_f32;
+                    let state_w = 100.0_f32;
+                    let mut tcol = div()
+                        .flex()
+                        .flex_col()
+                        .px(px(tokens::spacing::S16))
+                        .pt(px(tokens::spacing::S8));
+                    // Action row.
+                    let analyze = div()
                         .id(("details-analyze-waits", 0usize))
                         .h(px(tokens::heights::CTRL_MD))
                         .px(px(tokens::spacing::S12))
@@ -6158,21 +6203,203 @@ impl Render for ProcessesView {
                             }
                             cx.notify();
                         }));
-                    let mut tcol = div().flex().flex_col();
+                    let sym_on = self.settings.symbols_enabled;
+                    let sym = div()
+                        .id(("details-symbols", 1usize))
+                        .h(px(tokens::heights::CTRL_MD))
+                        .px(px(tokens::spacing::S12))
+                        .rounded(px(tokens::radii::R8))
+                        .border_1()
+                        .border_color(rgb(if sym_on { theme.accent } else { theme.line_strong }))
+                        .bg(rgb(if sym_on { theme.accent_wash } else { theme.window }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(tokens::type_scale::SECONDARY))
+                        .text_color(rgb(if sym_on { theme.accent } else { theme.text }))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(theme.wash)))
+                        .child(if sym_on { "MS symbols: on" } else { "MS symbols: off" })
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            this.settings.symbols_enabled = !this.settings.symbols_enabled;
+                            this.apply_settings(cx);
+                        }));
                     tcol = tcol.child(
                         div()
                             .flex()
-                            .px(px(tokens::spacing::S16))
-                            .pt(px(tokens::spacing::S8))
-                            .child(btn),
+                            .gap_2()
+                            .mb(px(tokens::spacing::S12))
+                            .child(analyze)
+                            .child(sym),
                     );
-                    tcol = tcol.child(details_page::threads_page(
-                        theme,
-                        self.details.as_ref(),
-                        self.details_threads.as_ref(),
-                        &self.details_thread_base,
-                        self.details_chains.as_ref(),
-                    ));
+                    // Body: captions or the thread table + chains.
+                    match self.details.as_ref() {
+                        None => tcol = tcol.child(details_page::caption(
+                            theme,
+                            "Select a process on the Processes page, then open Details.".to_string(),
+                        )),
+                        Some(d) => {
+                            if d.vanished() {
+                                tcol = tcol.child(details_page::caption(
+                                    theme,
+                                    "This process is no longer in the process table.".to_string(),
+                                ));
+                            }
+                            match self.details_threads.as_ref() {
+                                None => tcol = tcol.child(details_page::caption(
+                                    theme,
+                                    "Thread list unavailable.".to_string(),
+                                )),
+                                Some((_, list)) if list.is_empty() => {
+                                    tcol = tcol.child(details_page::caption(
+                                        theme,
+                                        "No threads readable.".to_string(),
+                                    ))
+                                }
+                                Some((_, list)) => {
+                                    let cycle_tids: Vec<u32> = self
+                                        .details_chains
+                                        .as_ref()
+                                        .map(|(_, cs)| {
+                                            cs.iter().filter(|c| c.cycle).map(|c| c.tid).collect()
+                                        })
+                                        .unwrap_or_default();
+                                    let head = div()
+                                        .flex()
+                                        .items_center()
+                                        .mb(px(tokens::spacing::S8))
+                                        .child(hdr_cell(theme, "TID", tid_w))
+                                        .child(hdr_cell(theme, "Start", start_w))
+                                        .child(hdr_cell(theme, "Priority", prio_w))
+                                        .child(hdr_cell(theme, "State", state_w))
+                                        .child(hdr_cell(theme, "CPU (since open)", 0.0));
+                                    tcol = tcol.child(head);
+                                    for t in list {
+                                        let in_cycle = cycle_tids.contains(&t.tid);
+                                        let baseline =
+                                            self.details_thread_base.get(&t.tid).copied().unwrap_or(t.cpu_ticks);
+                                        let delta = t.cpu_ticks.saturating_sub(baseline);
+                                        let mut row = div()
+                                            .flex()
+                                            .items_center()
+                                            .mb(px(tokens::spacing::S4));
+                                        if in_cycle {
+                                            row = row.bg(rgb(theme.danger_surface));
+                                        }
+                                        let tid_color = if in_cycle { theme.danger } else { theme.text };
+                                        row = row
+                                            .child(row_cell(t.tid.to_string(), tid_w, tid_color, true))
+                                            .child(row_cell(format!("{:#018x}", t.start_address), start_w, theme.text_tertiary, false))
+                                            .child(row_cell(details_page::priority_label(t.priority), prio_w, theme.text, false))
+                                            .child(row_cell(if t.terminated { "Terminated".to_string() } else { "Running".to_string() }, state_w, if t.terminated { theme.text_tertiary } else { theme.text }, false))
+                                            .child(div().flex_1().min_w(px(0.)).text_size(px(tokens::type_scale::SECONDARY)).text_color(rgb(theme.text)).child(details_page::format_cpu_time(delta)));
+                                        // Per-row Stacks toggle.
+                                        let stacks_on = self.details_stack_tid == Some(t.tid);
+                                        let tid = t.tid; // Copy into the listener (no borrow escapes).
+                                        let st = div()
+                                            .id(("thread-stacks", t.tid))
+                                            .flex_shrink_0()
+                                            .ml(px(tokens::spacing::S8))
+                                            .px(px(tokens::spacing::S8))
+                                            .h(px(tokens::heights::CTRL_MD))
+                                            .rounded(px(tokens::radii::R8))
+                                            .border_1()
+                                            .border_color(rgb(if stacks_on { theme.accent } else { theme.line_strong }))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(tokens::type_scale::SECONDARY))
+                                            .text_color(rgb(if stacks_on { theme.accent } else { theme.text }))
+                                            .cursor_pointer()
+                                            .hover(|d| d.bg(rgb(theme.wash)))
+                                            .child(if stacks_on { "Hide" } else { "Stacks" })
+                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                if this.details_stack_tid == Some(tid) {
+                                                    this.details_stack_tid = None;
+                                                    this.details_stack_frames = None;
+                                                } else if let Some(pid) = this.selected {
+                                                    let mut opts = ngtm_platform::stacks::StackOptions::default();
+                                                    opts.symbols = this.settings.symbols_enabled;
+                                                    if !this.settings.symbol_cache_dir.is_empty() {
+                                                        opts.cache_dir = Some(this.settings.symbol_cache_dir.clone());
+                                                    }
+                                                    this.details_stack_tid = Some(tid);
+                                                    this.details_stack_frames = Some((
+                                                        tid,
+                                                        ngtm_platform::stacks::thread_stack(pid, tid, &opts),
+                                                    ));
+                                                }
+                                                cx.notify();
+                                            }));
+                                        row = row.child(st);
+                                        tcol = tcol.child(row);
+                                        // Frames under the toggled row.
+                                        if stacks_on {
+                                            match self.details_stack_frames.as_ref() {
+                                                None => tcol = tcol.child(details_page::caption(theme, "Stack unavailable.".to_string())),
+                                                Some((_, frames)) if frames.is_empty() => {
+                                                    tcol = tcol.child(details_page::caption(theme, "No frames (thread may have exited).".to_string()))
+                                                }
+                                                Some((_, frames)) => {
+                                                    for (i, f) in frames.iter().enumerate() {
+                                                        let label = match (&f.module, &f.symbol) {
+                                                            (Some(m), Some(s)) => format!("{m}!{s}"),
+                                                            (Some(m), None) => format!("{m}+{:#x}", f.offset),
+                                                            (None, Some(s)) => s.clone(),
+                                                            (None, None) => format!("{:#x}", f.ip),
+                                                        };
+                                                        tcol = tcol.child(
+                                                            div()
+                                                                .flex()
+                                                                .pl(px(40.0))
+                                                                .mb(px(tokens::spacing::S4))
+                                                                .text_size(px(tokens::type_scale::SECONDARY))
+                                                                .text_color(rgb(theme.text_secondary))
+                                                                .child(format!("#{i}  {label}")),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Wait-chain section.
+                    if let Some((_, cs)) = self.details_chains.as_ref() {
+                        tcol = tcol.child(
+                            div()
+                                .mt(px(tokens::spacing::S12))
+                                .mb(px(tokens::spacing::S8))
+                                .text_size(px(tokens::type_scale::CAPTION))
+                                .text_color(rgb(theme.text_tertiary))
+                                .child("Wait chains"),
+                        );
+                        if cs.is_empty() {
+                            tcol = tcol.child(details_page::caption(theme, "No wait chains reported.".to_string()));
+                        }
+                        for c in cs {
+                            let mut parts: Vec<String> = vec![format!("TID {}", c.tid)];
+                            for n in &c.nodes {
+                                match n.type_name {
+                                    "Thread" => parts.push(format!("Thread (pid {}, tid {})", n.pid, n.tid)),
+                                    _ => match &n.object_name {
+                                        Some(name) => parts.push(format!("{} {}", n.type_name, name)),
+                                        None => parts.push(n.type_name.to_string()),
+                                    },
+                                }
+                            }
+                            let line = parts.join(" \u{2192} ");
+                            let mut crow = div().flex().items_center().mb(px(tokens::spacing::S4));
+                            if c.cycle {
+                                crow = crow.bg(rgb(theme.danger_surface));
+                            }
+                            crow = crow
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(tokens::type_scale::SECONDARY)).text_color(rgb(if c.cycle { theme.danger } else { theme.text })).child(line))
+                                .child(div().flex_shrink_0().text_size(px(tokens::type_scale::SECONDARY)).text_color(rgb(theme.danger)).child(if c.cycle { "\u{26a0} deadlock" } else { "" }));
+                            tcol = tcol.child(crow);
+                        }
+                    }
                     sheet = sheet.child(tcol);
                 }
             }
@@ -10471,6 +10698,25 @@ mod details_page_tests {
         let nch = win.read(|v, _| v.details_chains.as_ref().map(|(_, c)| c.len()));
         assert!(nch.unwrap_or(0) > 0, "own wait chains must report");
         win.draw(); // chain section renders
+        // 6.4b: per-row stack capture on a live own-process thread (symbols off).
+        let tid = win.read(|v, _| {
+            v.details_threads
+                .as_ref()
+                .and_then(|(_, t)| t.first().map(|t| t.tid))
+        });
+        win.update(|v, _, cx| {
+            if let (Some(pid), Some(tid)) = (v.selected, tid) {
+                v.details_stack_tid = Some(tid);
+                v.details_stack_frames = Some((
+                    tid,
+                    ngtm_platform::stacks::thread_stack(pid, tid, &ngtm_platform::stacks::StackOptions::default()),
+                ));
+            }
+            cx.notify();
+        });
+        let nframes = win.read(|v, _| v.details_stack_frames.as_ref().map(|(_, f)| f.len()));
+        assert!(nframes.unwrap_or(0) > 0, "own thread stack must yield frames");
+        win.draw(); // frame list renders
         // Vanished pid: the tab degrades to the empty caption, never panics.
         win.update(|v, _, _| {
             v.selected = Some(u32::MAX);

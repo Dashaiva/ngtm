@@ -50,8 +50,23 @@
   danger wash + ⚠ deadlock tag, 2 s refresh via the frame pump (Ports-pattern counter, only
   while the tab is open). Hermetic two-thread mutex deadlock test verifies cycle detection.
   Suites: platform 90/0/12 (+3), ui 225/0/1 (+2).
-- **Next:** 6.4b dbghelp stack snapshots (symbols off by default), 6.5 Chromium/WSL
-  attribution, 6.6 --json CLI. Then FULL suite + single phase-end deploy.
+- **6.4b stack snapshots (this round):** platform `stacks.rs` — dynamic dbghelp.dll
+  (LoadLibraryW+GetProcAddress, OnceLock cache; NO static import — RAM ceiling) with
+  StackWalk64/SymInitialize/SymFromAddr/SymCleanup. x64: suspend → GetThreadContext
+  (CONTEXT_ALL_AMD64) → seed frame RIP/RSP/RBP (AddrModeFlat=3) → walk (NULL fn-table
+  routines = pure context walk) → resume on every path. Read callback is chunked 4 KB
+  (6.3 page-boundary rule). Module attribution via psapi (EnumProcessModulesEx +
+  GetModuleInformation + GetModuleBaseNameW, Win32_System_ProcessStatus feature). Symbol
+  server OFF by default: `StackOptions.symbols` + `SRV*<cache>*https://msdl.microsoft.com/
+  download/symbols`, cache %LOCALAPPDATA%\NGTM\symbols. Settings: `symbols=` +
+  `symbol_cache_dir=` ini keys (NO dialog row — hardcoded test geometry forbids it; the
+  Threads tab carries an "MS symbols" toggle chip that persists through settings.ini).
+  UI: Threads tab rendered inline in processes.rs (per-row Stacks buttons need listeners;
+  pure `threads_page` removed, `priority_label`+`caption` kept). Hermetic tests: parked
+  sibling-thread walk yields frames; bogus pid/tid degrade empty; symbols default off;
+  settings round-trip; harness test captures a live own-thread stack.
+- **Next:** 6.5 Chromium/WSL attribution, 6.6 --json CLI. Then FULL suite + single
+  phase-end deploy.
 
 ## Current state (2026-12-13) — round 30 (post-roadmap Phase 5: power-user UX)
 

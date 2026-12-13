@@ -31,6 +31,7 @@ pub use proc_inspect::{dir_exists, modules, peb_info, ModuleInfo, PebInfo};
 
 #[cfg(windows)]
 pub mod threads;
+pub mod stacks;
 #[cfg(windows)]
 pub use threads::{thread_snapshot, wait_chains, ThreadInfo, WaitChain, WaitNode};
 
