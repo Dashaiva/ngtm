@@ -46,6 +46,7 @@ fn main() {
         "--svc" => svc_cli(&args),
         "--close-handle" => close_handle_cli(&args),
         "--net-worker" => net_worker_cli(&args),
+        "--disk-worker" => disk_worker_cli(&args),
         "--hist" => {
             let ticks = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
             hist(ticks);
@@ -209,6 +210,26 @@ fn net_worker_cli(args: &[String]) {
     let code = match (args.get(2), args.get(3)) {
         (Some(out), Some(pid)) => match pid.parse::<u32>() {
             Ok(p) => ngtm_platform::net_worker::run_net_worker_child(
+                std::path::Path::new(out),
+                p,
+                None,
+                args.get(4).map(std::path::Path::new),
+            ),
+            Err(_) => 2,
+        },
+        _ => 2,
+    };
+    std::process::exit(code);
+}
+
+/// Headless disk-activity mode (8.2 on-demand UAC): `ngtm --disk-worker <outfile> <parent-pid> [stopflag]`.
+/// The elevated child that streams per-(pid, path) file-IO deltas to `outfile` for the
+/// parent UI. Same contract as [`net_worker_cli`]: never a window, never the mutex;
+/// 0 = clean stop, 1 = ETW session could not start (DISKERR line in the file), 2 = usage.
+fn disk_worker_cli(args: &[String]) {
+    let code = match (args.get(2), args.get(3)) {
+        (Some(out), Some(pid)) => match pid.parse::<u32>() {
+            Ok(p) => ngtm_platform::disk_worker::run_disk_worker_child(
                 std::path::Path::new(out),
                 p,
                 None,

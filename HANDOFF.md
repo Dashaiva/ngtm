@@ -127,8 +127,20 @@
   zero-dep so the heap ceiling is a STRUCTURAL bound (`cap * size_of::<Bucket>()` — VecDeque is
   a contiguous ring), not a live heap-walk. GOTCHA: `[SpikeContributor::default(); n]` needs
   Copy — build the 3-array via `empty3()`. Next: 8.2 per-file disk paths.
-- **Phase 8 remaining** (roadmap §7): 8.2 per-file disk paths → 8.3 sensor bridge →
-  8.4 multi-tray/mini-graphs → 8.5 trust/privacy/Autoruns-lite. Per-chunk protocol unchanged
+- **Phase 8.2 PER-FILE DISK PATHS LANDED (this round):** platform `disk_worker.rs` mirrors
+  `net_worker` (on-demand UAC child): Kernel-File `{EDD08927-…}` + Kernel-Disk
+  `{C7BDE69A-…}` (verified via `logman query providers`), one real-time session +
+  `EnableTraceEx2` on both, per-(pid, path) aggregation → `FILEIO` lines ~1 Hz; parent
+  start/tail/stop + background runas launch. `main.rs --disk-worker` CLI. UI: "Disk
+  Activity..." process-menu item (15th; est_h 14→15), modal panel (rows + status +
+  Retry-elevation fallback for declined UAC), Escape closes, worker torn down on close,
+  apply_frame drain. Tests: platform disk_worker 6, ui disk_panel 1 + gov est_h update.
+  GOTCHAs: `parent_alive` must NOT TerminateProcess the parent (copy net_worker's
+  OpenProcess+CloseHandle); FILEIO parse needs `splitn(5)`. R3 caveat: Kernel-File payload
+  layout is community-reported, unverified live (like 4.1 net) — first elevated run is the
+  empirical decode.
+- **Phase 8 remaining** (roadmap §7): 8.3 sensor bridge (nvml/ADLX/HWiNFO) → 8.4
+  multi-tray/mini-graphs → 8.5 trust/privacy/Autoruns-lite. Per-chunk protocol unchanged
   (targeted tests → HANDOFF + memory + commit); close with ONE full suite + single deploy +
   RAM ≤80 MB check + final report.
 

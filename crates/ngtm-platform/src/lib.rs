@@ -91,6 +91,7 @@ pub use rule_actions::{
 #[cfg(windows)]
 pub mod launch;
 pub mod net_worker;
+pub mod disk_worker;
 #[cfg(windows)]
 pub use launch::{run_elevated_wait, run_new_task, LaunchResult};
 

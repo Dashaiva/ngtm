@@ -270,6 +270,14 @@ pub struct ProcessesView {
     gov_class_cache: HashMap<u32, u32>,
     /// 7.5: the audit-log modal (menu item "Smart restraint log...").
     gov_log_open: bool,
+    /// 8.2: Disk Activity panel (menu item "Disk Activity..."). The elevated ETW file-IO
+    /// worker runs ONLY while this is open (idle overhead 0%); closed = torn down.
+    disk_panel_open: bool,
+    disk_worker: Option<ngtm_platform::disk_worker::DiskWorker>,
+    /// (pid, path, read_bytes, write_bytes) accumulated for the open panel session.
+    disk_rows: Vec<(u32, String, u64, u64)>,
+    disk_status: Option<String>,
+    disk_launch_failed: bool,
     /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
     /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
     run_dialog: Option<RunDialog>,
@@ -1196,6 +1204,11 @@ impl ProcessesView {
             ),
             gov_class_cache: HashMap::new(),
             gov_log_open: false,
+            disk_panel_open: false,
+            disk_worker: None,
+            disk_rows: Vec::new(),
+            disk_status: None,
+            disk_launch_failed: false,
             run_dialog: None,
             lock_finder: None,
             settings,
@@ -1551,6 +1564,56 @@ impl ProcessesView {
             self.net_snapshot.clear();
             self.status_msg =
                 Some("net worker: the tail stream ended; Net is off (toggle again)".to_string());
+        }
+        // 8.2: drain the disk worker while the panel is open — pending-launch resolution,
+        // window updates, and dead-child/tail-finished degradation (same shape as net).
+        if self.disk_panel_open {
+            let disk_died = self
+                .disk_worker
+                .as_ref()
+                .map(ngtm_platform::disk_worker::disk_worker_exited)
+                .unwrap_or(false);
+            if let Some(w) = self.disk_worker.as_mut() {
+                let resolved = w.launch_rx.as_ref().and_then(|lrx| lrx.try_recv().ok());
+                if let Some(launch) = resolved {
+                    match launch {
+                        ngtm_platform::disk_worker::LaunchResult::Ok(lw) => {
+                            w.adopt_launched(lw);
+                            self.disk_status =
+                                Some("Collecting file IO (administrator)...".to_string());
+                        }
+                        ngtm_platform::disk_worker::LaunchResult::Err(e) => {
+                            self.disk_launch_failed = true;
+                            self.disk_status = Some(e);
+                        }
+                    }
+                }
+            }
+            if disk_died {
+                if let Some(w) = self.disk_worker.take() {
+                    ngtm_platform::disk_worker::stop_disk_worker(w);
+                }
+                self.disk_rows.clear();
+                self.disk_status = Some("Disk worker ended unexpectedly.".to_string());
+            } else if let Some(w) = self.disk_worker.as_ref() {
+                while let Ok(ev) = w.rx.try_recv() {
+                    match ev {
+                        ngtm_platform::disk_worker::DiskUpdate::Files(rows) => {
+                            for (pid, path, r, wr) in rows {
+                                ngtm_platform::disk_worker::aggregate_window(
+                                    &mut self.disk_rows, pid, &path, r, wr,
+                                );
+                            }
+                            self.disk_rows
+                                .sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)));
+                            self.disk_rows.truncate(200);
+                        }
+                        ngtm_platform::disk_worker::DiskUpdate::Status(m) => {
+                            self.disk_status = Some(m)
+                        }
+                    }
+                }
+            }
         }
         // 2.c3: the svchost display map is built once, lazily, on the first frame that
         // contains an svchost (a one-time ~100 ms SCM pass, cached; `load_services`
@@ -2592,6 +2655,14 @@ impl ProcessesView {
             if ks.key == "escape" || ks.key == "enter" {
                 self.gov_log_open = false;
                 cx.notify();
+            }
+            return;
+        }
+        // 8.2: the Disk Activity modal owns the keyboard — Escape closes it (stops the
+        // elevated worker).
+        if self.disk_panel_open {
+            if ks.key == "escape" {
+                self.close_disk_panel(cx);
             }
             return;
         }
@@ -4720,11 +4791,11 @@ impl ProcessesView {
         // 4 items + a separator; the services menu (2.c2) has 3 items, no separator.
         let est_h = match &menu.target {
             MenuTarget::Process { .. } => {
-                // 14 items + four separators: End task/tree/End process | Efficiency mode |
+                // 15 items + four separators: End task/tree/End process | Efficiency mode |
                 // Open file location, Create dump file | Copy path/command line/PID/Terminal |
-                // Suspend/Resume, Apply rules to tree | Trim working set, Smart restraint log
-                // (7.1/7.3/7.5 — appended, earlier positions kept).
-                header_h + 14.0 * item_h + 4.0 * sep_h + pad_h
+                // Suspend/Resume, Apply rules to tree | Trim working set, Smart restraint log |
+                // Disk Activity (7.1/7.3/7.5/8.2 — appended, earlier positions kept).
+                header_h + 15.0 * item_h + 4.0 * sep_h + pad_h
             }
             // 5 items + separator: Start/Stop/Restart | Open services, Go to details.
             MenuTarget::Service { .. } => header_h + 5.0 * item_h + sep_h + pad_h,
@@ -5024,6 +5095,13 @@ impl ProcessesView {
                     cx.notify();
                 });
                 panel = panel.child(self.menu_item("Smart restraint log...", false, log_l, cx));
+                // 8.2: on-demand per-file disk activity (elevated ETW; the worker runs only
+                // while the panel is open, torn down on close).
+                let disk_l = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    this.open_disk_panel(cx);
+                });
+                panel = panel.child(self.menu_item("Disk Activity...", false, disk_l, cx));
             }
             MenuTarget::Service {
                 name,
@@ -6588,6 +6666,32 @@ impl ProcessesView {
         layer
     }
 
+    /// 8.2: open the Disk Activity panel and start the elevated worker (background UAC
+    /// launch; the panel shows a retry prompt if elevation is declined).
+    fn open_disk_panel(&mut self, cx: &mut gpui::Context<Self>) {
+        self.disk_panel_open = true;
+        self.disk_rows.clear();
+        self.disk_launch_failed = false;
+        self.disk_status = Some("Starting disk activity collection...".to_string());
+        match ngtm_platform::disk_worker::start_disk_worker() {
+            Ok(w) => self.disk_worker = Some(w),
+            Err(e) => {
+                self.disk_launch_failed = true;
+                self.disk_status = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 8.2: close the panel and tear the worker down (stop-flag file = graceful unwind).
+    fn close_disk_panel(&mut self, cx: &mut gpui::Context<Self>) {
+        self.disk_panel_open = false;
+        if let Some(w) = self.disk_worker.take() {
+            ngtm_platform::disk_worker::stop_disk_worker(w);
+        }
+        cx.notify();
+    }
+
     /// Round 36: toggle the search caret when its 530 ms deadline passes and the view
     /// owns the keyboard (no modal open). Returns true when the caret state changed.
     fn pump_caret_blink(&mut self) -> bool {
@@ -6598,6 +6702,7 @@ impl ProcessesView {
             || self.settings_open
             || self.pending_confirm.is_some()
             || self.gov_log_open
+            || self.disk_panel_open
         {
             return false;
         }
@@ -6607,6 +6712,155 @@ impl ProcessesView {
         self.caret_on = !self.caret_on;
         self.caret_deadline = std::time::Instant::now() + std::time::Duration::from_millis(530);
         true
+    }
+
+    /// 8.2: the Disk Activity modal — per-(pid, path) file IO accumulated while the panel
+    /// is open. Same layer idiom as the restraint-log modal; a retry button replaces Done
+    /// when the elevated launch was declined (unelevated fallback prompt).
+    fn disk_panel_layer(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        if !self.disk_panel_open {
+            return div();
+        }
+        let mib = 1024.0 * 1024.0;
+        let rows: Vec<(u32, String, String, String)> = self
+            .disk_rows
+            .iter()
+            .take(14)
+            .map(|(pid, path, r, w)| {
+                (
+                    *pid,
+                    path.clone(),
+                    format!("{:.1}", *r as f64 / mib),
+                    format!("{:.1}", *w as f64 / mib),
+                )
+            })
+            .collect();
+        let row_h = 18.0f32;
+        let body_h = if rows.is_empty() {
+            row_h * 2.0
+        } else {
+            rows.len() as f32 * row_h
+        };
+        let w = 560.0f32;
+        let h = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S4 + 14.0 + tokens::spacing::S8
+            + body_h + tokens::spacing::S12 + tokens::heights::CTRL_MD as f32;
+        let win = window.bounds().size;
+        let x = ((win.width.as_f32() - w) / 2.0).max(8.0);
+        let y = ((win.height.as_f32() - h) / 2.0).max(8.0);
+        let (dx, dy, dw, dh) = (x, y, w, h);
+        let dismiss = || cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            let ex = event.position.x.as_f32();
+            let ey = event.position.y.as_f32();
+            if !(ex >= dx && ex <= dx + dw && ey >= dy && ey <= dy + dh) {
+                this.close_disk_panel(cx);
+            }
+        });
+        let mut layer = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(MouseButton::Left, dismiss())
+            .on_mouse_down(MouseButton::Right, dismiss());
+        let done_l = cx.listener(move |this, _, _, cx| {
+            this.close_disk_panel(cx);
+        });
+        let done = div()
+            .id("disk-panel-done")
+            .px(px(tokens::spacing::S12))
+            .h(px(tokens::heights::CTRL_MD))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(theme.accent))
+            .bg(rgb(theme.accent_wash))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(theme.text))
+            .child("Done")
+            .on_mouse_down(MouseButton::Left, done_l);
+        let retry_l = cx.listener(move |this, _, _, cx| {
+            this.open_disk_panel(cx);
+        });
+        let retry = div()
+            .id("disk-panel-retry")
+            .px(px(tokens::spacing::S12))
+            .h(px(tokens::heights::CTRL_MD))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(theme.accent))
+            .bg(rgb(theme.accent_wash))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(theme.text))
+            .child("Retry elevation")
+            .on_mouse_down(MouseButton::Left, retry_l);
+        let mut panel = div()
+            .absolute()
+            .top(px(y))
+            .left(px(x))
+            .w(px(w))
+            .h(px(h))
+            .flex()
+            .flex_col()
+            .p(px(DLG_PAD))
+            .rounded(px(tokens::radii::R12))
+            .bg(rgb(theme.card))
+            .border_1()
+            .border_color(rgb(theme.line_strong));
+        panel = panel.child(
+            div()
+                .text_size(px(tokens::type_scale::WINDOW_TITLE))
+                .text_color(rgb(theme.text))
+                .child("Disk Activity"),
+        );
+        let sub = self
+            .disk_status
+            .clone()
+            .unwrap_or_else(|| "Collecting file IO...".to_string());
+        panel = panel.child(
+            div()
+                .mt(px(tokens::spacing::S4))
+                .mb(px(tokens::spacing::S8))
+                .text_size(px(tokens::type_scale::CAPTION))
+                .text_color(rgb(theme.text_secondary))
+                .child(sub),
+        );
+        if rows.is_empty() && !self.disk_launch_failed {
+            panel = panel.child(
+                div()
+                    .text_size(px(tokens::type_scale::SECONDARY))
+                    .text_color(rgb(theme.text_tertiary))
+                    .child("No file activity yet — waiting for ETW events..."),
+            );
+        }
+        for (pid, path, r, wv) in rows {
+            panel = panel.child(
+                div()
+                    .h(px(row_h))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(tokens::type_scale::SECONDARY))
+                    .text_color(rgb(theme.text))
+                    .child(format!("{pid}"))
+                    .child(div().flex_1().truncate().child(path))
+                    .child(format!("R {r} · W {wv} MiB/s")),
+            );
+        }
+        panel = panel.child(
+            div()
+                .mt(px(tokens::spacing::S12))
+                .flex()
+                .justify_end()
+                .child(if self.disk_launch_failed { retry } else { done }),
+        );
+        layer = layer.child(panel);
+        layer
     }
 }
 
@@ -6636,6 +6890,7 @@ impl Render for ProcessesView {
             && !self.settings_open
             && self.pending_confirm.is_none()
             && !self.gov_log_open
+            && !self.disk_panel_open
         {
             self.query = String::new();
         }
@@ -8537,6 +8792,10 @@ impl Render for ProcessesView {
         if self.gov_log_open {
             root = root.child(self.gov_log_layer(window, cx));
         }
+        // 8.2 Disk Activity modal: same z-layer family.
+        if self.disk_panel_open {
+            root = root.child(self.disk_panel_layer(window, cx));
+        }
         // Settings dialog (3.1): same z-layer family as the run dialog; they are mutually
         // exclusive in practice (opening one clears the other's trigger).
         if self.settings_open {
@@ -9319,10 +9578,10 @@ mod keyboard_tests {
         let sep_h = tokens::spacing::S4 as f32 * 2.0 + 1.0;
         let header_h = 26.0;
         let pad_h = tokens::spacing::S4 as f32 * 2.0;
-        let est_h = header_h + 14.0 * item_h + 4.0 * sep_h + pad_h;
+        let est_h = header_h + 15.0 * item_h + 4.0 * sep_h + pad_h;
         let my = my_raw.min(WIN_H - est_h - 8.0).max(8.0);
         // Items: 3 End | sep | 1 Eco | sep | 2 dump | sep | 4 copy/term | 1 suspend |
-        // 1 tree | sep | Trim | Log — the log item is the 14th, with four separators
+        // 1 tree | sep | Trim | Log | Disk — the log item is the 14th, with four separators
         // before it.
         let log_y = my
             + tokens::spacing::S4 as f32
@@ -9338,6 +9597,29 @@ mod keyboard_tests {
         // Escape closes it (the modal owns the keyboard while open).
         win.simulate_keystroke("escape");
         assert!(!win.read(|v, _| v.gov_log_open), "escape closes the log modal");
+    }
+
+    /// 8.2: the Disk Activity panel renders (without spawning the elevated worker — no UAC
+    /// in tests) and Escape closes it. The worker launch itself is covered by the platform
+    /// disk_worker tests; this proves the UI layer + keyboard ownership.
+    #[test]
+    fn disk_panel_renders_and_escape_closes() {
+        let (_app, mut win) = open_view();
+        win.update(|v, window, cx| {
+            v.focus_root(window, cx);
+            v.disk_panel_open = true;
+            v.disk_status = Some("test status".to_string());
+            v.disk_rows
+                .push((42, "C:\\a.txt".to_string(), 1024 * 1024, 2 * 1024 * 1024));
+            cx.notify();
+        });
+        win.draw();
+        assert!(win.read(|v, _| v.disk_panel_open));
+        win.simulate_keystroke("escape");
+        assert!(
+            !win.read(|v, _| v.disk_panel_open),
+            "escape closes the disk panel"
+        );
     }
 
     #[test]
