@@ -1296,6 +1296,9 @@ impl ProcessesView {
     }
 
     /// Re-order rows by the current sort (None = natural order, straight from the frame).
+    /// The clone stays: it runs once per sampler tick (~500 small rows at 1 Hz -
+    /// negligible), and a swap-based variant corrupts `natural` for the next sort
+    /// (round 28c sweep: tested, reverted - caught by the sort-cycle tests).
     fn resort_rows(&mut self) {
         self.rows = self.natural.clone();
         if let Some(spec) = self.sort {
@@ -1545,10 +1548,12 @@ impl ProcessesView {
         }
         if let Some(rows) = &self.startup {
             for row in rows {
-                if let Some(key) = row.exe_path.clone() {
-                    if !self.startup_icons.contains_key(&key) && !self.path_pending.contains(&key) {
+                // Clone only when queueing a new path request (the old code cloned
+                // every row's Option<String> on every interaction frame).
+                if let Some(key) = row.exe_path.as_ref() {
+                    if !self.startup_icons.contains_key(key) && !self.path_pending.contains(key) {
                         self.path_pending.insert(key.clone());
-                        let _ = self.icon_req_tx.send(IconKey::Path(key));
+                        let _ = self.icon_req_tx.send(IconKey::Path(key.clone()));
                     }
                 }
             }

@@ -50,6 +50,22 @@
     since round 4.1-era `c4f6a3d`; build.rs only compiles icon resources — the
     build process never modifies telemetry code.
   - Suites platform 68/0/10 (new raw-parse test), UI 187/0; deployed pid 9348.
+- **Round 28c (owner: full-project sweep + speed test):**
+  - **Kept:** `pump_icons` startup loop no longer clones every row's `exe_path`
+    String on every interaction frame (clone only when queueing a new icon request;
+    the pump rides `on_next_frame`, so this ran per repaint, not per tick).
+  - **Tried and reverted (tests caught it):** swap-instead-of-clone in `resort_rows`.
+    The swap corrupts `natural` between frames (header clicks clone stale data);
+    the clone is ~500 small rows at 1 Hz — negligible. Documented in the fn doc.
+  - **Swept clean (no change needed):** frame pump is weak-ref + empty-channel poll
+    (µs idle); render() dispatches per active tab (no cross-tab build); list is
+    virtualized; sampler adaptive 1 Hz visible / 5 s hidden with 50 ms poll steps;
+    shell thread is a blocking GetMessageW loop (zero polling); Users/Startup/
+    Services load + resort on activation only; Details re-snapshots only while
+    selected; WMI/nvidia/DX prewarms are one-shot threads.
+  - **Speed test:** `--bench 200` snapshot cost p50 = 967 µs, p99 = 1.24 ms
+    (target ≤ 3 ms). Live: WS 77-79 MB, 0.59 s cumulative CPU over ~15 s,
+    72 threads, responding. Suites UI 187/0, platform 68/0/10.
 - Next: owner visual pass of GPU page (hover readouts now live on slots + fixed mem
   graphs at narrow widths).
 
