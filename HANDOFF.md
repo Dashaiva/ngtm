@@ -1,6 +1,15 @@
 # NGTM — Handoff
 
-## Current state (2026-12-13) — round 25 (GPU page parity)
+## Current state (2026-12-13) — round 26 (console-flash fix)
+
+- **Owner 02:37:** DOS box flashing every few seconds after reboot. Cause: the
+  round-25 nvidia-smi poller spawned the console exe without `CREATE_NO_WINDOW`.
+  Fix: `.creation_flags(0x08000000)` via `std::os::windows::process::CommandExt`
+  in `spawn_nvidia_poller` (commit **5383751**, pid **15208**). TextInputHost was
+  verified NOT crash-looping (stable pid over 16 s watch, no event-log entries);
+  it runs/relaunches on demand and is harmless.
+
+## Previous state — round 25 (GPU page parity)
 
 - **Round 25 (owner 02:15):** GPU page rebuilt to the Task Manager GPU pane pattern,
   owner-directed: **four graph areas, each selectable from the engine/memory list**
