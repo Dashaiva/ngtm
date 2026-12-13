@@ -24,8 +24,8 @@ use std::mem;
 use std::ptr;
 use windows_sys::Win32::Foundation::{HANDLE, HWND};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumValueW,
-    RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, RegCloseKey,
+    RegCreateKeyExW, RegEnumValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::Shell::{CSIDL_COMMON_STARTUP, CSIDL_STARTUP, SHGetFolderPathW};
 
@@ -70,6 +70,12 @@ pub struct StartupApp {
     /// `None` = unknown/enabled-by-default (no `StartupApproved` blob);
     /// `Some(false)` = disabled via `StartupApproved`.
     pub enabled: Option<bool>,
+    /// Which `StartupApproved` subkey governs this entry ("Run", "Run32",
+    /// "StartupFolder"); empty for RunOnce (no approval mechanism exists).
+    pub approved_subkey: &'static str,
+    /// The `StartupApproved` value name to write for this entry: the registry value
+    /// name, or the file name (WITH extension) for folder entries.
+    pub value_name: String,
 }
 
 /// NUL-terminated wide string from a u16 buffer.
@@ -302,10 +308,20 @@ unsafe fn collect_registry_apps(
                 None
             };
             out.push(StartupApp {
-                name,
+                name: name.clone(),
                 command,
                 location,
                 enabled,
+                approved_subkey: if location == StartupLocation::RegistryRun {
+                    if path.contains("Wow6432Node") {
+                        "Run32"
+                    } else {
+                        "Run"
+                    }
+                } else {
+                    ""
+                },
+                value_name: name,
             });
         }
     }
@@ -375,9 +391,11 @@ fn collect_folder_apps(
             .unwrap_or_else(|| file_name.clone());
         out.push(StartupApp {
             name,
-            command,
+            command: command.clone(),
             location,
             enabled: approved_folder_state(approved, &file_name),
+            approved_subkey: "StartupFolder",
+            value_name: file_name,
         });
     }
     out
@@ -408,9 +426,110 @@ pub fn list_startup_apps() -> Vec<StartupApp> {
     out
 }
 
+/// StartupApproved blob: 12 bytes, byte 0 = state (0x02 enabled / 0x03 disabled),
+/// the rest zero (matches the read-side contract in `approved_state`).
+fn approval_blob(enable: bool) -> [u8; 12] {
+    let mut b = [0u8; 12];
+    b[0] = if enable { 0x02 } else { 0x03 };
+    b
+}
+
+/// Enable/disable a startup entry by writing the HKCU `StartupApproved` blob.
+/// The user hive takes precedence over the machine hive, so HKLM-defined entries
+/// toggle without elevation too. RunOnce has no approval mechanism (the UI gates
+/// on `approved_subkey`).
+pub fn set_startup_enabled(subkey: &str, value_name: &str, enable: bool) -> Result<(), String> {
+    if subkey.is_empty() {
+        return Err("RunOnce entries have no approval mechanism".to_string());
+    }
+    if value_name.is_empty() {
+        return Err("no approval value name".to_string());
+    }
+    let sub: Vec<u16> = format!("{APPROVED_BASE}\\{subkey}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: documented registry API; the key is opened/created here and closed below.
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            ptr::null_mut(),
+            &mut hkey,
+            ptr::null_mut(),
+        )
+    };
+    if rc != 0 || hkey.is_null() {
+        return Err(format!("could not open StartupApproved\\{subkey} ({rc})"));
+    }
+    let blob = approval_blob(enable);
+    let name: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: hkey was just opened; the name/blob buffers outlive the call.
+    let rc2 = unsafe {
+        RegSetValueExW(
+            hkey,
+            name.as_ptr(),
+            0,
+            3, // REG_BINARY
+            blob.as_ptr(),
+            blob.len() as u32,
+        )
+    };
+    // SAFETY: hkey was opened here.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if rc2 != 0 {
+        Err(format!("registry write failed ({rc2})"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Extract the executable path from a registry Run command line (leading quoted
+/// token, else the first whitespace token). `None` when empty. Folder entries
+/// carry their path directly (the caller branches on location).
+pub fn exe_from_command(cmd: &str) -> Option<String> {
+    let t = cmd.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = t.strip_prefix('"') {
+        rest.split('"').next()?.to_string()
+    } else {
+        t.split_whitespace().next()?.to_string()
+    };
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_blob_and_command_parse() {
+        let on = approval_blob(true);
+        assert_eq!(on[0], 0x02);
+        assert!(on[1..].iter().all(|&b| b == 0));
+        let off = approval_blob(false);
+        assert_eq!(off[0], 0x03);
+        assert!(off[1..].iter().all(|&b| b == 0));
+
+        assert_eq!(exe_from_command(r#""C:\Program Files\App\app.exe" --flag"#).as_deref(), Some("C:\\Program Files\\App\\app.exe"));
+        assert_eq!(exe_from_command("C:\\Tools\\tool.exe /q").as_deref(), Some("C:\\Tools\\tool.exe"));
+        assert_eq!(exe_from_command("  "), None);
+        // RunOnce has no approval mechanism: the empty subkey is the gate.
+        assert!(set_startup_enabled("", "x", true).is_err());
+    }
 
     /// Independent minimal reader with the canonical key paths hardcoded, so a typo in the
     /// production paths fails these tests. Registry reads only — no side effects.

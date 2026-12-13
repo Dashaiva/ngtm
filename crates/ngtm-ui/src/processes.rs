@@ -769,9 +769,22 @@ enum MenuTarget {
         name: String,
         /// Localized display name (the menu header).
         display: String,
+        /// Host PID from the service snapshot; 0 = not running ("Go to details" greys).
+        pid: u32,
         stoppable: bool,
         startable: bool,
         restartable: bool,
+    },
+    /// Startup row (owner round 29): Enable/Disable writes the HKCU StartupApproved
+    /// blob; "Open file location" reveals the exe in Explorer. RunOnce entries have
+    /// no approval mechanism (can_toggle=false greys the item, TM-style).
+    Startup {
+        name: String,
+        value_name: String,
+        subkey: &'static str,
+        disabled: bool,
+        can_toggle: bool,
+        path: String,
     },
 }
 
@@ -1596,6 +1609,58 @@ impl ProcessesView {
     /// Build the svchost pid→hosted-services map (2.c3) with one `list_services` pass.
     fn ensure_svchost_map(&mut self) {
         self.svchost_map = Some(svchost_map_from(&list_services()));
+    }
+
+    /// Open the context menu for a Startup row (wired from `startup_page::rows`).
+    pub(crate) fn startup_menu_at(&mut self, idx: usize, x: f32, y: f32) {
+        let Some(row) = self.startup.as_deref().and_then(|r| r.get(idx)) else {
+            return;
+        };
+        // "Open file location" target: the resolved exe when it exists, else the
+        // command's first token (Explorer will report a missing path gracefully).
+        let path = row
+            .exe_path
+            .clone()
+            .unwrap_or_else(|| ngtm_platform::launch::split_app_params(&row.command).0);
+        self.menu = Some(MenuState {
+            target: MenuTarget::Startup {
+                name: row.name.clone(),
+                value_name: row.value_name.clone(),
+                subkey: row.approved_subkey,
+                disabled: row.disabled,
+                can_toggle: !row.approved_subkey.is_empty(),
+                path,
+            },
+            x,
+            y,
+        });
+    }
+
+    /// Startup Enable/Disable: write the HKCU StartupApproved blob, then re-snapshot.
+    fn startup_toggle(&mut self, value_name: &str, subkey: &'static str, disabled: bool, cx: &mut gpui::Context<Self>) {
+        // The menu item label was Enable when disabled, Disable when enabled.
+        let enable = disabled;
+        match ngtm_platform::startup::set_startup_enabled(subkey, value_name, enable) {
+            Ok(()) => {
+                self.status_msg = Some(if enable {
+                    format!("'{value_name}' enabled")
+                } else {
+                    format!("'{value_name}' disabled")
+                });
+                self.load_startup();
+            }
+            Err(e) => self.status_msg = Some(format!("startup: {e}")),
+        }
+        cx.notify();
+    }
+
+    /// Reveal a startup exe in Explorer ("Open file location", TM parity).
+    fn startup_open_location(&mut self, path: &str, cx: &mut gpui::Context<Self>) {
+        match ngtm_platform::shell::open_in_explorer(path, true) {
+            Ok(()) => {}
+            Err(e) => self.status_msg = Some(format!("open file location: {e}")),
+        }
+        cx.notify();
     }
 
     /// Load the Details snapshot (2.6c): the selected process's latest per-tick row merged
@@ -3040,7 +3105,9 @@ impl ProcessesView {
         // 4 items + a separator; the services menu (2.c2) has 3 items, no separator.
         let est_h = match &menu.target {
             MenuTarget::Process { .. } => header_h + 4.0 * item_h + sep_h + pad_h,
-            MenuTarget::Service { .. } => header_h + 3.0 * item_h + pad_h,
+            // 5 items + separator: Start/Stop/Restart | Open services, Go to details.
+            MenuTarget::Service { .. } => header_h + 5.0 * item_h + sep_h + pad_h,
+            MenuTarget::Startup { .. } => header_h + 2.0 * item_h + sep_h + pad_h,
         };
         let win = window.bounds().size;
         let x = menu.x.min(win.width.as_f32() - menu_w - 8.0).max(8.0);
@@ -3070,6 +3137,7 @@ impl ProcessesView {
         let header_name = match &menu.target {
             MenuTarget::Process { name, .. } => name.clone(),
             MenuTarget::Service { display, .. } => display.clone(),
+            MenuTarget::Startup { name, .. } => name.clone(),
         };
         let mut panel = div()
             .absolute()
@@ -3134,6 +3202,7 @@ impl ProcessesView {
             MenuTarget::Service {
                 name,
                 display: _,
+                pid,
                 stoppable,
                 startable,
                 restartable,
@@ -3168,6 +3237,69 @@ impl ProcessesView {
                 } else {
                     self.menu_item_muted("Restart").into_any_element()
                 });
+                panel = panel.child(
+                    div()
+                        .h(px(1.0))
+                        .mx(px(tokens::spacing::S8))
+                        .my(px(tokens::spacing::S4))
+                        .bg(rgb(theme.line)),
+                );
+                // Owner round 29 TM parity: jump to services.msc / the host process on Details.
+                let open_l = cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    match ngtm_platform::shell::open_services_msc() {
+                        Ok(()) => {}
+                        Err(e) => this.status_msg = Some(format!("open services: {e}")),
+                    }
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Open services", false, open_l));
+                let details_pid = *pid;
+                let details_l = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    this.selected = Some(details_pid);
+                    this.active_page = "Details".to_string();
+                    this.load_details();
+                    cx.notify();
+                });
+                panel = panel.child(if *pid == 0 {
+                    self.menu_item_muted("Go to details").into_any_element()
+                } else {
+                    self.menu_item("Go to details", false, details_l).into_any_element()
+                });
+            }
+            MenuTarget::Startup {
+                name: _,
+                value_name,
+                subkey,
+                disabled,
+                can_toggle,
+                path,
+            } => {
+                // Owner round 29: Enable/Disable (greyed for RunOnce - no approval
+                // mechanism exists) + Open file location.
+                let toggle_lbl = if *disabled { "Enable" } else { "Disable" };
+                let toggle_target = (value_name.clone(), *subkey, *disabled);
+                let toggle_l = cx.listener(move |this, _, _, cx| {
+                    this.startup_toggle(&toggle_target.0, toggle_target.1, toggle_target.2, cx);
+                });
+                panel = panel.child(if *can_toggle {
+                    self.menu_item(toggle_lbl, false, toggle_l).into_any_element()
+                } else {
+                    self.menu_item_muted(toggle_lbl).into_any_element()
+                });
+                panel = panel.child(
+                    div()
+                        .h(px(1.0))
+                        .mx(px(tokens::spacing::S8))
+                        .my(px(tokens::spacing::S4))
+                        .bg(rgb(theme.line)),
+                );
+                let open_path = path.clone();
+                let open_l = cx.listener(move |this, _, _, cx| {
+                    this.startup_open_location(&open_path, cx);
+                });
+                panel = panel.child(self.menu_item("Open file location", false, open_l));
             }
         }
 
@@ -3235,6 +3367,7 @@ impl ProcessesView {
         &mut self,
         name: String,
         display: String,
+        pid: u32,
         stoppable: bool,
         startable: bool,
         restartable: bool,
@@ -3247,6 +3380,7 @@ impl ProcessesView {
             target: MenuTarget::Service {
                 name,
                 display,
+                pid,
                 stoppable,
                 startable,
                 restartable,
@@ -8119,6 +8253,7 @@ mod services_page_tests {
             v.open_service_menu(
                 row.name,
                 row.display_name,
+                row.process_id,
                 row.stoppable,
                 row.startable,
                 row.restartable,
@@ -8132,12 +8267,14 @@ mod services_page_tests {
                 super::MenuTarget::Service {
                     name,
                     display,
+                    pid,
                     stoppable,
                     startable,
                     restartable,
                 } => Some((
                     name.clone(),
                     display.clone(),
+                    *pid,
                     *stoppable,
                     *startable,
                     *restartable,
@@ -8145,10 +8282,11 @@ mod services_page_tests {
                 super::MenuTarget::Process { .. } => None,
             })
         });
-        let (name, display, stoppable, startable, restartable) =
+        let (name, display, pid, stoppable, startable, restartable) =
             menu.expect("the row entry point must open the service menu");
         assert_eq!(name, "RunSvc");
         assert_eq!(display, "Running Service");
+        assert_eq!(pid, 123, "the row's pid must ride the menu for Go-to-details");
         assert!(
             stoppable && restartable && !startable,
             "the row's gating must ride the menu"

@@ -33,7 +33,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_T,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    Shell_NotifyIconW, ShellExecuteW, NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -150,6 +151,62 @@ pub fn set_main_window_title(hwnd: isize, title: &str) {
     // SAFETY: SetWindowTextW on a valid HWND; the text buffer outlives the call.
     unsafe {
         SetWindowTextW(hwnd as HWND, text.as_ptr());
+    }
+}
+
+/// Open Explorer at `path` (with `select=true`, selects the file rather than just
+/// revealing the folder). Used by the Startup/Process "Open file location" actions.
+/// Best-effort: returns Err when the shell refuses (missing path, no handler).
+pub fn open_in_explorer(path: &str, select: bool) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("no path".to_string());
+    }
+    let verb = wide("open");
+    let file = wide("explorer.exe");
+    let params = if select {
+        wide(&format!("/select,\"{path}\""))
+    } else {
+        wide(&format!("\"{path}\""))
+    };
+    // SAFETY: all buffers are NUL-terminated and outlive the call; NULL hwnd/token.
+    let ret = unsafe {
+        ShellExecuteW(
+            ptr::null_mut::<c_void>() as HWND,
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if (ret as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!("explorer refused (code {})", ret as isize))
+    }
+}
+
+/// Open the Services console ("Open services", TM parity): the shell resolves
+/// `services.msc` via the MMC file handler, no COM needed.
+/// Best-effort: returns Err when the shell refuses (policy-blocked snap-in, etc.).
+pub fn open_services_msc() -> Result<(), String> {
+    let verb = wide("open");
+    let file = wide("services.msc");
+    // SAFETY: both buffers are NUL-terminated and outlive the call; NULL hwnd/token.
+    let ret = unsafe {
+        ShellExecuteW(
+            ptr::null_mut::<c_void>() as HWND,
+            verb.as_ptr(),
+            file.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if (ret as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!("services.msc refused (code {})", ret as isize))
     }
 }
 

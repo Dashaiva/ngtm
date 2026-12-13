@@ -61,6 +61,12 @@ pub struct StartupRow {
     pub disabled: bool,
     /// Absolute, existing exe path for the icon lookup (lowercased key for the cache).
     pub exe_path: Option<String>,
+    /// Which `StartupApproved` subkey governs this entry ("Run"/"Run32"/
+    /// "StartupFolder"); empty = RunOnce, no approval mechanism (menu gates on it).
+    pub approved_subkey: &'static str,
+    /// The `StartupApproved` value name to write (registry value name, or the file
+    /// name with extension for folder entries).
+    pub value_name: String,
 }
 
 /// Does this path qualify for icon lookup? Absolute only (`X:\` or `\\server\`): a relative
@@ -98,6 +104,8 @@ pub fn build_rows(apps: &[ngtm_platform::startup::StartupApp]) -> Vec<StartupRow
                 status: if disabled { "Disabled" } else { "Enabled" },
                 disabled,
                 exe_path,
+                approved_subkey: a.approved_subkey,
+                value_name: a.value_name.clone(),
             }
         })
         .collect()
@@ -282,7 +290,7 @@ pub fn rows(
     icons: &HashMap<String, Option<Arc<Image>>>,
     cols: &TabCols<3>,
     density: crate::settings::Density,
-    _cx: &mut gpui::Context<ProcessesView>,
+    cx: &mut gpui::Context<ProcessesView>,
 ) -> gpui::Div {
     let mut col = div().w_full().flex().flex_col();
 
@@ -374,6 +382,12 @@ pub fn rows(
                 .flex()
                 .items_center()
                 .hover(|d| d.bg(rgb(theme.wash)))
+                .on_mouse_down(MouseButton::Right, cx.listener(
+                    move |this, event: &MouseDownEvent, _, cx| {
+                        this.startup_menu_at(idx, event.position.x.as_f32(), event.position.y.as_f32());
+                        cx.notify();
+                    },
+                ))
                 .child(inner),
         );
     }
@@ -391,6 +405,8 @@ mod tests {
             command: command.to_string(),
             location: StartupLocation::RegistryRun,
             enabled,
+            approved_subkey: "Run",
+            value_name: name.to_string(),
         }
     }
 

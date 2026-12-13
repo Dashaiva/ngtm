@@ -402,6 +402,7 @@ pub fn rows(
         // cursor — Start/Stop/Restart gated by this row's state (TM behavior).
         let rname = name.clone();
         let rdisplay = row.display_name.clone();
+        let rpid = row.process_id;
         let rgating = (row.stoppable, row.startable, row.restartable);
         let mut row_div = div()
             .id(("svc-row", idx))
@@ -426,6 +427,7 @@ pub fn rows(
                 this.open_service_menu(
                     rname.clone(),
                     rdisplay.clone(),
+                    rpid,
                     rgating.0,
                     rgating.1,
                     rgating.2,
