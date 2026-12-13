@@ -322,6 +322,13 @@ pub struct ProcessesView {
     details_tab: DetailsTab,
     details_env: Option<details_page::EnvFetch>,
     details_modules: Option<(u32, Vec<ngtm_platform::ModuleInfo>)>,
+    /// 6.4a: Threads sub-tab — latest snapshot (keyed by pid), CPU baseline for the delta
+    /// column (tid → ticks at first sight; reset on pid change), wait-chain analysis
+    /// (Analyze button), and the 2 s refresh counter the frame pump drives.
+    details_threads: Option<(u32, Vec<ngtm_platform::ThreadInfo>)>,
+    details_thread_base: HashMap<u32, u64>,
+    details_chains: Option<(u32, Vec<ngtm_platform::WaitChain>)>,
+    details_refresh_ctr: u32,
     /// Per-pid CPU% from the latest frame (built in `apply_frame` for the row CPU column;
     /// retained so the Users page can aggregate per session without a second delta pass).
     last_cpu_map: HashMap<u32, f64>,
@@ -1117,6 +1124,10 @@ impl ProcessesView {
             details_tab: DetailsTab::Overview,
             details_env: None,
             details_modules: None,
+            details_threads: None,
+            details_thread_base: HashMap::new(),
+            details_chains: None,
+            details_refresh_ctr: 0,
             last_cpu_map: HashMap::new(),
         net_map: HashMap::new(),
         net_worker: None,
@@ -2062,6 +2073,9 @@ impl ProcessesView {
         let Some(pid) = self.selected else {
             self.details_env = None;
             self.details_modules = None;
+            self.details_threads = None;
+            self.details_thread_base.clear();
+            self.details_chains = None;
             return;
         };
         if self.details_env.as_ref().map(|e| e.pid) != Some(pid) {
@@ -2079,6 +2093,34 @@ impl ProcessesView {
         {
             self.details_modules = Some((pid, ngtm_platform::modules(pid)));
         }
+        // 6.4a: Threads tab fetch — pid-gated like the others; the baseline resets with
+        // the pid so the CPU-delta column always measures from tab-open-on-this-pid.
+        if self.details_tab == DetailsTab::Threads
+            && self.details_threads.as_ref().map(|(p, _)| *p) != Some(pid)
+        {
+            self.details_thread_base.clear();
+            self.details_chains = None;
+            let snap = ngtm_platform::thread_snapshot(pid);
+            for t in &snap {
+                self.details_thread_base.entry(t.tid).or_insert(t.cpu_ticks);
+            }
+            self.details_threads = Some((pid, snap));
+        }
+    }
+
+    /// 6.4a: 2 s Threads refresh while the tab is open (frame-pump driven; never the 1 Hz
+    /// sampler tick path). The baseline stays put; new threads enter it at their current
+    /// ticks so their delta starts at zero.
+    fn refresh_threads(&mut self) {
+        let Some(pid) = self.selected else { return };
+        if self.details_tab != DetailsTab::Threads {
+            return;
+        }
+        let snap = ngtm_platform::thread_snapshot(pid);
+        for t in &snap {
+            self.details_thread_base.entry(t.tid).or_insert(t.cpu_ticks);
+        }
+        self.details_threads = Some((pid, snap));
     }
 
     /// Load the Users snapshot (2.7a): sessions (wtsapi32) + a one-shot pid→session map
@@ -6091,6 +6133,48 @@ impl Render for ProcessesView {
                         self.details_modules.as_ref(),
                     ))
                 }
+                DetailsTab::Threads => {
+                    // 6.4a: Analyze button (synchronous kernel wait-chain query for the
+                    // selected pid) above the thread rows; cycle rows get the danger wash.
+                    let btn = div()
+                        .id(("details-analyze-waits", 0usize))
+                        .h(px(tokens::heights::CTRL_MD))
+                        .px(px(tokens::spacing::S12))
+                        .rounded(px(tokens::radii::R8))
+                        .border_1()
+                        .border_color(rgb(theme.line_strong))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(tokens::type_scale::SECONDARY))
+                        .text_color(rgb(theme.text))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(theme.wash)))
+                        .child("Analyze Wait Chain")
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if let Some(pid) = this.selected {
+                                this.details_chains =
+                                    Some((pid, ngtm_platform::wait_chains(pid)));
+                            }
+                            cx.notify();
+                        }));
+                    let mut tcol = div().flex().flex_col();
+                    tcol = tcol.child(
+                        div()
+                            .flex()
+                            .px(px(tokens::spacing::S16))
+                            .pt(px(tokens::spacing::S8))
+                            .child(btn),
+                    );
+                    tcol = tcol.child(details_page::threads_page(
+                        theme,
+                        self.details.as_ref(),
+                        self.details_threads.as_ref(),
+                        &self.details_thread_base,
+                        self.details_chains.as_ref(),
+                    ));
+                    sheet = sheet.child(tcol);
+                }
             }
             content = content.child(
                 div()
@@ -7064,6 +7148,15 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
                     v.ports_reload_ctr = v.ports_reload_ctr.wrapping_add(1);
                     if v.ports_reload_ctr % 2 == 0 {
                         v.load_ports();
+                        changed = true;
+                    }
+                }
+                // Threads sub-tab (6.4a): refresh rows every 2nd pump tick (~2 s) while
+                // the tab is open; zero cost on every other page/tab.
+                if v.active_page == "Details" && v.details_tab == DetailsTab::Threads {
+                    v.details_refresh_ctr = v.details_refresh_ctr.wrapping_add(1);
+                    if v.details_refresh_ctr % 2 == 0 {
+                        v.refresh_threads();
                         changed = true;
                     }
                 }
@@ -10341,6 +10434,55 @@ mod details_page_tests {
         win.draw(); // Modules sheet renders
         // Overview keeps the live sheet path.
         win.update(|v, _, _| v.details_tab = super::details_page::DetailsTab::Overview);
+        win.draw();
+    }
+
+    /// 6.4a Threads sub-tab: tab switch fetches the snapshot + CPU baseline for the
+    /// selected pid (own process always readable); the Analyze path fills wait chains;
+    /// a vanished pid degrades to the empty caption (R6, never fails).
+    #[test]
+    fn threads_tab_renders_and_analyzes() {
+        let (_app, mut win) = open_view();
+        let me = std::process::id();
+        win.update(|v, _, cx| {
+            v.selected = Some(me);
+            v.active_page = "Details".to_string();
+            v.details_tab = super::details_page::DetailsTab::Threads;
+            v.load_details();
+            cx.notify();
+        });
+        let tp = win.read(|v, _| {
+            v.details_threads
+                .as_ref()
+                .map(|(p, t)| (*p, t.len()))
+        });
+        assert_eq!(tp.map(|(p, _)| p), Some(me), "threads fetched for the selected pid");
+        assert!(tp.map(|(_, c)| c).unwrap_or(0) > 0, "own threads must enumerate");
+        let has_base = win.read(|v, _| !v.details_thread_base.is_empty());
+        assert!(has_base, "cpu baseline captured on first fetch");
+        win.draw(); // Threads sheet renders
+        // Analyze: wait chains for the own process (session opens; per-thread queries).
+        win.update(|v, _, cx| {
+            if let Some(pid) = v.selected {
+                v.details_chains = Some((pid, ngtm_platform::wait_chains(pid)));
+            }
+            cx.notify();
+        });
+        let nch = win.read(|v, _| v.details_chains.as_ref().map(|(_, c)| c.len()));
+        assert!(nch.unwrap_or(0) > 0, "own wait chains must report");
+        win.draw(); // chain section renders
+        // Vanished pid: the tab degrades to the empty caption, never panics.
+        win.update(|v, _, _| {
+            v.selected = Some(u32::MAX);
+            v.details_ensure_fetch();
+        });
+        let gone = win.read(|v, _| {
+            v.details_threads
+                .as_ref()
+                .map(|(_, t)| t.is_empty())
+                .unwrap_or(false)
+        });
+        assert!(gone, "bogus pid must degrade to empty");
         win.draw();
     }
 

@@ -35,7 +35,23 @@
   256 B) with NUL early-exit. UI: `details_ensure_fetch` pid+tab gated (called from
   load_details — no-op per tick — and the tab listener); PATH dir-split flags dead entries
   in `theme.danger`; CWD row on Environment. Suites: ui 223/0/1, platform 87/0/12.
-- **Next:** 6.4 Threads + wait chains (dbghelp symbols off by default).
+- **6.4a Threads sub-tab + wait chains (this round):** platform `threads.rs` —
+  `thread_snapshot` (Toolhelp snap + per-thread OpenThread/priority/exit/cpu; start address
+  via NtQueryInformationThread class 9), `wait_chains` (advapi32 wait-chain session + per-thread
+  GetThreadWaitChain, cycle flag). Empirical facts (build 26100, probes removed after use):
+  `GetThreadTimes` FAULTS if any of the four FILETIME pointers is NULL (all four required);
+  NtQit class 9 returns ACCESS_DENIED under QUERY/QUERY_LIMITED but works under ALL_ACCESS
+  (thread_info tries ALL first, LIMITED fallback → start degrades to 0, R6);
+  **GetThreadWaitChain rejects NodeCount > WCT_MAX_NODE_COUNT=16 with INVALID_PARAMETER(87)**
+  (count=64 → gle=87 on every call; count=16 → ok) — winapi wct.rs constants re-declared
+  (WCT_GETINFO_ALL_FLAGS=0x7, CHAIN_CAP=16). UI: 4th Details tab (Threads) — rows
+  TID/Start/Priority/State/CPU-delta-since-baseline (baseline captured on first fetch per
+  pid, reset on pid change), "Analyze Wait Chain" button (sync query), cycle rows get the
+  danger wash + ⚠ deadlock tag, 2 s refresh via the frame pump (Ports-pattern counter, only
+  while the tab is open). Hermetic two-thread mutex deadlock test verifies cycle detection.
+  Suites: platform 90/0/12 (+3), ui 225/0/1 (+2).
+- **Next:** 6.4b dbghelp stack snapshots (symbols off by default), 6.5 Chromium/WSL
+  attribution, 6.6 --json CLI. Then FULL suite + single phase-end deploy.
 
 ## Current state (2026-12-13) — round 30 (post-roadmap Phase 5: power-user UX)
 

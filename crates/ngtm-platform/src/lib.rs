@@ -30,6 +30,11 @@ pub mod proc_inspect;
 pub use proc_inspect::{dir_exists, modules, peb_info, ModuleInfo, PebInfo};
 
 #[cfg(windows)]
+pub mod threads;
+#[cfg(windows)]
+pub use threads::{thread_snapshot, wait_chains, ThreadInfo, WaitChain, WaitNode};
+
+#[cfg(windows)]
 pub use windows::{
     friendly_name_for_path, sample_net, sample_net_split, sample_system, sample_system_core,
     session_of_pid, snapshot_processes, visible_pids,

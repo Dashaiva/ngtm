@@ -241,7 +241,7 @@ pub struct ModuleInfo {
 /// True when `path` exists AND is a directory. Used to flag dead PATH entries (6.3).
 /// Any failure (bad path, access denied, gone) degrades to false (R6).
 pub fn dir_exists(path: &str) -> bool {
-    let mut wbuf: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let wbuf: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: wbuf is a valid NUL-terminated wide string owned by this call.
     let attr = unsafe { GetFileAttributesW(wbuf.as_ptr()) };
     attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0
