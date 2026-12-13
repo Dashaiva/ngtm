@@ -182,16 +182,19 @@ pub enum Action {
     Efficiency,
     /// Freeze/unfreeze the process list order (5.1). Default: F5.
     FreezeList,
+    /// Select all filtered process rows (5.3). Default: Ctrl+A.
+    SelectAll,
 }
 
 impl Action {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
     pub const ALL: [Action; Self::COUNT] = [
         Action::EndTask,
         Action::RunNewTask,
         Action::FocusSearch,
         Action::Efficiency,
         Action::FreezeList,
+        Action::SelectAll,
     ];
 
     /// Persistence token — the ini key is `key_<id>`.
@@ -202,6 +205,7 @@ impl Action {
             Self::FocusSearch => "focus_search",
             Self::Efficiency => "efficiency",
             Self::FreezeList => "freeze_list",
+            Self::SelectAll => "select_all",
         }
     }
 
@@ -213,6 +217,7 @@ impl Action {
             Self::FocusSearch => "Focus search",
             Self::Efficiency => "Efficiency mode",
             Self::FreezeList => "Freeze list",
+            Self::SelectAll => "Select all",
         }
     }
 
@@ -222,6 +227,7 @@ impl Action {
             Self::EndTask => Some("delete"),
             Self::FocusSearch => Some("ctrl+f"),
             Self::FreezeList => Some("f5"),
+            Self::SelectAll => Some("ctrl+a"),
             Self::RunNewTask => None,
             Self::Efficiency => None,
         }

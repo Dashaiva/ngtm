@@ -23,11 +23,30 @@
 - **Gotcha found:** the switcher listener passes an EMPTY disk map — every `disk_map[..]`
   index inside `build_rows_for_mode` must be `.get(..).copied().unwrap_or(0.0)` (three
   panics caught by the probe before the fix).
+- **5.3 Multi-select + batch ops (this commit):** ctrl-click toggles, shift-click ranges
+  (anchor; filtered-out rows fall back), plain click resets to single; `Action::SelectAll`
+  (ctrl+a, COUNT 5→6) selects every filtered row; right-click keeps the multi-selection.
+  `sel_set`/`anchor`/`pending_confirm` fields; `select_only/toggle_sel/select_range/
+  selected_pids` helpers. Toolbar End + context menu "End N processes" + Delete key route
+  through `end_target` → confirm modal (`ConfirmState`, same layer idiom as the run dialog;
+  Escape/Enter in `on_key`) when >1 pid or a critical pid (`is_critical_pid`: pid<=4 or
+  smss/csrss/wininit/lsass/services/winlogon/system/registry). Batch end reports a
+  partial-failure summary; all-gone stays quiet. 7 multi-select tests (fixture: ppid 0,
+  visible=false → all Background; rows start y≈142).
+- **Settings-dialog geometry lesson (Action::COUNT 5→6):** panel top is
+  `max(8, (600-H)/2)` — CLAMPED to 8 for both COUNT=5 (H=588) and 6 (H=610). So rows
+  ABOVE the inserted action keep their y (EndTask key row stays 333); rows BELOW shift +22
+  (toolbar toggles 503→525 / 525→547; Done 563→574). `CHK_X/CHK_Y` live in
+  `run_dialog_tests` (run dialog), NOT settings — don't touch them for settings shifts.
+  Probe technique that cracked it: scan clicks with state-change recording; a click at
+  x=255 was OUTSIDE the 380px panel (x 260..640) and dismissed it, silently zeroing
+  later scans.
 - **Deferred (flagged):** power-user columns (PID/Priority/Handles/Threads/CommandLine via
   header right-click) — needs the fixed TabCols machinery reworked; Ctrl-hold auto-freeze
   (gpui 0.3 has no clean modifier-state hook; menu-open freeze covers the main case).
-- **Next:** 5.3 multi-select + batch ops; 5.4 filter tokens; 5.5 window-picker.
+- **Next:** 5.4 filter tokens; 5.5 window-picker.
   5.6 IFEO takeover SKIPPED (needs owner explicit go — mutates system registry).
+  Batch Suspend/Resume waits on 7.1 platform NtSuspendProcess (not wired).
 
 ## Previous state — round 29 (tab feature parity: Startup/Services/Users/Details/Process menus)
 

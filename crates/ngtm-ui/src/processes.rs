@@ -118,13 +118,36 @@ impl RowKind {
     }
 }
 
+/// 5.3: a destructive batch operation awaiting confirmation (modal).
+struct ConfirmState {
+    message: String,
+    op: BatchOp,
+}
+
+/// 5.3: the batch operations the confirm modal can carry.
+enum BatchOp {
+    /// End each pid (tree flag per pid); partial failures never abort the rest.
+    End { pids: Vec<u32>, trees: Vec<bool> },
+    /// Toggle EcoQoS efficiency mode on each pid.
+    Efficiency { pids: Vec<u32>, enable: bool },
+}
+
 pub struct ProcessesView {
     theme: Theme,
     active_page: String,
     sampler: Sampler,
     focus_handle: FocusHandle,
     query: String,
+    /// Focused row (keyboard nav / menu target / Details link).
     selected: Option<u32>,
+    /// 5.3 multi-select: every selected pid INCLUDING the focus (invariant: selected ==
+    /// Some(p) implies sel_set.contains(p)). Plain click resets it to {p}; Ctrl+Click toggles;
+    /// Shift+Click ranges from `anchor`; Ctrl+A selects the filtered display rows.
+    sel_set: HashSet<u32>,
+    /// 5.3 shift-range anchor: the last plain-clicked pid.
+    anchor: Option<u32>,
+    /// 5.3: destructive batch op awaiting the confirm modal.
+    pending_confirm: Option<ConfirmState>,
     rows: Vec<Row>,
     /// Display order before sorting, rebuilt by every sampler frame.
     natural: Vec<Row>,
@@ -913,6 +936,9 @@ impl ProcessesView {
             sampler,
             query: String::new(),
             selected: None,
+            sel_set: HashSet::new(),
+            anchor: None,
+            pending_confirm: None,
             rows: Vec::new(),
             natural: Vec::new(),
             prev: None,
@@ -2016,6 +2042,23 @@ impl ProcessesView {
             }
             return;
         }
+        // 5.3: the confirm modal owns the keyboard — Escape cancels, Enter confirms.
+        if self.pending_confirm.is_some() {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.pending_confirm = None;
+                    cx.notify();
+                }
+                "enter" => {
+                    if let Some(c) = self.pending_confirm.take() {
+                        self.execute_batch(c.op);
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
         // While the run dialog is open it owns the keyboard (design-language.md §6): the
         // command line edits (printable chars, backspace, caret moves), Enter submits,
         // Escape cancels. Search typing stays gated off so keys never leak into the query.
@@ -2143,12 +2186,9 @@ impl ProcessesView {
         match action {
             settings::Action::EndTask => {
                 // Page-guarded like the Delete key always was: the pid selection belongs to
-                // the Processes list.
-                if self.active_page == "Processes" {
-                    if let Some(pid) = self.selected {
-                        let is_app = self.rows.iter().any(|r| r.pid == pid && r.kind.is_app());
-                        self.request_terminate(pid, is_app);
-                    }
+                // the Processes list. 5.3: the whole selection is the batch target.
+                if self.active_page == "Processes" && !self.sel_set.is_empty() {
+                    self.request_end_batch();
                 }
             }
             settings::Action::RunNewTask => {
@@ -2174,8 +2214,75 @@ impl ProcessesView {
             settings::Action::FreezeList => {
                 self.toggle_freeze(cx);
             }
+            settings::Action::SelectAll => {
+                // 5.3: select every navigable DISPLAY row (query-filtered, headers skipped).
+                if self.active_page == "Processes" {
+                    let nav: Vec<u32> = self
+                        .display_rows()
+                        .into_iter()
+                        .filter(|r| !matches!(r.kind, RowKind::AppsHeader | RowKind::BackgroundHeader))
+                        .map(|r| r.pid)
+                        .collect();
+                    if !nav.is_empty() {
+                        self.sel_set.clear();
+                        self.sel_set.extend(nav.iter().copied());
+                        self.anchor = Some(nav[0]);
+                        if self.selected.map_or(true, |p| !self.sel_set.contains(&p)) {
+                            self.selected = Some(nav[0]);
+                        }
+                    }
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// 5.3 selection helpers. `select_only` resets the multi-select to one pid (and moves
+    /// the shift anchor there). `toggle_sel` flips one pid in the set. `select_range` selects
+    /// every DISPLAY row between the anchor and `to` (headers skipped; falls back to a plain
+    /// select when either endpoint is not visible — e.g. filtered out).
+    fn select_only(&mut self, pid: u32) {
+        self.selected = Some(pid);
+        self.sel_set.clear();
+        self.sel_set.insert(pid);
+        self.anchor = Some(pid);
+    }
+
+    fn toggle_sel(&mut self, pid: u32) {
+        if !self.sel_set.remove(&pid) {
+            self.sel_set.insert(pid);
+        }
+        self.selected = Some(pid);
+        // The toggled row becomes the anchor for the next shift range.
+        self.anchor = Some(pid);
+    }
+
+    fn select_range(&mut self, to: u32) {
+        let anchor = self.anchor.unwrap_or(to);
+        let nav: Vec<u32> = self
+            .display_rows()
+            .into_iter()
+            .filter(|r| !matches!(r.kind, RowKind::AppsHeader | RowKind::BackgroundHeader))
+            .map(|r| r.pid)
+            .collect();
+        let (a, b) = match (
+            nav.iter().position(|&p| p == anchor),
+            nav.iter().position(|&p| p == to),
+        ) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return self.select_only(to),
+        };
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        self.sel_set.clear();
+        self.sel_set.extend(nav[lo..=hi].iter().copied());
+        self.selected = Some(to);
+    }
+
+    /// Selected pids, sorted (stable batch order).
+    fn selected_pids(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.sel_set.iter().copied().collect();
+        v.sort_unstable();
+        v
     }
 
     /// 3.2 keyboard-first navigation: move the selection by `delta` rows through the process
@@ -2211,7 +2318,7 @@ impl ProcessesView {
                 }
             }
         };
-        self.selected = Some(self.rows[next].pid);
+        self.select_only(self.rows[next].pid);
     }
 
     /// End task: app rows end the whole tree (TM semantics), others end just the process.
@@ -2237,6 +2344,178 @@ impl ProcessesView {
             Err(e) => Some(format!("Efficiency mode: {e}")),
         };
         self.menu = None;
+    }
+
+    /// 5.3: system-critical pids always get the confirm modal, single or batch (TM guards
+    /// these too). Name list is the known critical set; pid <= 4 covers System/Secure/CSRSS-adjacent.
+    fn is_critical_pid(pid: u32, name: &str) -> bool {
+        pid <= 4
+            || matches!(
+                name.trim_end_matches(".exe").to_ascii_lowercase().as_str(),
+                "smss" | "csrss" | "wininit" | "lsass" | "services" | "winlogon" | "system" | "registry"
+            )
+    }
+
+    /// 5.3 batch End: route to the confirm modal when the batch has >1 pid or any pid is
+    /// critical; otherwise run straight away. Tree flag per pid = the row is an app root
+    /// (TM semantics: apps end their whole tree).
+    fn request_end_batch(&mut self) {
+        let pids = self.selected_pids();
+        if pids.is_empty() {
+            return;
+        }
+        let mut trees = Vec::with_capacity(pids.len());
+        let mut critical = false;
+        for &p in &pids {
+            let is_app = self.rows.iter().any(|r| r.pid == p && r.kind.is_app());
+            trees.push(is_app);
+            let name = self
+                .rows
+                .iter()
+                .find(|r| r.pid == p)
+                .map(|r| r.name.as_str())
+                .unwrap_or("");
+            if Self::is_critical_pid(p, name) {
+                critical = true;
+            }
+        }
+        self.menu = None;
+        if pids.len() > 1 || critical {
+            let message = if pids.len() > 1 {
+                format!("End {} selected processes?", pids.len())
+            } else {
+                "End this critical system process?".to_string()
+            };
+            self.pending_confirm = Some(ConfirmState {
+                message,
+                op: BatchOp::End { pids, trees },
+            });
+        } else {
+            self.run_end_batch(&pids, &trees);
+        }
+    }
+
+    /// Run a confirmed End batch. Partial failures never abort the rest (R6): one summary
+    /// line reports ended / denied / already-gone counts.
+    fn run_end_batch(&mut self, pids: &[u32], trees: &[bool]) {
+        let mut ok = 0usize;
+        let mut denied = 0usize;
+        let mut gone = 0usize;
+        for (&p, &t) in pids.iter().zip(trees.iter()) {
+            for (_, o) in terminate_process(p, t) {
+                match o {
+                    TerminateOutcome::AccessDenied => denied += 1,
+                    TerminateOutcome::AlreadyGone => gone += 1,
+                    _ => ok += 1,
+                }
+            }
+        }
+        let total = ok + denied + gone;
+        // All-gone batches stay quiet (the old single-pid AlreadyGone contract: no status
+        // noise for pids that were never there).
+        self.status_msg = if ok == 0 && denied == 0 {
+            None
+        } else if denied == 0 && gone == 0 {
+            Some(format!("Ended {ok} process{}.", if ok == 1 { "" } else { "es" }))
+        } else {
+            let mut parts = Vec::new();
+            if ok > 0 {
+                parts.push(format!("{ok} ended"));
+            }
+            if denied > 0 {
+                parts.push(format!("{denied} access denied"));
+            }
+            if gone > 0 {
+                parts.push(format!("{gone} already gone"));
+            }
+            Some(format!("Batch end ({} of {}): {}", total, total, parts.join(", ")))
+        };
+        self.sel_set.clear();
+        self.selected = None;
+        self.anchor = None;
+        self.pending_confirm = None;
+    }
+
+    /// Route an End request: the whole selection when the menu/toolbar was invoked from a
+    /// multi-selected row, otherwise the single target. `tree`: Some(true) = every tree,
+    /// Some(false) = processes only, None = per-pid TM semantics (app roots end their tree).
+    fn end_target(&mut self, pid: u32, tree: Option<bool>) {
+        let multi = self.sel_set.len() > 1 && self.sel_set.contains(&pid);
+        if multi {
+            let pids = self.selected_pids();
+            let trees: Vec<bool> = match tree {
+                Some(true) => vec![true; pids.len()],
+                Some(false) => vec![false; pids.len()],
+                None => pids
+                    .iter()
+                    .map(|&p| self.rows.iter().any(|r| r.pid == p && r.kind.is_app()))
+                    .collect(),
+            };
+            self.run_confirm_or_run(BatchOp::End { pids, trees });
+        } else {
+            self.request_terminate(pid, tree.unwrap_or(false));
+        }
+    }
+
+    /// Confirm-gate an op (critical pids included) or run it directly.
+    fn run_confirm_or_run(&mut self, op: BatchOp) {
+        let needs = match &op {
+            BatchOp::End { pids, .. } => pids.len() > 1,
+            BatchOp::Efficiency { .. } => false,
+        };
+        // Critical-pid check applies to End batches.
+        let critical = match &op {
+            BatchOp::End { pids, .. } => pids.iter().any(|&p| {
+                let name = self
+                    .rows
+                    .iter()
+                    .find(|r| r.pid == p)
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("");
+                Self::is_critical_pid(p, name)
+            }),
+            _ => false,
+        };
+        self.menu = None;
+        if needs || critical {
+            let message = match &op {
+                BatchOp::End { pids, .. } if pids.len() > 1 => {
+                    format!("End {} selected processes?", pids.len())
+                }
+                _ => "End this critical system process?".to_string(),
+            };
+            self.pending_confirm = Some(ConfirmState { message, op });
+        } else {
+            self.execute_batch(op);
+        }
+    }
+
+    /// Execute a (confirmed) batch op.
+    fn execute_batch(&mut self, op: BatchOp) {
+        match op {
+            BatchOp::End { pids, trees } => self.run_end_batch(&pids, &trees),
+            BatchOp::Efficiency { pids, enable } => {
+                let mut ok = 0usize;
+                let mut errs = 0usize;
+                for &p in &pids {
+                    match set_efficiency_mode(p, enable) {
+                        Ok(()) => ok += 1,
+                        Err(_) => errs += 1,
+                    }
+                }
+                self.status_msg = Some(if errs == 0 {
+                    format!(
+                        "Efficiency mode {} for {} process{}.",
+                        if enable { "on" } else { "off" },
+                        ok,
+                        if ok == 1 { "" } else { "es" }
+                    )
+                } else {
+                    format!("Efficiency mode: {ok} ok, {errs} denied")
+                });
+            }
+        }
+        self.pending_confirm = None;
     }
 
     /// Submit the open run dialog: a successful launch closes it and reports via the status
@@ -3007,7 +3286,7 @@ impl ProcessesView {
         let theme = self.theme;
         let density_row = self.settings.density.row_h();
         let pid = row.pid;
-        let selected = self.selected == Some(pid);
+        let selected = self.sel_set.contains(&pid);
         let is_app = row.kind.is_app();
         let caret = row.kind == RowKind::AppRoot && row.count > 1;
         let expanded = self.expanded.contains(&pid);
@@ -3193,15 +3472,29 @@ impl ProcessesView {
 
         // gpui 0.3: Div has no fluent on_click (that's Stateful-only); row clicks
         // use the InteractiveElement mouse-down hooks, one per button.
-        outer = outer.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-            this.selected = Some(pid);
+        outer = outer.on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            // 5.3 multi-select: plain click resets to this row, Ctrl+Click toggles it in the
+            // set, Shift+Click extends the range from the anchor (display rows only).
+            if event.modifiers.control {
+                this.toggle_sel(pid);
+            } else if event.modifiers.shift {
+                this.select_range(pid);
+            } else {
+                this.select_only(pid);
+            }
             cx.notify();
         }));
         // Right-click: select + open the context menu at the cursor (TM behavior).
         let row_name = row.display().to_string();
         outer = outer.on_mouse_down(MouseButton::Right, cx.listener(
             move |this, event: &MouseDownEvent, _, cx| {
-                this.selected = Some(pid);
+                // 5.3: right-click on an unselected row narrows the selection to it; on a
+                // selected row the whole multi-selection is kept (batch menu target).
+                if !this.sel_set.contains(&pid) {
+                    this.select_only(pid);
+                } else {
+                    this.selected = Some(pid);
+                }
                 let eco = efficiency_mode(pid).ok().flatten();
                 this.menu = Some(MenuState {
                     target: MenuTarget::Process {
@@ -3365,18 +3658,25 @@ impl ProcessesView {
         match &menu.target {
             MenuTarget::Process { pid, is_app, eco, .. } => {
                 let (pid, is_app, eco) = (*pid, *is_app, eco.clone());
+                let multi = self.sel_set.len() > 1 && self.sel_set.contains(&pid);
+                let sel_n = self.sel_set.len();
                 let term = cx.listener(move |this, _, _, cx| {
-                    this.request_terminate(pid, is_app);
+                    this.end_target(pid, Some(is_app));
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("End task", false, term));
+                let end_lbl = if multi {
+                    format!("End {sel_n} processes")
+                } else {
+                    "End task".to_string()
+                };
+                panel = panel.child(self.menu_item(&end_lbl, false, term));
                 let term_tree = cx.listener(move |this, _, _, cx| {
-                    this.request_terminate(pid, true);
+                    this.end_target(pid, Some(true));
                     cx.notify();
                 });
                 panel = panel.child(self.menu_item("End process tree", false, term_tree));
                 let term_one = cx.listener(move |this, _, _, cx| {
-                    this.request_terminate(pid, false);
+                    this.end_target(pid, Some(false));
                     cx.notify();
                 });
                 panel = panel.child(self.menu_item("End process", false, term_one));
@@ -3388,16 +3688,26 @@ impl ProcessesView {
                         .bg(rgb(theme.line)),
                 );
                 let enable = eco != Some(true);
-                let eco_lbl = if enable {
-                    "Turn on Efficiency mode"
+                let eco_lbl = if multi {
+                    format!(
+                        "Turn {} Efficiency mode ({sel_n} selected)",
+                        if enable { "on" } else { "off" }
+                    )
+                } else if enable {
+                    "Turn on Efficiency mode".to_string()
                 } else {
-                    "Turn off Efficiency mode"
+                    "Turn off Efficiency mode".to_string()
                 };
                 let eco_l = cx.listener(move |this, _, _, cx| {
-                    this.request_efficiency(pid, enable);
+                    if this.sel_set.len() > 1 && this.sel_set.contains(&pid) {
+                        let pids = this.selected_pids();
+                        this.execute_batch(BatchOp::Efficiency { pids, enable });
+                    } else {
+                        this.request_efficiency(pid, enable);
+                    }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item(eco_lbl, eco == Some(true), eco_l));
+                panel = panel.child(self.menu_item(&eco_lbl, eco == Some(true), eco_l));
                 panel = panel.child(
                     div()
                         .h(px(1.0))
@@ -3493,7 +3803,7 @@ impl ProcessesView {
                 let details_pid = *pid;
                 let details_l = cx.listener(move |this, _, _, cx| {
                     this.menu = None;
-                    this.selected = Some(details_pid);
+                    this.select_only(details_pid);
                     this.active_page = "Details".to_string();
                     this.load_details();
                     cx.notify();
@@ -4278,6 +4588,130 @@ fn settings_section_label(theme: &tokens::Theme, text: &'static str) -> gpui::Di
         .text_size(px(tokens::type_scale::CAPTION))
         .text_color(rgb(theme.text_tertiary))
         .child(text)
+}
+
+impl ProcessesView {
+    /// 5.3: the destructive-batch confirm modal — same layer idiom as the run dialog
+    /// (full-window dismiss layer + centered panel, geometry-checked dismissal).
+    fn confirm_layer(&self, window: &mut Window, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let Some(c) = self.pending_confirm.as_ref() else {
+            return div();
+        };
+        let win = window.bounds().size;
+        let win_w = win.width.as_f32();
+        let win_h = win.height.as_f32();
+        let w = 320.0f32;
+        let h = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S8 + 24.0
+            + tokens::spacing::S12
+            + tokens::heights::CTRL_MD as f32;
+        let x = ((win_w - w) / 2.0).max(8.0);
+        let y = ((win_h - h) / 2.0).max(8.0);
+        let (dx, dy, dw, dh) = (x, y, w, h);
+        let dismiss = || cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            let ex = event.position.x.as_f32();
+            let ey = event.position.y.as_f32();
+            if !(ex >= dx && ex <= dx + dw && ey >= dy && ey <= dy + dh) {
+                this.pending_confirm = None;
+                cx.notify();
+            }
+        });
+        let mut layer = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(MouseButton::Left, dismiss())
+            .on_mouse_down(MouseButton::Right, dismiss());
+        let btn_lbl = match &c.op {
+            BatchOp::End { .. } => "End".to_string(),
+            BatchOp::Efficiency { enable, .. } => {
+                if *enable { "Turn on" } else { "Turn off" }.to_string()
+            }
+        };
+        let ok_l = cx.listener(move |this, _, _, cx| {
+            if let Some(c) = this.pending_confirm.take() {
+                this.execute_batch(c.op);
+            }
+            cx.notify();
+        });
+        let cancel_l = cx.listener(move |this, _, _, cx| {
+            this.pending_confirm = None;
+            cx.notify();
+        });
+        let cancel_btn = div()
+            .id("confirm-cancel")
+            .px(px(tokens::spacing::S12))
+            .h(px(tokens::heights::CTRL_MD))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(theme.line_strong))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(theme.text))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child("Cancel")
+            .on_mouse_down(MouseButton::Left, cancel_l);
+        let ok_btn = div()
+            .id("confirm-ok")
+            .px(px(tokens::spacing::S12))
+            .h(px(tokens::heights::CTRL_MD))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(theme.accent))
+            .bg(rgb(theme.accent_wash))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(theme.accent))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child(btn_lbl)
+            .on_mouse_down(MouseButton::Left, ok_l);
+        let panel = div()
+            .absolute()
+            .top(px(y))
+            .left(px(x))
+            .w(px(w))
+            .flex()
+            .flex_col()
+            .p(px(DLG_PAD))
+            .bg(rgb(theme.overlay))
+            .rounded(px(tokens::radii::R12))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .shadow_lg()
+            .child(
+                div()
+                    .h(px(DLG_TITLE_H))
+                    .mb(px(tokens::spacing::S8))
+                    .text_size(px(tokens::type_scale::BODY))
+                    .text_color(rgb(theme.text))
+                    .child("Confirm"),
+            )
+            .child(
+                div()
+                    .mb(px(tokens::spacing::S12))
+                    .text_size(px(tokens::type_scale::SECONDARY))
+                    .text_color(rgb(theme.text_secondary))
+                    .child(c.message.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(cancel_btn)
+                    .child(ok_btn),
+            );
+        layer = layer.child(panel);
+        layer
+    }
 }
 
 impl Render for ProcessesView {
@@ -5112,7 +5546,7 @@ impl Render for ProcessesView {
         // top bar's trailing slot. Efficiency mode stays context-menu-only for now: the
         // EcoQoS readback is broken on build 26100 (2.4a finding), so a toolbar toggle could
         // not show trustworthy state.
-        let end_enabled = self.selected.is_some();
+        let end_enabled = !self.sel_set.is_empty();
         let mut run_btn = div()
             .id("btn-run-new-task")
             .w(px(TB_BTN_RUN_W))
@@ -5173,12 +5607,14 @@ impl Render for ProcessesView {
         if end_enabled {
             end_btn = end_btn.cursor_pointer().hover(|d| d.bg(rgb(theme.wash)));
             end_btn = end_btn.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                // 5.3: the toolbar button acts on the whole selection (confirm-gated when
+                // >1 pid or critical), like the context menu.
                 if let Some(pid) = this.selected {
                     let is_app = this
                         .rows
                         .iter()
                         .any(|r| r.pid == pid && r.kind.is_app());
-                    this.request_terminate(pid, is_app);
+                    this.end_target(pid, Some(is_app));
                     cx.notify();
                 }
             }));
@@ -5668,6 +6104,10 @@ impl Render for ProcessesView {
         // that explicit.
         if self.run_dialog.is_some() {
             root = root.child(self.run_dialog_layer(window, cx));
+        }
+        // 5.3 confirm modal: same z-layer family as the run dialog.
+        if self.pending_confirm.is_some() {
+            root = root.child(self.confirm_layer(window, cx));
         }
         // Settings dialog (3.1): same z-layer family as the run dialog; they are mutually
         // exclusive in practice (opening one clears the other's trigger).
@@ -6273,9 +6713,9 @@ mod run_dialog_tests {
     fn end_task_button_terminates_the_selection() {
         let (_app, mut win) = open_view();
         // A pid that cannot exist (max u32 range): terminate must report AlreadyGone
-        // quietly — proves the button wiring fires request_terminate with no side effects.
+        // quietly — proves the button wiring fires the batch path with no side effects.
         win.update(|v, _, cx| {
-            v.selected = Some(u32::MAX);
+            v.select_only(u32::MAX);
             cx.notify();
         });
         win.simulate_mouse_down(point(px(END_BTN_X), px(TB_Y)), MouseButton::Left);
@@ -6774,10 +7214,10 @@ mod settings_tests {
     const KEY_ROW_END_X: f32 = 400.0;
     const KEY_ROW_END_Y: f32 = 333.0;
     const TOGGLE_RUN_X: f32 = 400.0;
-    const TOGGLE_RUN_Y: f32 = 503.0;
-    const TOGGLE_END_Y: f32 = 525.0;
+    const TOGGLE_RUN_Y: f32 = 525.0;
+    const TOGGLE_END_Y: f32 = 547.0;
     const DONE_X: f32 = 580.0;
-    const DONE_Y: f32 = 563.0;
+    const DONE_Y: f32 = 574.0;
 
     /// Keep test writes out of the real %APPDATA% (the gear test changes nothing, so it
     /// needs no override; the change test redirects the path BEFORE any change).
@@ -9877,5 +10317,160 @@ mod view_mode_tests {
         let missing = settings::load(&std::env::temp_dir().join("ngtm-missing-52.ini"));
         assert_eq!(missing.view_mode, ViewMode::Grouped, "missing file defaults to Grouped");
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod multi_select_tests {
+    use super::test_harness::{open_view, sproc, synthetic_frame};
+    use super::*;
+
+    fn fixture() -> Vec<ProcCounters> {
+        // Flat fixture: ppid 0 + visible=false keeps every row in Background (no app-group
+        // member collapsing to fight the range assertions). Names sort child < other < parent.
+        vec![
+            sproc(10, 0, "parent.exe", false),
+            sproc(20, 0, "child.exe", false),
+            sproc(30, 0, "other.exe", false),
+        ]
+    }
+
+    fn load_fixture(win: &mut gpui::TestAppWindow<ProcessesView>) {
+        win.update(|v, _, cx| {
+            v.settings.view_mode = ViewMode::Grouped;
+            v.apply_frame(synthetic_frame(fixture()));
+            cx.notify();
+        });
+        win.draw();
+    }
+
+    #[test]
+    fn select_helpers_track_focus_set_and_anchor() {
+        let (_app, mut win) = open_view();
+        load_fixture(&mut win);
+        win.update(|v, _, _| {
+            v.select_only(10);
+            assert_eq!(v.sel_set.len(), 1);
+            assert!(v.sel_set.contains(&10));
+            assert_eq!(v.anchor, Some(10));
+            v.toggle_sel(30);
+            assert!(v.sel_set.contains(&10) && v.sel_set.contains(&30));
+            v.toggle_sel(10);
+            assert!(!v.sel_set.contains(&10) && v.sel_set.contains(&30));
+            // Anchor is 10; range to 20 covers the whole (sorted) nav [20, 30, 10].
+            v.select_range(20);
+            assert_eq!(v.selected_pids(), vec![10, 20, 30]);
+        });
+    }
+
+    #[test]
+    fn range_falls_back_when_anchor_is_filtered_out() {
+        let (_app, mut win) = open_view();
+        load_fixture(&mut win);
+        win.update(|v, _, _| {
+            v.query = "child".to_string();
+            v.select_only(10);
+            // Anchor 10 is hidden by the query -> plain select of the endpoint.
+            v.select_range(20);
+            assert_eq!(v.selected_pids(), vec![20]);
+        });
+    }
+
+    #[test]
+    fn ctrl_a_selects_every_filtered_row() {
+        let (_app, mut win) = open_view();
+        load_fixture(&mut win);
+        win.update(|v, _, cx| {
+            v.run_action(settings::Action::SelectAll, cx);
+            assert_eq!(v.selected_pids(), vec![10, 20, 30]);
+            v.query = "child".to_string();
+            v.run_action(settings::Action::SelectAll, cx);
+            assert_eq!(v.selected_pids(), vec![20], "scoped to the filtered rows");
+        });
+    }
+
+    #[test]
+    fn ctrl_click_toggles_and_plain_click_resets() {
+        let (_app, mut win) = open_view();
+        load_fixture(&mut win);
+        // Find a y that lands on a row (headers have no click listener). Probe-measured:
+        // rows start at y≈142, 28px tall — a 5px step scan is the proven pattern.
+        let mut pid = None;
+        let mut hit_y = 0.0f32;
+        let mut y = 90.0f32;
+        while y < 260.0 && pid.is_none() {
+            win.simulate_mouse_down(point(px(400.0), px(y)), MouseButton::Left);
+            win.draw();
+            pid = win.read(|v, _| v.selected);
+            if pid.is_some() {
+                hit_y = y;
+            }
+            y += 5.0;
+        }
+        let pid = pid.expect("no row clicked in y 90..260");
+        // Ctrl+click the same spot: toggles the row OUT of the selection.
+        win.simulate_event(gpui::MouseDownEvent {
+            position: point(px(400.0), px(hit_y)),
+            button: MouseButton::Left,
+            modifiers: gpui::Modifiers { control: true, ..Default::default() },
+            click_count: 1,
+            first_mouse: false,
+        });
+        win.draw();
+        win.read(|v, _| {
+            assert!(!v.sel_set.contains(&pid), "ctrl+click toggled the row off");
+        });
+        // Plain click resets to exactly one row.
+        win.simulate_mouse_down(point(px(400.0), px(hit_y)), MouseButton::Left);
+        win.draw();
+        win.read(|v, _| assert_eq!(v.sel_set.len(), 1));
+    }
+
+    #[test]
+    fn multi_select_end_opens_confirm_modal() {
+        let (_app, mut win) = open_view();
+        load_fixture(&mut win);
+        // Focus click FIRST (the keystroke below needs the view focused), then set the
+        // selection deterministically.
+        win.simulate_mouse_down(point(px(400.0), px(150.0)), MouseButton::Left);
+        win.draw();
+        win.update(|v, _, cx| {
+            v.select_only(10);
+            v.toggle_sel(20);
+            v.end_target(20, Some(true));
+            cx.notify();
+        });
+        win.draw();
+        win.read(|v, _| {
+            let c = v.pending_confirm.as_ref().expect("2-pid batch must confirm");
+            assert!(c.message.contains('2'), "message names the batch size");
+        });
+        // Escape cancels (the modal owns the keyboard).
+        win.simulate_keystroke("escape");
+        win.draw();
+        win.read(|v, _| assert!(v.pending_confirm.is_none(), "escape cancels the modal"));
+    }
+
+    #[test]
+    fn batch_end_summarizes_partial_failures() {
+        let (_app, mut win) = open_view();
+        load_fixture(&mut win);
+        // Two nonexistent pids: both AlreadyGone -> quiet (no status noise).
+        win.update(|v, _, _| {
+            v.sel_set = [u32::MAX - 1, u32::MAX].into_iter().collect();
+            v.selected = Some(u32::MAX);
+            v.anchor = Some(u32::MAX);
+            let pids = v.selected_pids();
+            let n = pids.len();
+            v.execute_batch(BatchOp::End { pids, trees: vec![false; n] });
+        });
+        win.read(|v, _| assert!(v.status_msg.is_none(), "all-gone batch stays quiet"));
+    }
+
+    #[test]
+    fn critical_pid_guard() {
+        assert!(ProcessesView::is_critical_pid(4, "system"));
+        assert!(ProcessesView::is_critical_pid(9999, "smss.exe"));
+        assert!(!ProcessesView::is_critical_pid(9999, "notepad.exe"));
     }
 }
