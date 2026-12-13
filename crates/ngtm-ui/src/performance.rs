@@ -622,7 +622,7 @@ fn caption_row(theme: Theme, left: &str, right: &str) -> gpui::Div {
 /// Dense stat block: inline "label: value" rows in two columns (TM info-column style) —
 /// tight and dense so pages stay short enough to avoid scrolling.
 fn stat_block(theme: Theme, rows: Vec<(&str, String)>) -> gpui::Div {
-    stat_block_tail(theme, rows, None, None, None, 0.0)
+    stat_block_tail(theme, rows, None, None, None, 0.0, true)
 }
 
 /// stat_block card + an optional third column inside the same card (mem hw stats).
@@ -636,10 +636,18 @@ fn stat_block_tail(
     scroll: Option<&ScrollHandle>,
     hstrip: Option<gpui::Div>,
     shift_x: f32,
+    split_cols: bool,
 ) -> gpui::Div {
     let packed = tail.is_some();
-    let half = rows.len().div_ceil(2);
-    let (left, right) = rows.split_at(half.min(rows.len()));
+    // owner round 20: the net page wants ONE packed column (Link/Send/Receive),
+    // mem/disk keep the two-column split.
+    let empty: Vec<(&str, String)> = Vec::new();
+    let (left, right): (&[(&str, String)], &[(&str, String)]) = if split_cols {
+        let half = rows.len().div_ceil(2);
+        rows.split_at(half.min(rows.len()))
+    } else {
+        (&rows, &empty)
+    };
     let col = |rs: &[(&str, String)]| {
         let mut d = div().flex().flex_col().gap(px(2.));
         d = if packed {
@@ -756,6 +764,8 @@ pub fn page(
     mem_shift_x: f32,
     disk_stats_scroll: &ScrollHandle,
     disk_shift_x: f32,
+    net_stats_scroll: &ScrollHandle,
+    net_shift_x: f32,
 ) -> impl IntoElement {
     let em = "—".to_string();
     match sel {
@@ -1018,7 +1028,15 @@ pub fn page(
                                 .child(div().text_color(rgb(theme.text)).child(v.clone()))
                         }))
                 });
-                el = el.child(stat_block_tail(theme, rows, hw_col, Some(stats_scroll), hstrip, mem_shift_x));
+                el = el.child(stat_block_tail(
+                    theme,
+                    rows,
+                    hw_col,
+                    Some(stats_scroll),
+                    hstrip,
+                    mem_shift_x,
+                    true,
+                ));
             }
             el
         }
@@ -1143,6 +1161,7 @@ pub fn page(
                     Some(disk_stats_scroll),
                     hstrip,
                     disk_shift_x,
+                    true,
                 ));
             }
             el
@@ -1168,14 +1187,48 @@ pub fn page(
                     .max(tx.iter().fold(0.0f64, |a, b| a.max(*b)));
                 if mx > 0.0 { format!("{mx:.1} Mbps") } else { String::new() }
             };
-            let rows = match live {
-                Some(n) => vec![
+            // owner round 20: packed single column (Link speed / Send / Receive) plus
+            // the TM identity kv column right of it (adapter / DNS / type / IPv4 / IPv6).
+            // NetInfo lookup by name: the sampler sorts PDH instances, so index order
+            // differs from GetIfTable2 order (same match pattern the sampler uses).
+            let info = data.and_then(|d| d.nets.iter().find(|x| x.name == device));
+            let rows = match (live, info) {
+                (Some(n), Some(_)) => vec![
                     ("Link speed", fmt_link_speed(n.speed_bps)),
-                    ("Receive", format!("{:.1} Mbps", mbps(n.rx_bps))),
                     ("Send", format!("{:.1} Mbps", mbps(n.tx_bps))),
+                    ("Receive", format!("{:.1} Mbps", mbps(n.rx_bps))),
                 ],
-                None => vec![],
+                _ => vec![],
             };
+            let tail = info.map(|nf| {
+                let val = |s: &str| {
+                    if s.is_empty() {
+                        em.clone()
+                    } else {
+                        s.to_string()
+                    }
+                };
+                let kv: Vec<(&str, String)> = vec![
+                    ("Adapter name:", val(&nf.adapter_name)),
+                    ("DNS name:", val(&nf.dns_name)),
+                    ("Connection type:", val(&nf.conn_type)),
+                    ("IPv4 address:", val(&nf.ipv4)),
+                    ("IPv6 address:", val(&nf.ipv6)),
+                ];
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(tokens::spacing::S8))
+                    .children(kv.iter().map(|(kl, v)| {
+                        div()
+                            .flex()
+                            .gap(px(4.))
+                            .text_size(px(tokens::type_scale::SECONDARY))
+                            .child(div().text_color(rgb(theme.text_secondary)).child(kl.to_string()))
+                            .child(div().text_color(rgb(theme.text)).child(v.clone()))
+                    }))
+            });
             let mut el = div()
                 .w_full()
                 .flex()
@@ -1197,7 +1250,15 @@ pub fn page(
                     )
                 });
             if !rows.is_empty() {
-                el = el.child(stat_block(theme, rows));
+                el = el.child(stat_block_tail(
+                    theme,
+                    rows,
+                    tail,
+                    Some(net_stats_scroll),
+                    hstrip,
+                    net_shift_x,
+                    false,
+                ));
             }
             el
         }
@@ -1430,12 +1491,16 @@ mod tests {
             None,
             0.0,
             &ScrollHandle::new(),
+            0.0,
+            &ScrollHandle::new(),
             0.0);
         let _ = empty.into_element();
         let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore, &ScrollHandle::new(),
             None,
             &mut std::collections::HashMap::new(),
             None,
+            0.0,
+            &ScrollHandle::new(),
             0.0,
             &ScrollHandle::new(),
             0.0);
@@ -1455,6 +1520,8 @@ mod tests {
             None,
             &mut std::collections::HashMap::new(),
             None,
+            0.0,
+            &ScrollHandle::new(),
             0.0,
             &ScrollHandle::new(),
             0.0);

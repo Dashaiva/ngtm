@@ -158,6 +158,9 @@ pub struct ProcessesView {
     /// Disk stat card: own scroll handle + state shift (owner 20:50).
     disk_stats_scroll: ScrollHandle,
     disk_stats_scroll_x: f32,
+    /// Net stat card: own scroll handle + state shift (owner round 20).
+    net_stats_scroll: ScrollHandle,
+    net_stats_scroll_x: f32,
     /// round 15: graph hover readout (tooltip + circle) for the Performance graphs.
     perf_hover: Option<performance::PerfHover>,
     /// round 15: per-graph geometry registry, refreshed by the graph painters each
@@ -895,6 +898,8 @@ impl ProcessesView {
         perf_stats_scroll_x: 0.0,
         disk_stats_scroll: ScrollHandle::new(),
         disk_stats_scroll_x: 0.0,
+        net_stats_scroll: ScrollHandle::new(),
+        net_stats_scroll_x: 0.0,
             perf_hover: None,
             perf_graph_geoms: Default::default(),
             scroll_x: 0.0,
@@ -4072,6 +4077,7 @@ impl Render for ProcessesView {
             let stats_x = -self.perf_stats_scroll.offset().x.as_f32();
             let is_mem = self.perf_sel == performance::PerfSel::Mem;
             let is_disk = matches!(self.perf_sel, performance::PerfSel::Disk(_));
+            let is_net = matches!(self.perf_sel, performance::PerfSel::Net(_));
             // Clamp only while the scroll box is laid out: with no card rendered the
             // stored offset is inert, and zeroing it here would fight the drag tests.
             if stats_w > 0.0 && self.perf_stats_scroll_x > stats_off {
@@ -4083,6 +4089,12 @@ impl Render for ProcessesView {
             let dstats_off = self.disk_stats_scroll.max_offset().x.as_f32().abs();
             if dstats_w > 0.0 && self.disk_stats_scroll_x > dstats_off {
                 self.disk_stats_scroll_x = dstats_off;
+            }
+            // owner round 20: the net card gets the same narrow-window treatment.
+            let nstats_w = self.net_stats_scroll.bounds().size.width.as_f32();
+            let nstats_off = self.net_stats_scroll.max_offset().x.as_f32().abs();
+            if nstats_w > 0.0 && self.net_stats_scroll_x > nstats_off {
+                self.net_stats_scroll_x = nstats_off;
             }
             // owner 19:20: the mem stat strip rides INSIDE the card, not the page bottom.
             let hstrip = if is_mem && stats_off > 0.5 {
@@ -4102,6 +4114,15 @@ impl Render for ProcessesView {
                     dstats_off,
                     dstats_w,
                     "PerformanceDisk",
+                ))
+            } else if is_net && nstats_off > 0.5 {
+                Some(self.h_scrollbar(
+                    theme,
+                    cx,
+                    self.net_stats_scroll_x,
+                    nstats_off,
+                    nstats_w,
+                    "PerformanceNet",
                 ))
             } else {
                 None
@@ -4170,6 +4191,8 @@ impl Render for ProcessesView {
                                     self.perf_stats_scroll_x,
                                     &self.disk_stats_scroll,
                                     self.disk_stats_scroll_x,
+                                    &self.net_stats_scroll,
+                                    self.net_stats_scroll_x,
                                 );
                                 self.perf_graph_geoms = geoms;
                                 el
@@ -4178,7 +4201,7 @@ impl Render for ProcessesView {
                             // owner round 12: page h-strip only when the stat row
                             // actually overflows (was painted always -> "always
                             // visible" complaint).
-                            .child(if stats_off > 0.5 && !is_mem && !is_disk {
+                            .child(if stats_off > 0.5 && !is_mem && !is_disk && !is_net {
 
                                 self.h_scrollbar(theme, cx, stats_x, stats_off, stats_w, "Performance")
                             } else {
@@ -4926,6 +4949,7 @@ impl Render for ProcessesView {
                             }
                             "Performance" => this.perf_stats_scroll_x = new_off,
                             "PerformanceDisk" => this.disk_stats_scroll_x = new_off,
+                            "PerformanceNet" => this.net_stats_scroll_x = new_off,
                             "Processes" => this.scroll_x = new_off,
                             "Startup" => this.startup_cols.scroll_x = new_off,
                             "Services" => this.services_cols.scroll_x = new_off,
@@ -7401,6 +7425,37 @@ mod performance_tests {
         win.simulate_mouse_move(point(px(520.0), px(300.0)));
         let x = win.read(|v, _| v.disk_stats_scroll_x);
         assert!(x > 0.5, "disk strip drag must shift the stat row, got {x}");
+        assert_eq!(
+            win.read(|v, _| v.perf_stats_scroll_x),
+            0.0,
+            "mem field must not move (dispatch by grabbed bar)"
+        );
+        win.simulate_mouse_up(point(px(520.0), px(300.0)), MouseButton::Left);
+        assert!(win.read(|v, _| v.h_thumb_drag.is_none()), "mouse-up clears the drag");
+    }
+
+    #[test]
+    fn perf_net_stats_strip_drag_shifts_row() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Performance".to_string();
+            v.perf_sel = performance::PerfSel::Net(0);
+            // Synthetic strip geometry (round-13 catcher pattern): dispatch-wiring
+            // test; the clamp is inert while the card is not laid out.
+            v.h_thumb_drag = Some(ThumbDrag {
+                start_mouse: 400.0,
+                start_offset: 0.0,
+                track_len: 400.0,
+                content_len: 600.0,
+                max_off: 200.0,
+                page: "PerformanceNet".to_string(),
+            });
+            cx.notify();
+        });
+        win.draw();
+        win.simulate_mouse_move(point(px(520.0), px(300.0)));
+        let x = win.read(|v, _| v.net_stats_scroll_x);
+        assert!(x > 0.5, "net strip drag must shift the stat row, got {x}");
         assert_eq!(
             win.read(|v, _| v.perf_stats_scroll_x),
             0.0,

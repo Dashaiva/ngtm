@@ -25,7 +25,9 @@
 
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
-use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    FreeMibTable, GetAdaptersAddresses, GetIfTable2, IP_ADAPTER_ADDRESSES_LH, MIB_IF_TABLE2,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, OPEN_EXISTING,
 };
@@ -146,11 +148,22 @@ pub struct DiskInfo {
     pub media: String,
 }
 
-/// One network adapter: PDH instance name (= `MIB_IF_ROW2.Description`) + link speed.
+/// One network adapter: PDH instance name (= `MIB_IF_ROW2.Description`), link speed,
+/// and the TM-parity identity fields (connection name, type, addresses, DNS name).
 #[derive(Debug, Clone)]
 pub struct NetInfo {
     pub name: String,
     pub speed_bps: u64,
+    /// Connection name (registry `Control\Network\{net-class}\{uid}\Connection\Name`).
+    pub adapter_name: String,
+    /// "Wi-Fi" for 802.11 media, "Ethernet" otherwise (TM treats virtual/tunnel as Ethernet).
+    pub conn_type: String,
+    /// First non-APIPA unicast IPv4 (GetAdaptersAddresses, joined by adapter GUID).
+    pub ipv4: String,
+    /// Preferred global IPv6 (2000::/3), else first non-link-local/ULA.
+    pub ipv6: String,
+    /// Host DNS name (COMPUTERNAME) - TM's per-adapter "DNS name" field.
+    pub dns_name: String,
 }
 
 /// One GPU (deduped display devices). EnumDisplayDevices exposes no adapter LUID, so PDH
@@ -585,6 +598,90 @@ fn disk_extras(mut disks: Vec<DiskInfo>) -> Vec<DiskInfo> {
 }
 
 fn nets_static() -> Vec<NetInfo> {
+    // TM-parity identity per adapter: connection name (registry), type (MIB),
+    // unicast IPv4/IPv6 (GetAdaptersAddresses, joined by adapter GUID).
+    let mut v4s: HashMap<String, String> = HashMap::new();
+    let mut v6_global: HashMap<String, String> = HashMap::new();
+    let mut v6_other: HashMap<String, String> = HashMap::new();
+    // SAFETY: GetAdaptersAddresses fills a caller buffer (size probed via
+    // ERROR_INSUFFICIENT_BUFFER = 122); the returned linked lists live inside that
+    // buffer. Same bounded-FFI pattern as the registry helpers above.
+    unsafe {
+        let mut size = 15_000u32;
+        let mut buf = vec![0u8; size as usize];
+        let mut rc;
+        loop {
+            rc = GetAdaptersAddresses(
+                0,
+                0,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            );
+            if rc != 122 {
+                break;
+            }
+            buf = vec![0u8; size as usize];
+        }
+        if rc == 0 {
+            let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+            loop {
+                let a = &*cur;
+                let key = narrow_str(a.AdapterName).to_uppercase();
+                let mut v4: Option<String> = None;
+                let mut g6: Option<String> = None;
+                let mut o6: Option<String> = None;
+                let mut u = a.FirstUnicastAddress;
+                while !u.is_null() {
+                    let ua = &*u;
+                    let sa = ua.Address.lpSockaddr as *const SAProbe;
+                    if !sa.is_null() {
+                        let sa = &*sa;
+                        let fam = sa.family;
+                        if fam == 2 {
+                            // AF_INET - skip APIPA (169.254/16)
+                            let o = &sa.v4;
+                            if !(o[0] == 169 && o[1] == 254) && v4.is_none() {
+                                v4 = Some(format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]));
+                            }
+                        } else if fam == 23 {
+                            // AF_INET6 - prefer the global 2000::/3 address (TM shows
+                            // the public one, not ULA/link-local); fallback skips those.
+                            let b = &sa.v6[0..16];
+                            let s = ipv6_str(b);
+                            if b[0] & 0xE0 == 0x20 {
+                                if g6.is_none() {
+                                    g6 = Some(s);
+                                }
+                            } else if !(b[0] == 0xFE && b[1] == 0x80)
+                                && b[0] & 0xFE != 0xFC
+                                && o6.is_none()
+                            {
+                                o6 = Some(s);
+                            }
+                        }
+                    }
+                    u = ua.Next;
+                }
+                if !key.is_empty() {
+                    if let Some(s) = v4 {
+                        v4s.insert(key.clone(), s);
+                    }
+                    if let Some(s) = g6 {
+                        v6_global.insert(key.clone(), s);
+                    }
+                    if let Some(s) = o6 {
+                        v6_other.insert(key.clone(), s);
+                    }
+                }
+                if a.Next.is_null() {
+                    break;
+                }
+                cur = a.Next;
+            }
+        }
+    }
+    let dns_name = std::env::var("COMPUTERNAME").unwrap_or_default();
     let mut out = Vec::new();
     // SAFETY: GetIfTable2 fills the table pointer on success; FreeMibTable releases it
     // (same pattern as windows.rs sample_net_split).
@@ -600,12 +697,115 @@ fn nets_static() -> Vec<NetInfo> {
                     continue;
                 }
                 let speed = r.ReceiveLinkSpeed.max(r.TransmitLinkSpeed);
-                out.push(NetInfo { name, speed_bps: speed });
+                let key = guid_str(&r.InterfaceGuid);
+                let mut adapter_name = net_conn_name(&key);
+                if adapter_name.is_empty() {
+                    adapter_name = name.clone();
+                }
+                let conn_type = if r.Type == 71 { "Wi-Fi" } else { "Ethernet" };
+                let up = key.to_uppercase();
+                out.push(NetInfo {
+                    name,
+                    speed_bps: speed,
+                    adapter_name,
+                    conn_type: conn_type.to_string(),
+                    ipv4: v4s.get(&up).cloned().unwrap_or_default(),
+                    ipv6: v6_global
+                        .get(&up)
+                        .or_else(|| v6_other.get(&up))
+                        .cloned()
+                        .unwrap_or_default(),
+                    dns_name: dns_name.clone(),
+                });
             }
             FreeMibTable(table as *const c_void);
         }
     }
     out
+}
+
+/// Minimal sockaddr probe: family at 0, IPv4 bytes at 4 (sockaddr_in), IPv6 bytes at
+/// 8 (sockaddr_in6); sized to sockaddr_in6 so no read leaves the allocation.
+#[repr(C)]
+struct SAProbe {
+    family: u16,
+    _port: u16,
+    v4: [u8; 4],
+    v6: [u8; 20],
+}
+
+fn ipv6_str(b: &[u8]) -> String {
+    b.chunks(2)
+        .map(|c| format!("{:x}", u16::from_be_bytes([c[0], c[1]])))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" from a windows-sys GUID.
+fn guid_str(g: &windows_sys::core::GUID) -> String {
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7]
+    )
+}
+
+/// Connection name (what the Network Connections folder / TM call it, e.g. "Ethernet")
+/// from the Net-class registry key; empty when absent.
+fn net_conn_name(guid: &str) -> String {
+    let path = format!(
+        "SYSTEM\\CurrentControlSet\\Control\\Network\\{{4d36e972-e325-11ce-bfc1-08002be10318}}\\{}\\Connection",
+        guid
+    );
+    let mut out = String::new();
+    // SAFETY: fixed HKLM path, bounded stack buffer; RegCloseKey on every open.
+    unsafe {
+        let mut hkey = mem::zeroed();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            pw(&path).as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        ) == 0
+        {
+            let mut buf = [0u16; 256];
+            let mut len = (buf.len() * 2) as u32;
+            let mut ty = 0u32;
+            if RegQueryValueExW(
+                hkey,
+                pw("Name").as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut len,
+            ) == 0
+                && ty == 1
+            {
+                out = wide(&buf);
+            }
+            RegCloseKey(hkey);
+        }
+    }
+    out
+}
+
+fn narrow_str(p: windows_sys::core::PSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: AdapterName is a NUL-terminated ANSI string owned by the adapter buffer.
+    // windows-sys PSTR is *mut u8; CStr wants *const i8.
+    unsafe { std::ffi::CStr::from_ptr(p as *const i8) }.to_string_lossy().into_owned()
 }
 
 fn gpus_static() -> Vec<GpuInfo> {
@@ -1187,6 +1387,33 @@ mod tests {
         assert_eq!(parse_disk_instance_clean("0 D:"), Some((0, Some('D'))));
         assert_eq!(parse_disk_instance_clean("_Total"), None);
         assert_eq!(parse_disk_instance_clean("garbage"), None);
+    }
+
+    #[test]
+    fn net_statics_are_sane_on_this_machine() {
+        let nets = nets_static();
+        assert!(!nets.is_empty(), "at least one adapter");
+        for n in &nets {
+            assert!(!n.name.is_empty());
+            assert!(
+                n.conn_type == "Ethernet" || n.conn_type == "Wi-Fi",
+                "conn_type {} for {}",
+                n.conn_type,
+                n.name
+            );
+            eprintln!(
+                "NET {:?} | adapter={:?} type={:?} v4={:?} v6={:?} dns={:?} speed={}",
+                n.name, n.adapter_name, n.conn_type, n.ipv4, n.ipv6, n.dns_name, n.speed_bps
+            );
+        }
+        assert!(
+            nets.iter().any(|n| !n.ipv4.is_empty()),
+            "at least one adapter has an IPv4"
+        );
+        assert!(
+            nets.iter().all(|n| !n.dns_name.is_empty()),
+            "DNS name (host) present"
+        );
     }
 
     #[test]
