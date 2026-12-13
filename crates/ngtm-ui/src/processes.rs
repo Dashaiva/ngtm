@@ -6589,8 +6589,23 @@ impl Drop for ProcessesView {
 
 impl Render for ProcessesView {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        // Round 36: cache focus state for the search caret blink (pump reads it).
-        self.view_focused = self.focus_handle.is_focused(window);
+        // Owner 2026-12-13: clicking away resets the search bar — a non-empty query drops
+        // back to the "Search processes." placeholder when the view loses focus (never
+        // while a menu/dialog owns the session). The X in the pill clears on demand.
+        let focused = self.focus_handle.is_focused(window);
+        if !focused
+            && self.view_focused
+            && !self.query.is_empty()
+            && self.menu.is_none()
+            && self.run_dialog.is_none()
+            && self.lock_finder.is_none()
+            && !self.settings_open
+            && self.pending_confirm.is_none()
+            && !self.gov_log_open
+        {
+            self.query = String::new();
+        }
+        self.view_focused = focused;
         #[cfg(test)]
         {
             self.render_count += 1;
@@ -8235,6 +8250,35 @@ impl Render for ProcessesView {
                         &self.query,
                         self.view_focused,
                         self.view_focused && self.caret_on,
+                        if self.query.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                div()
+                                    .id("search-clear")
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .ml(px(tokens::spacing::S8))
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded(px(tokens::radii::FULL))
+                                    .bg(rgb(theme.wash))
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(rgb(theme.wash_strong)))
+                                    .text_size(px(tokens::type_scale::CAPTION))
+                                    .text_color(rgb(theme.text_secondary))
+                                    .child("\u{d7}")
+                                    .on_mouse_down(MouseButton::Left, cx.listener(
+                                        |this, _, window, cx| {
+                                            this.query = String::new();
+                                            this.focus_handle.focus(window, cx);
+                                            cx.notify();
+                                        },
+                                    )),
+                            )
+                        },
                         Some(nav_brand),
                         Some(trailing),
                     )),
@@ -8943,6 +8987,54 @@ mod keyboard_tests {
             v.settings_open = true;
         });
         assert!(!win.update(|v, _, _| v.pump_caret_blink()));
+    }
+
+    /// Owner 2026-12-13: clicking away resets the search bar; the X clears on demand.
+    #[test]
+    fn search_blur_resets_and_x_clears() {
+        let (_app, mut win) = open_view();
+        // Blur reset: pretend the view was focused with a query; the next render sees
+        // is_focused == false and drops the query back to the placeholder.
+        win.update(|v, _, _| {
+            v.view_focused = true;
+            v.query = "chrome".to_string();
+        });
+        win.draw();
+        assert!(
+            win.read(|v, _| v.query.is_empty()),
+            "blur with text resets the bar to the placeholder"
+        );
+        // The X clears on demand: set a query, then find the X by scanning the top bar.
+        win.update(|v, _, _| v.query = "chrome".to_string());
+        win.draw();
+        // Empirical scan: click across the top bar; the X (inside the centered pill) is the
+        // one spot that empties the query. Dialog-opening spots are closed and skipped.
+        let mut cleared_at = None;
+        for x in (100..880).step_by(2) {
+            win.simulate_mouse_down(point(px(x as f32), px(24.0)), MouseButton::Left);
+            let st = win.read(|v, _| {
+                (
+                    v.query.is_empty(),
+                    v.run_dialog.is_some(),
+                    v.menu.is_some(),
+                    v.settings_open,
+                )
+            });
+            if st.0 {
+                cleared_at = Some(x);
+                break;
+            }
+            // Close whatever opened so the next click starts clean.
+            win.update(|v, _, _| {
+                v.run_dialog = None;
+                v.menu = None;
+                v.settings_open = false;
+            });
+        }
+        assert!(
+            cleared_at.is_some(),
+            "the search-clear X must clear the query (scanned 100..880)"
+        );
     }
 
     /// 7.1: spawn a real busy-loop child (single-process cmd for-loop) so the suspend

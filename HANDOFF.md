@@ -97,6 +97,27 @@
   delivered to owner. Owner visual pass still open: 5.2 switcher / 5.3 confirm modal /
   6.x Details surfaces (Threads tab, Stacks buttons, symbol chip, new menu items).
 
+## Round 37 (2026-12-13) — search-bar reset-on-blur + clear X (owner ask), Phase 8 next
+
+- **Search-bar UX LANDED (this round, uncommitted at time of writing):** owner: clicking away
+  resets the bar to the "Search processes." placeholder; a small clickable X trails the text
+  and clears it; clicking away while empty also resets. `widgets::top_bar` gained a
+  `clear: Option<impl IntoElement>` param (rendered inside the pill after the caret; only
+  processes.rs:8233 calls top_bar). processes.rs render: a blur-reset transition at the top
+  (`!focused && view_focused && query non-empty && no menu/dialog/settings/confirm/gov-log
+  open` → clear query), then `view_focused = focused`. The X is a 16×16 `#search-clear` div
+  (× glyph, wash bg, cursor_pointer) passed only when query is non-empty; its handler clears
+  the query + refocuses the view. Test `search_blur_resets_and_x_clears` (keyboard_tests):
+  blur-reset half asserts query drops on a focus-loss draw; X half sets a query then
+  click-scans the top bar at y=24 (x 100..880 step 2, closing any dialog/menu that opens) and
+  asserts some x empties the query. GOTCHA: the old hardcoded pill-scan range missed the X —
+  the pill centers in whatever space is left after leading brand + wide trailing page actions,
+  so an empirical full-width scan (closing side-effect dialogs) is the robust hit locator.
+- **Phase 8 next** (roadmap §7): 8.1 spike-attributing flight recorder → 8.2 per-file disk
+  paths → 8.3 sensor bridge → 8.4 multi-tray/mini-graphs → 8.5 trust/privacy/Autoruns-lite.
+  Per-chunk protocol unchanged (targeted tests → HANDOFF + memory + commit); close with ONE
+  full suite + single deploy + RAM ≤80 MB check + final report.
+
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
 - **7.1 suspend/resume LANDED (69e6863):** platform `suspend.rs` — dynamic ntdll

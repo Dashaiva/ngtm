@@ -51,6 +51,7 @@ pub fn top_bar(
     query: &str,
     has_focus: bool,
     caret: bool,
+    clear: Option<impl IntoElement>,
     leading: Option<impl IntoElement>,
     trailing: Option<impl IntoElement>,
 ) -> impl IntoElement {
@@ -84,6 +85,10 @@ pub fn top_bar(
                     .flex_shrink_0()
                     .bg(rgb(theme.accent)),
             );
+        }
+        // Owner 2026-12-13: a small clickable X trails the text to clear the search bar.
+        if let Some(c) = clear {
+            pill = pill.child(c);
         }
     }
     let mut bar = div()
