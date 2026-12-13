@@ -2544,12 +2544,38 @@ impl ProcessesView {
     /// background procs match name or pid.
     fn display_rows(&self) -> Vec<&Row> {
         let q_empty = self.query.is_empty();
-        let q = self.query.to_lowercase();
+        // 5.4: structured tokens (pid:/cpu:/mem:/disk:/svc:/cmd:/state:, `-negation`) on
+        // top of plain substring matching; anything unparseable degrades to text.
+        let tokens = ngtm_core::filter::parse_query(&self.query);
         let m = |r: &Row| {
-            q_empty
-                || r.name.to_lowercase().contains(&q)
-                || r.friendly.as_deref().unwrap_or("").to_lowercase().contains(&q)
-                || r.pid.to_string().contains(&q)
+            if q_empty {
+                return true;
+            }
+            let svc_owned;
+            let svc = match self
+                .svchost_map
+                .as_ref()
+                .and_then(|m| m.get(&r.pid))
+                .map(|v| v.join(" "))
+            {
+                Some(s) => {
+                    svc_owned = s;
+                    Some(svc_owned.as_str())
+                }
+                None => None,
+            };
+            let c = ngtm_core::filter::MatchCtx {
+                name: &r.name,
+                friendly: r.friendly.as_deref(),
+                pid: r.pid,
+                svc,
+                cmd: None, // not cached on rows yet (flagged)
+                state: None, // not tracked per-row yet (flagged)
+                cpu: r.cpu,
+                mem_mib: r.mem_mib,
+                disk: r.disk,
+            };
+            ngtm_core::filter::matches(&tokens, &c)
         };
         let mut out: Vec<&Row> = Vec::with_capacity(self.rows.len());
         let mut i = 0;
@@ -7954,6 +7980,66 @@ mod grouping_tests {
         assert!(
             win.read(|v, _| v.display_rows().iter().any(|r| r.pid == 100)),
             "raw-name search must still match the row"
+        );
+    }
+
+    /// 5.4: structured tokens in the live filter — exact pid, negation, numeric
+    /// thresholds, and unknown-data degradation.
+    #[test]
+    fn filter_tokens_structure_and_negate() {
+        let (_app, mut win) = open_view();
+        apply_fixture(&mut win);
+        // pid: is exact — only helper (101) matches, its root stays so it isn't orphaned.
+        win.update(|v, _, cx| {
+            v.query = "pid:101".to_string();
+            cx.notify();
+        });
+        assert_eq!(
+            vis_kinds(&win),
+            vec![RowKind::AppsHeader, RowKind::AppRoot, RowKind::AppMember, RowKind::BackgroundHeader],
+            "pid: token must match exactly one row"
+        );
+        // -helper excludes the member; everything else (untouched by the negation) stays.
+        win.update(|v, _, cx| {
+            v.query = "-helper".to_string();
+            cx.notify();
+        });
+        let names: Vec<String> = win.read(|v, _| {
+            v.display_rows()
+                .iter()
+                .filter(|r| r.kind == RowKind::AppMember)
+                .map(|r| r.name.clone())
+                .collect()
+        });
+        assert_eq!(names, vec!["tool-child.exe".to_string()]);
+        // Numeric thresholds: nothing passes an absurd cpu bound.
+        win.update(|v, _, cx| {
+            v.query = "cpu:>1000000".to_string();
+            cx.notify();
+        });
+        assert_eq!(
+            vis_kinds(&win),
+            vec![RowKind::AppsHeader, RowKind::BackgroundHeader],
+            "no row may pass an unmeetable cpu threshold"
+        );
+        // Uncached data (state/cmd are None on rows): positive tokens never match.
+        win.update(|v, _, cx| {
+            v.query = "state:suspended".to_string();
+            cx.notify();
+        });
+        assert_eq!(
+            vis_kinds(&win),
+            vec![RowKind::AppsHeader, RowKind::BackgroundHeader],
+            "state: has no data on rows yet — must not match anything"
+        );
+        // The negated form of an uncached token passes everything.
+        win.update(|v, _, cx| {
+            v.query = "-state:suspended".to_string();
+            cx.notify();
+        });
+        assert!(
+            win.read(|v, _| !v.display_rows().is_empty()),
+            "negated unknown-data token must pass rows"
         );
     }
 }

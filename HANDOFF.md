@@ -41,10 +41,20 @@
   Probe technique that cracked it: scan clicks with state-change recording; a click at
   x=255 was OUTSIDE the 380px panel (x 260..640) and dismissed it, silently zeroing
   later scans.
+- **5.4 Structured filter tokens (this commit):** `ngtm-core::filter` — zero-dep tokenizer +
+  matcher: plain substring (name/friendly/pid) plus `pid:N` (exact), `cpu:>10` (`>`/`<`/`>=`/
+  `<=`/`=`, bare = `>`), `mem:>500m` (k/m/g/t → MiB), `disk:>5` (MiB/s), `svc:`/`cmd:`/
+  `state:` substrings, `-token` negation (works on any token). Unparseable input degrades to
+  text — never drops what the user typed. Positive tokens AND, negated must miss; uncached
+  data (svc/cmd/state None) fails positive, passes negated. `display_rows` matcher replaced;
+  svc labels joined from `svchost_map`. cmd/state not cached on rows yet (flagged).
+  8 core parser tests + ignored bench (500 rows, median <1 ms — passes) + 1 UI test.
+  Suites 32 + 69/0/10 + 204/0/1 + 3/0; deployed pid 5660 (79.6 MB — near the 80 MB ceiling,
+  watch steady state).
 - **Deferred (flagged):** power-user columns (PID/Priority/Handles/Threads/CommandLine via
   header right-click) — needs the fixed TabCols machinery reworked; Ctrl-hold auto-freeze
   (gpui 0.3 has no clean modifier-state hook; menu-open freeze covers the main case).
-- **Next:** 5.4 filter tokens; 5.5 window-picker.
+- **Next:** 5.5 window-picker.
   5.6 IFEO takeover SKIPPED (needs owner explicit go — mutates system registry).
   Batch Suspend/Resume waits on 7.1 platform NtSuspendProcess (not wired).
 

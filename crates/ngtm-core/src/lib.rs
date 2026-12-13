@@ -5,6 +5,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+pub mod filter;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A point-in-time raw snapshot for one process (counters + window state).
