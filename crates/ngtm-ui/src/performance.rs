@@ -16,6 +16,7 @@ use gpui::{
     canvas, div, point, prelude::*, px, rgb, Bounds, IntoElement, PathBuilder, Pixels, ScrollHandle, Window,
 };
 use ngtm_core::flight::SpikeAttribution;
+use ngtm_core::sensors::{SensorKind, SensorSnapshot};
 use ngtm_platform::perf_data::{PerfData, PerfSnapshot};
 use std::collections::{HashMap, VecDeque};
 
@@ -812,6 +813,7 @@ pub fn page(
     snap: Option<&PerfSnapshot>,
     hist: &PerfHist,
     data: Option<&PerfData>,
+    sensors: &SensorSnapshot,
     cpu_view: CpuView,
     gpu_slots: &[String; 4],
     stats_scroll: &ScrollHandle,
@@ -933,6 +935,14 @@ pub fn page(
                             fmt_cache(c.size_bytes),
                         ));
                     }
+                }
+                // 8.3: user-mode sensor bridge (HWiNFO CPU package temp/power). Absent
+                // sensors are simply not listed — never a fake 0°C.
+                if let Some(r) = sensors.get(SensorKind::CpuPackageTemp) {
+                    v.push(("Temperature", r.display()));
+                }
+                if let Some(r) = sensors.get(SensorKind::CpuPackagePower) {
+                    v.push(("Package power", r.display()));
                 }
                 v
             };
@@ -1544,6 +1554,14 @@ pub fn page(
                     {
                         v.push(("Hardware reserved memory", fmt_bytes(hw)));
                     }
+                    // 8.3: NVML power/fan (PDH's GPU counters can't see these). Core temp
+                    // stays PDH's job; absent sensors are omitted, never faked.
+                    if let Some(r) = sensors.get(SensorKind::GpuPower) {
+                        v.push(("GPU power", r.display()));
+                    }
+                    if let Some(r) = sensors.get(SensorKind::FanRpm) {
+                        v.push(("Fan speed", r.display()));
+                    }
                     v
                 }
                 _ => vec![],
@@ -1753,7 +1771,7 @@ mod tests {
             "Video Decode".to_string(),
             "Dedicated GPU memory".to_string(),
         ];
-        let empty = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::Total, &gpu_slots, &ScrollHandle::new(),
+        let empty = page(theme, PerfSel::Cpu, None, &hist, None, &SensorSnapshot::empty(), CpuView::Total, &gpu_slots, &ScrollHandle::new(),
             None,
             &mut std::collections::HashMap::new(),
             None,
@@ -1763,7 +1781,7 @@ mod tests {
             &ScrollHandle::new(),
             0.0);
         let _ = empty.into_element();
-        let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore, &gpu_slots, &ScrollHandle::new(),
+        let percore = page(theme, PerfSel::Cpu, None, &hist, None, &SensorSnapshot::empty(), CpuView::PerCore, &gpu_slots, &ScrollHandle::new(),
             None,
             &mut std::collections::HashMap::new(),
             None,
@@ -1784,7 +1802,7 @@ mod tests {
             PerfSel::Gpu(0),
         ] {
             for view in [CpuView::Total, CpuView::PerCore] {
-                let el = page(theme, sel, Some(&snap), &h2, None, view, &gpu_slots, &ScrollHandle::new(),
+                let el = page(theme, sel, Some(&snap), &h2, None, &SensorSnapshot::empty(), view, &gpu_slots, &ScrollHandle::new(),
             None,
             &mut std::collections::HashMap::new(),
             None,
@@ -1795,6 +1813,51 @@ mod tests {
             0.0);
                 let _ = el.into_element();
             }
+        }
+    }
+
+    /// 8.3: a populated sensor snapshot renders on the CPU and GPU pages without panicking;
+    /// the wiring is positional, so this smoke-renders every selection with live readings.
+    #[test]
+    fn page_renders_sensor_rows() {
+        use ngtm_core::sensors::{SensorReading, SensorSource, SensorUnit};
+        let theme = Theme::dark();
+        let hist = PerfHist::default();
+        let snap = snap_fixture();
+        let mut h2 = PerfHist::default();
+        h2.push(&snap);
+        let mut sensors = SensorSnapshot::empty();
+        sensors.source = SensorSource::Nvml;
+        sensors.readings.push(SensorReading::new(
+            SensorKind::CpuPackageTemp,
+            "CPU Package",
+            52.5,
+            SensorUnit::Celsius,
+        ));
+        sensors.readings.push(SensorReading::new(
+            SensorKind::GpuPower,
+            "GPU 0 Power",
+            34.1,
+            SensorUnit::Watts,
+        ));
+        sensors.readings.push(SensorReading::new(SensorKind::FanRpm, "GPU 0 Fan", 33.0, SensorUnit::Rpm));
+        let gpu_slots = [
+            "3D".to_string(),
+            "Video Encode".to_string(),
+            "Video Decode".to_string(),
+            "Dedicated GPU memory".to_string(),
+        ];
+        for sel in [PerfSel::Cpu, PerfSel::Gpu(0)] {
+            let el = page(theme, sel, Some(&snap), &h2, None, &sensors, CpuView::Total, &gpu_slots, &ScrollHandle::new(),
+                None,
+                &mut std::collections::HashMap::new(),
+                None,
+                0.0,
+                &ScrollHandle::new(),
+                0.0,
+                &ScrollHandle::new(),
+                0.0);
+            let _ = el.into_element();
         }
     }
 }

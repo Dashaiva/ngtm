@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub mod filter;
 pub mod flight;
 pub mod governor;
+pub mod sensors;
 pub mod power;
 pub mod rules;
 

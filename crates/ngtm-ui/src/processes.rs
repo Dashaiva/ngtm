@@ -203,6 +203,11 @@ pub struct ProcessesView {
     perf_window: usize,
     /// Timeline dropdown open state.
     perf_menu_open: bool,
+    /// 8.3: latest user-mode sensor snapshot (NVML/HWiNFO), refreshed every 2nd frame
+    /// while the Performance tab is open. Empty = no provider (graceful no-op).
+    sensors_snap: ngtm_core::sensors::SensorSnapshot,
+    /// 8.3: frame parity counter for the sensor refresh cadence.
+    sensors_tick: u32,
     /// Perf sidebar vertical scroll handle (rows clipped out of view on short windows).
     perf_sidebar_scroll: ScrollHandle,
     /// Perf sidebar width (boundary-drag resizable, owner 2026-12-12 round 4).
@@ -1166,6 +1171,8 @@ impl ProcessesView {
             gpu_slot_menu: None,
             perf_window: performance::DEFAULT_WINDOW,
             perf_menu_open: false,
+            sensors_snap: ngtm_core::sensors::SensorSnapshot::empty(),
+            sensors_tick: 0,
             perf_sidebar_scroll: ScrollHandle::new(),
             perf_sidebar_w: 200.0, // owner round 10: default fits the generic names
             perf_sidebar_drag: None,
@@ -1485,6 +1492,12 @@ impl ProcessesView {
         if self.active_page == "Performance" {
             if self.perf_data.is_none() {
                 self.perf_data = Some(ngtm_platform::PerfData::new());
+            }
+            // 8.3: refresh the user-mode sensor bridge every 2nd frame (P5 cadence).
+            // NVML/HWiNFO probes are cheap reads; absent providers degrade to empty.
+            self.sensors_tick = self.sensors_tick.wrapping_add(1);
+            if self.sensors_tick % 2 == 0 {
+                self.sensors_snap = ngtm_platform::sensors::sample_sensors();
             }
             let threads: u32 = frame.procs.iter().map(|p| p.threads).sum();
             if let Some(pd) = self.perf_data.as_mut() {
@@ -7367,6 +7380,7 @@ impl Render for ProcessesView {
                                     self.perf_snap.as_ref(),
                                     &self.perf_hist,
                                     self.perf_data.as_ref(),
+                                    &self.sensors_snap,
                                     self.cpu_view,
                                     &self.gpu_slots,
                                     &self.perf_stats_scroll,

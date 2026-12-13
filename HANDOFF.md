@@ -144,6 +144,30 @@
   (targeted tests → HANDOFF + memory + commit); close with ONE full suite + single deploy +
   RAM ≤80 MB check + final report.
 
+## Round 38 (2026-12-13) — Phase 8.3 sensor bridge (user-mode thermals, zero drivers)
+
+- **8.3 LANDED (this round):** core `sensors.rs` — pure model (`SensorReading`,
+  `SensorKind` incl. `is_cpu()`, `SensorUnit::suffix/display`, `SensorSnapshot` with
+  `merge` + `SensorSource` Nvml/Hwinfo/None). Cardinal rule: **never fake 0°C** — 0 readings
+  are dropped, unavailable sensors are absent. Platform `sensors.rs` — NVML via dynamic
+  `LoadLibraryW("nvml.dll")` + `GetProcAddress` (ANSI names! `FARPROC = Option<fn()->isize>`;
+  concrete per-signature transmute via `proc!` macro — generic `transmute::<usize,T>` is E0512);
+  `sample_sensors()` merges NVML (GPU core temp/fan/power) + HWiNFO (`Global\HWiNFO_SENS_SM2`
+  read-only map; bounds-strict `read_u32_at`/`validate_hwinfo_header`, bails empty — layout
+  not public, opt-in readers only). GOTCHAs (windows-sys 0.61): `OpenFileMappingW` arg order
+  is (dwDesiredAccess, bInheritHandle, lpName); `MapViewOfFile` returns
+  `MEMORY_MAPPED_VIEW_ADDRESS` struct → `.Value`. UI: `page()` gained `sensors: &SensorSnapshot`
+  param (positional — 3 test call sites + processes.rs:7377 updated); CPU page appends
+  Temperature/Package-power rows (HWiNFO when present), GPU page appends GPU-power/Fan-speed
+  rows (NVML; core temp stays PDH's). View: `sensors_snap`/`sensors_tick` fields, sampled
+  every 2nd frame while the Performance tab is open (apply_frame). Tests: core sensors 4,
+  platform sensors 4 + `live_sensor_probe` #[ignore] (VERIFIED on this box: RTX 5080 →
+  45.0°C / 33 RPM / 34.1W), ui `page_renders_sensor_rows` smoke. `perf_disk_page_tm_statics_render`
+  flaked once under parallel load (formatted-size poll) — passes alone, known load-flake.
+- **Phase 8 remaining:** 8.4 multi-tray metrics + detached click-through mini-graphs →
+  8.5 trust/privacy/Autoruns-lite → close (ONE full suite + single deploy + RAM ≤80 MB +
+  final report).
+
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
 - **7.1 suspend/resume LANDED (69e6863):** platform `suspend.rs` — dynamic ntdll
