@@ -59,6 +59,7 @@ use std::thread;
 use crate::details::{self as details_page, DetailsData};
 use crate::icons::{self, IconName};
 use crate::performance;
+use crate::ports as ports_page;
 use crate::run_dialog::RunDialog;
 use crate::services as services_page;
 use crate::startup::{self as startup_page, StartupRow};
@@ -219,7 +220,7 @@ pub struct ProcessesView {
     /// Horizontal scroll offset of the column strip (0 while columns fit the viewport).
     scroll_x: f32,
     /// Open context menu (right-click on a row), if any.
-    menu: Option<MenuState>,
+    pub(crate) menu: Option<MenuState>,
     /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
     /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
     run_dialog: Option<RunDialog>,
@@ -290,6 +291,15 @@ pub struct ProcessesView {
     pub(crate) services_cols: cols::TabCols<4>,
     services_sort: Option<(services_page::SortCol, bool)>,
     selected_service: Option<String>,
+    /// Ports page (6.1): live socket snapshot (activation + 2-tick pump refresh while the
+    /// page is open), column/sort/filter state, selection (endpoint key).
+    ports: Option<Vec<ports_page::PortRowDisplay>>,
+    pub(crate) ports_cols: cols::TabCols<8>,
+    ports_sort: Option<(ports_page::SortCol, bool)>,
+    pub(crate) selected_port: Option<String>,
+    pub(crate) ports_scroll: ScrollHandle,
+    ports_only_listening: bool,
+    ports_reload_ctr: u8,
     /// svchost display map (2.c3): pid → hosted-service display names (SCM order). Built
     /// once lazily on the first svchost frame; refreshed by `load_services`. None = not
     /// built yet (svchost rows fall back to their friendly name).
@@ -786,7 +796,7 @@ fn measure_text(window: &Window, text: &str, font_size: f32) -> f32 {
 /// Context-menu target. Process rows are pid-keyed (TM's terminate/efficiency actions);
 /// service rows (2.c2) are name-keyed and carry the row's action gating.
 #[derive(Clone)]
-enum MenuTarget {
+pub(crate) enum MenuTarget {
     Process {
         pid: u32,
         name: String,
@@ -829,10 +839,10 @@ enum MenuTarget {
 
 /// Context-menu state: the target + where to anchor the panel.
 #[derive(Clone)]
-struct MenuState {
-    target: MenuTarget,
-    x: f32,
-    y: f32,
+pub(crate) struct MenuState {
+    pub(crate) target: MenuTarget,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
 }
 
 /// Snapshot of the geometry at thumb-drag start, so the drag math doesn't depend on
@@ -976,6 +986,7 @@ impl ProcessesView {
             perf_stats_scroll: ScrollHandle::new(),
             startup_scroll: ScrollHandle::new(),
             services_scroll: ScrollHandle::new(),
+            ports_scroll: ScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
             users_scroll: ScrollHandle::new(),
             thumb_drag: None,
@@ -1019,6 +1030,12 @@ impl ProcessesView {
             services_cols: services_page::initial_cols(),
             services_sort: None,
             selected_service: None,
+            ports: None,
+            ports_cols: ports_page::initial_cols(),
+            ports_sort: None,
+            selected_port: None,
+            ports_only_listening: false,
+            ports_reload_ctr: 0,
             svchost_map: None,
             details: None,
             last_cpu_map: HashMap::new(),
@@ -1768,6 +1785,46 @@ impl ProcessesView {
         self.services_natural = rows.clone();
         self.services = Some(rows);
         self.resort_services();
+    }
+
+    /// Ports page (6.1): platform socket table → display rows, owner names resolved
+    /// against the live process table. Called on activation + the 2-tick pump refresh.
+    pub(crate) fn load_ports(&mut self) {
+        let ports = ngtm_platform::ports::list_ports();
+        let mut name_map = HashMap::new();
+        for r in &self.rows {
+            name_map.insert(r.pid, r.display().to_string());
+        }
+        self.ports = Some(ports_page::build_rows(&ports, &name_map));
+    }
+
+    pub(crate) fn toggle_ports_sort(&mut self, col: ports_page::SortCol) {
+        self.ports_sort = cols::cycle(self.ports_sort, col);
+    }
+
+    pub(crate) fn auto_fit_ports(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let idx = idx.min(7);
+        let rows: &[ports_page::PortRowDisplay] = self.ports.as_deref().unwrap_or(&[]);
+        let win_ref: &Window = window;
+        let w = ports_page::auto_fit_width(rows, idx, |text, size| {
+            measure_text(win_ref, text, size)
+        });
+        let viewport_w =
+            (window.bounds().size.width.as_f32()
+                - widgets::sidebar_w_for(self.settings.nav)
+                - SB_W)
+                .max(0.0);
+        let max_w = self
+            .ports_cols
+            .max_col_w(idx, ports_page::chrome(), viewport_w)
+            .max(self.ports_cols.min[idx]);
+        self.ports_cols.w[idx] = w.clamp(self.ports_cols.min[idx], max_w);
+        cx.notify();
     }
 
     /// Build the svchost pid→hosted-services map (2.c3) with one `list_services` pass.
@@ -3079,6 +3136,7 @@ impl ProcessesView {
             "Services" => self.services_scroll.clone(),
             "Details" => self.details_scroll.clone(),
             "Users" => self.users_scroll.clone(),
+            "Ports" => self.ports_scroll.clone(),
             _ => self.scroll_handle.clone(),
         };
         // owner round 12: bars appear only on overflow (round 5/6 always-visible
@@ -5491,6 +5549,73 @@ impl Render for ProcessesView {
                 ));
             }
             content = content.child(page_col);
+        } else if self.active_page == "Ports" {
+            // 6.1 column machinery + live table: platform socket snapshot (activation +
+            // pump refresh); the toolbar "Listening only" pill + the global query filter
+            // the rendered rows (search-as-you-type reuses the top bar).
+            let chrome = ports_page::chrome();
+            if self.ports_cols.needs_refit(viewport_w) {
+                self.ports_cols.refit_to(chrome, viewport_w);
+            }
+            self.ports_cols.clamp_scroll_x(chrome, viewport_w);
+            let overflow = self.ports_cols.overflow_x(chrome, viewport_w);
+            let query = self.query.to_lowercase();
+            let mut shown: Vec<ports_page::PortRowDisplay> = self
+                .ports
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|r| ports_page::matches(r, &query, self.ports_only_listening))
+                .cloned()
+                .collect();
+            ports_page::resort(&mut shown, self.ports_sort);
+            let mut page_col = div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(ports_page::header(theme, &self.ports_cols, self.ports_sort, cx))
+                .child(div().h(px(1.0)).bg(rgb(theme.line)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex()
+                        .child(
+                            div()
+                                .id("ports-scroll")
+                                .flex_1()
+                                .min_h(px(0.))
+                                .min_w(px(0.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.ports_scroll)
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    ports_page::rows(
+                                        theme,
+                                        &shown,
+                                        self.selected_port.as_deref(),
+                                        &self.ports_cols,
+                                        density,
+                                        cx,
+                                    )
+                                    .flex_shrink_0(),
+                                ),
+                        )
+                        .child(self.scrollbar_for(theme, "Ports", cx)),
+                );
+            if overflow > 0.5 {
+                page_col = page_col.child(self.h_scrollbar(
+                    theme,
+                    cx,
+                    self.ports_cols.scroll_x,
+                    overflow,
+                    viewport_w,
+                    "Ports",
+                ));
+            }
+            content = content.child(page_col);
         } else {
             let when = match self.active_page.as_str() {
                 _ => "a later chunk",
@@ -5557,6 +5682,11 @@ impl Render for ProcessesView {
                 if target == "Users" {
                     this.load_users();
                 }
+                // 6.1: the Ports table is a live snapshot — load on activation; the pump
+                // keeps it fresh while the page stays open.
+                if target == "Ports" {
+                    this.load_ports();
+                }
                 cx.notify();
             }));
             nav = nav.child(item);
@@ -5610,6 +5740,13 @@ impl Render for ProcessesView {
             "Users" => match &self.users {
                 Some(rows) => format!("{} sessions", rows.len()),
                 None => "sessions: loading…".to_string(),
+            },
+            "Ports" => match &self.ports {
+                Some(rows) => {
+                    let listening = rows.iter().filter(|r| r.is_listening()).count();
+                    format!("{} sockets · {listening} listening", rows.len())
+                }
+                None => "ports: loading…".to_string(),
             },
             _ => format!("{total} processes · {apps} apps · {bg} background"),
         };
@@ -5822,6 +5959,35 @@ impl Render for ProcessesView {
                 .child(start_btn)
                 .child(stop_btn)
                 .child(restart_btn)
+        } else if self.active_page == "Ports" {
+            // 6.1: the "Listening only" pill — accent-tinted when active (same affordance
+            // as the Freeze toggle), hides non-LISTEN TCP rows (UDP always counts).
+            let only = self.ports_only_listening;
+            let mut listen_btn = div()
+                .id("btn-ports-listening")
+                .w(px(110.0))
+                .h(px(tokens::heights::CTRL_MD))
+                .rounded(px(tokens::radii::R8))
+                .border_1()
+                .border_color(rgb(if only { theme.accent } else { theme.line_strong }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(if only { theme.accent } else { theme.text }))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child("Listening only");
+            if only {
+                listen_btn = listen_btn.bg(rgb(theme.accent_wash));
+            }
+            listen_btn = listen_btn.on_mouse_down(MouseButton::Left, cx.listener(
+                |this, _, _, cx| {
+                    this.ports_only_listening = !this.ports_only_listening;
+                    cx.notify();
+                },
+            ));
+            div().flex().items_center().gap_2().child(listen_btn)
         } else if self.active_page == "Processes" {
             // Layout editor (3.2b): each primary action can be hidden in Settings > Toolbar;
             // the gear keeps its right-edge slot either way.
@@ -6137,6 +6303,9 @@ impl Render for ProcessesView {
                             "Users" => this
                                 .users_scroll
                                 .set_offset(point(px(0.0), px(new_y))),
+                            "Ports" => this
+                                .ports_scroll
+                                .set_offset(point(px(0.0), px(new_y))),
                             _ => this.scroll_handle.set_offset(point(px(0.0), px(new_y))),
                         }
                         cx.notify();
@@ -6165,6 +6334,7 @@ impl Render for ProcessesView {
                             "Startup" => this.startup_cols.scroll_x = new_off,
                             "Services" => this.services_cols.scroll_x = new_off,
                             "Users" => this.users_cols.scroll_x = new_off,
+                            "Ports" => this.ports_cols.scroll_x = new_off,
                             _ => {}
                         }
                         cx.notify();
@@ -6267,6 +6437,15 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
                 // Service actions (2.6b): resolve queued Start/Stop replies.
                 if v.pump_svc_actions() {
                     changed = true;
+                }
+                // Ports page (6.1): live refresh while the page is open — every 2nd pump
+                // tick (~2 s at 1 Hz); zero cost on every other page.
+                if v.active_page == "Ports" {
+                    v.ports_reload_ctr = v.ports_reload_ctr.wrapping_add(1);
+                    if v.ports_reload_ctr % 2 == 0 {
+                        v.load_ports();
+                        changed = true;
+                    }
                 }
                 // Window picker (5.5): the session thread tracks the GLOBAL cursor (gpui
                 // only sees events inside our window) and reports the outcome here. The
@@ -9860,6 +10039,125 @@ mod tab_column_tests {
         win.draw();
         win.simulate_resize(gpui::size(px(150.0), px(120.0)));
         win.draw();
+    }
+
+    fn synthetic_ports() -> Vec<ports_page::PortRowDisplay> {
+        vec![
+            ports_page::PortRowDisplay {
+                proto: "TCP",
+                local: "0.0.0.0".to_string(),
+                local_port: 8080,
+                remote: String::new(),
+                remote_port: 0,
+                state: "LISTEN".to_string(),
+                proc_name: "testserver.exe".to_string(),
+                pid: 100,
+            },
+            ports_page::PortRowDisplay {
+                proto: "TCP",
+                local: "127.0.0.1".to_string(),
+                local_port: 51000,
+                remote: "10.0.0.2".to_string(),
+                remote_port: 443,
+                state: "ESTABLISHED".to_string(),
+                proc_name: "chrome.exe".to_string(),
+                pid: 200,
+            },
+            ports_page::PortRowDisplay {
+                proto: "UDP",
+                local: "::".to_string(),
+                local_port: 5353,
+                remote: String::new(),
+                remote_port: 0,
+                state: String::new(),
+                proc_name: "svchost.exe".to_string(),
+                pid: 300,
+            },
+        ]
+    }
+
+    /// 6.1: the Ports page renders, refits its flex column, and the two filters (query +
+    /// listening-only) gate the rendered rows; the sort toggle cycles through the real
+    /// three-state cycle.
+    #[test]
+    fn ports_tab_renders_filters_and_sorts() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Ports".to_string();
+            v.ports = Some(synthetic_ports());
+            cx.notify();
+        });
+        win.draw();
+        let (local_w, last_vp) = win.read(|v, _| (v.ports_cols.w[0], v.ports_cols.last_viewport));
+        assert!(local_w > 0.0, "Local address (flex) refits on the first frame");
+        assert!((last_vp - viewport()).abs() < 0.5);
+        // Listening only: the ESTABLISHED row is hidden (UDP counts as a listener).
+        win.update(|v, _, cx| {
+            v.ports_only_listening = true;
+            cx.notify();
+        });
+        win.draw();
+        let shown = win.read(|v, _| {
+            v.ports
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|r| ports_page::matches(r, "", v.ports_only_listening))
+                .count()
+        });
+        assert_eq!(shown, 2, "listening-only hides the ESTABLISHED row");
+        // Query filter: "8080" matches exactly one row (the listener).
+        win.update(|v, _, cx| {
+            v.ports_only_listening = false;
+            v.query = "8080".to_string();
+            cx.notify();
+        });
+        win.draw();
+        let shown = win.read(|v, _| {
+            v.ports
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|r| ports_page::matches(r, &v.query.to_lowercase(), false))
+                .count()
+        });
+        assert_eq!(shown, 1, "query 8080 matches exactly one row");
+        // Sort toggle cycles through the shared three-state cycle.
+        win.update(|v, _, cx| {
+            v.query = String::new();
+            v.toggle_ports_sort(ports_page::SortCol::LocalPort);
+            cx.notify();
+        });
+        assert_eq!(
+            win.read(|v, _| v.ports_sort),
+            Some((ports_page::SortCol::LocalPort, false))
+        );
+        win.draw();
+        win.simulate_resize(gpui::size(px(150.0), px(120.0)));
+        win.draw();
+    }
+
+    /// 6.1 hermetic live-socket check: a listener this process opens must surface in the
+    /// snapshot under our own pid.
+    #[test]
+    fn ports_tab_finds_live_listener() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| v.load_ports());
+        let hit = win.read(|v, _| {
+            v.ports
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|r| r.local_port == port && r.pid == std::process::id())
+        });
+        assert!(
+            hit,
+            "live listener on port {port} must appear under pid {}",
+            std::process::id()
+        );
     }
 
     #[test]

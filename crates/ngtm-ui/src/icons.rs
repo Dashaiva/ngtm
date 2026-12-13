@@ -25,6 +25,8 @@ pub enum IconName {
     Details,
     /// Users page: person bust.
     Users,
+    /// Ports page: connection hub — center node with three radiating links (sockets).
+    Ports,
     /// Run new task: play triangle (filled).
     Run,
     /// End task: X.
@@ -40,9 +42,10 @@ pub enum IconName {
 
 impl IconName {
     /// Every glyph in the set — the builder test walks this list.
-    pub const ALL: [IconName; 10] = [
+    pub const ALL: [IconName; 11] = [
         IconName::Processes,
         IconName::Performance,
+        IconName::Ports,
         IconName::Startup,
         IconName::Services,
         IconName::Details,
@@ -114,6 +117,17 @@ pub fn build_path(name: IconName, size: f32, ox: f32, oy: f32) -> Option<Path> {
             circle_arcs(&mut b, &p, 8.0, 5.2, 2.6);
             b.move_to(p(3.2, 13.8));
             b.cubic_bezier_to(p(12.8, 13.8), p(4.5, 10.3), p(11.5, 10.3));
+        }
+        IconName::Ports => {
+            // Connection hub: center ring + three radiating spokes with endpoint nodes.
+            circle_arcs(&mut b, &p, 8.0, 8.0, 2.0);
+            for deg in [210f32, 330.0, 90.0] {
+                let rad = deg.to_radians();
+                let (cos, sin) = (rad.cos(), rad.sin());
+                b.move_to(p(8.0 + 2.6 * cos, 8.0 + 2.6 * sin));
+                b.line_to(p(8.0 + 6.0 * cos, 8.0 + 6.0 * sin));
+                circle_arcs(&mut b, &p, 8.0 + 6.8 * cos, 8.0 + 6.8 * sin, 1.0);
+            }
         }
         IconName::Run => {
             // Filled play triangle.

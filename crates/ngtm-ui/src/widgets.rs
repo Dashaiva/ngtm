@@ -28,9 +28,10 @@ pub const TOPBAR_H: f32 = 48.0;
 /// Navigation sections (Task Manager parity order), each with its sidebar glyph. Only
 /// entries flagged `ready` render as active pages for now; the rest show a placeholder until
 /// their chunk lands.
-pub const NAV_ITEMS: [(&str, IconName, bool); 6] = [
+pub const NAV_ITEMS: [(&str, IconName, bool); 7] = [
     ("Processes", IconName::Processes, true),
     ("Performance", IconName::Performance, false),
+    ("Ports", IconName::Ports, true),
     ("Startup", IconName::Startup, false),
     ("Services", IconName::Services, false),
     ("Details", IconName::Details, false),
