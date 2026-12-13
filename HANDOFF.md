@@ -24,7 +24,18 @@
   hardcoded-coordinate settings tests). Worker thread `ngtm-locks` + `pump_lock_finder` drain;
   deep-scan deadline 2s, elevated `--close-handle <pid> <handle>` child (20s). `main.rs`
   `--close-handle` CLI mode. Suite: ngtm-ui 219/0, platform 83/0, core 32/0, app 2/0.
-- **Next:** 6.3 Details sub-tabs (Overview/Environment/Modules; PEB env+CWD on demand).
+- **6.3 Details sub-tabs (this round):** Overview/Environment/Modules strip on the Details
+  page (segment control, 5.2 pattern). Platform `proc_inspect.rs`: `peb_info` (PEB env block
+  + CWD), `modules` (Toolhelp snapshot), `dir_exists`. Empirical offsets (build 26100, probe
+  `peb_offset_probe` #[ignore]): PBI buffer must be EXACTLY 48 bytes (64 gets an 8-byte
+  length header PREPENDED, 96+ rejected STATUS_INFO_LENGTH_MISMATCH); PebBaseAddress at +8;
+  ProcessParameters at PEB+0x20; Environment at PP+0x080; CWD DosPath ptr at PP+0x040.
+  GOTCHA: ReadProcessMemory FAILS WHOLE when a big read crosses an unmapped page boundary
+  (256 KB env read, 64 KB string read) — all remote reads are chunked (env 4 KB, strings
+  256 B) with NUL early-exit. UI: `details_ensure_fetch` pid+tab gated (called from
+  load_details — no-op per tick — and the tab listener); PATH dir-split flags dead entries
+  in `theme.danger`; CWD row on Environment. Suites: ui 223/0/1, platform 87/0/12.
+- **Next:** 6.4 Threads + wait chains (dbghelp symbols off by default).
 
 ## Current state (2026-12-13) — round 30 (post-roadmap Phase 5: power-user UX)
 

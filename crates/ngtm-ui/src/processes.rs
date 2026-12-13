@@ -56,7 +56,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 
-use crate::details::{self as details_page, DetailsData};
+use crate::details::{self as details_page, DetailsData, DetailsTab};
 use crate::icons::{self, IconName};
 use crate::performance;
 use crate::ports as ports_page;
@@ -317,6 +317,11 @@ pub struct ProcessesView {
     /// re-snapshotted per frame while the page is open (2.c1). None = no selection
     /// (caption path).
     details: Option<DetailsData>,
+    /// 6.3: Details sub-tab + on-demand fetch caches, keyed by pid (details_ensure_fetch):
+    /// fetched on selection/tab change only, never per tick.
+    details_tab: DetailsTab,
+    details_env: Option<details_page::EnvFetch>,
+    details_modules: Option<(u32, Vec<ngtm_platform::ModuleInfo>)>,
     /// Per-pid CPU% from the latest frame (built in `apply_frame` for the row CPU column;
     /// retained so the Users page can aggregate per session without a second delta pass).
     last_cpu_map: HashMap<u32, f64>,
@@ -1109,6 +1114,9 @@ impl ProcessesView {
             ports_reload_ctr: 0,
             svchost_map: None,
             details: None,
+            details_tab: DetailsTab::Overview,
+            details_env: None,
+            details_modules: None,
             last_cpu_map: HashMap::new(),
         net_map: HashMap::new(),
         net_worker: None,
@@ -2017,6 +2025,8 @@ impl ProcessesView {
                 return;
             }
         };
+        // 6.3: pid-gated on-demand fetches (env/cwd always; modules when their tab is up).
+        self.details_ensure_fetch();
         let row = self
             .prev
             .as_ref()
@@ -2042,6 +2052,33 @@ impl ProcessesView {
             status,
             cpu_percent,
         ));
+    }
+
+    /// 6.3: on-demand Details fetches, gated by (pid, tab). `load_details` runs every frame
+    /// while the page is open, so the pid checks here make this a no-op until the selection
+    /// changes; the tab-switch listener calls it directly for an instant switch. Nothing
+    /// here runs per-tick for an unchanged selection (R6: unreadable degrades to empty).
+    fn details_ensure_fetch(&mut self) {
+        let Some(pid) = self.selected else {
+            self.details_env = None;
+            self.details_modules = None;
+            return;
+        };
+        if self.details_env.as_ref().map(|e| e.pid) != Some(pid) {
+            let info = ngtm_platform::peb_info(pid);
+            let env = info.as_ref().map(|i| i.env.clone()).unwrap_or_default();
+            let rows = details_page::build_env_rows(&env, &ngtm_platform::dir_exists);
+            self.details_env = Some(details_page::EnvFetch {
+                pid,
+                cwd: info.and_then(|i| i.cwd),
+                rows,
+            });
+        }
+        if self.details_tab == DetailsTab::Modules
+            && self.details_modules.as_ref().map(|(p, _)| *p) != Some(pid)
+        {
+            self.details_modules = Some((pid, ngtm_platform::modules(pid)));
+        }
     }
 
     /// Load the Users snapshot (2.7a): sessions (wtsapi32) + a one-shot pid→session map
@@ -5999,8 +6036,62 @@ impl Render for ProcessesView {
         } else if self.active_page == "Details" {
             // Chunk 2.6c: the sheet re-snapshots per frame while open (apply_frame live
             // refresh); activation loads it immediately. Custom slim scrollbar (owner
-            // 2026-12-11), same wrapper pattern as Performance.
+            // 2026-12-11), same wrapper pattern as Performance. 6.3: sub-tab strip above
+            // the sheet (Overview | Environment | Modules); fetches are pid-gated.
             let scrollbar = self.scrollbar_for(theme, "Details", cx);
+            let mut strip = div()
+                .flex()
+                .items_center()
+                .gap(px(tokens::spacing::S8))
+                .px(px(tokens::spacing::S16))
+                .pt(px(tokens::spacing::S12));
+            for tab in DetailsTab::ALL {
+                let active = self.details_tab == tab;
+                let mut seg = div()
+                    .id(("details-tab", tab as usize))
+                    .h(px(tokens::heights::CTRL_MD))
+                    .px(px(tokens::spacing::S12))
+                    .rounded(px(tokens::radii::R8))
+                    .border_1()
+                    .border_color(rgb(if active { theme.accent } else { theme.line_strong }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(tokens::type_scale::SECONDARY))
+                    .text_color(rgb(if active { theme.accent } else { theme.text }))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(theme.wash)))
+                    .child(tab.label());
+                if active {
+                    seg = seg.bg(rgb(theme.accent_wash));
+                }
+                seg = seg.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    this.details_tab = tab;
+                    this.details_ensure_fetch();
+                    cx.notify();
+                }));
+                strip = strip.child(seg);
+            }
+            let mut sheet = div().flex_shrink_0();
+            match self.details_tab {
+                DetailsTab::Overview => {
+                    sheet = sheet.child(details_page::page(theme, self.details.as_ref()))
+                }
+                DetailsTab::Environment => {
+                    sheet = sheet.child(details_page::env_page(
+                        theme,
+                        self.details.as_ref(),
+                        self.details_env.as_ref(),
+                    ))
+                }
+                DetailsTab::Modules => {
+                    sheet = sheet.child(details_page::modules_page(
+                        theme,
+                        self.details.as_ref(),
+                        self.details_modules.as_ref(),
+                    ))
+                }
+            }
             content = content.child(
                 div()
                     .flex_1()
@@ -6016,7 +6107,8 @@ impl Render for ProcessesView {
                             .track_scroll(&self.details_scroll)
                             .flex()
                             .flex_col()
-                            .child(div().flex_shrink_0().child(details_page::page(theme, self.details.as_ref()))),
+                            .child(strip)
+                            .child(sheet),
                     )
                     .child(scrollbar),
             );
@@ -10215,6 +10307,40 @@ mod details_page_tests {
                 .unwrap_or(false)
         });
         assert!(ok, "synthetic sheet must carry the merged row");
+        win.draw();
+    }
+
+    /// 6.3 sub-tabs: Environment fetches CWD+env for the selected pid (own pid is always
+    /// readable); Modules fetches on tab switch; the Overview sheet keeps rendering.
+    #[test]
+    fn sub_tabs_render_and_fetch_for_selection() {
+        let (_app, mut win) = open_view();
+        let me = std::process::id();
+        win.update(|v, _, cx| {
+            v.selected = Some(me);
+            v.active_page = "Details".to_string();
+            v.details_tab = super::details_page::DetailsTab::Environment;
+            v.load_details();
+            cx.notify();
+        });
+        let env_pid = win.read(|v, _| v.details_env.as_ref().map(|e| e.pid));
+        assert_eq!(env_pid, Some(me), "env fetched for the selected pid");
+        let has_cwd = win.read(|v, _| {
+            v.details_env
+                .as_ref()
+                .and_then(|e| e.cwd.clone())
+                .is_some()
+        });
+        assert!(has_cwd, "own CWD must be readable");
+        win.draw(); // Environment sheet renders
+        // Modules: tab switch fetches the list (own process enumerates).
+        win.update(|v, _, _| v.details_tab = super::details_page::DetailsTab::Modules);
+        win.update(|v, _, _| v.details_ensure_fetch());
+        let mod_count = win.read(|v, _| v.details_modules.as_ref().map(|(_, m)| m.len()));
+        assert!(mod_count.unwrap_or(0) > 0, "own modules must enumerate");
+        win.draw(); // Modules sheet renders
+        // Overview keeps the live sheet path.
+        win.update(|v, _, _| v.details_tab = super::details_page::DetailsTab::Overview);
         win.draw();
     }
 

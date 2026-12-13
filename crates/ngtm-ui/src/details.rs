@@ -190,6 +190,253 @@ pub fn page(theme: Theme, data: Option<&DetailsData>) -> impl IntoElement {
         .child(field(theme, "Threads", threads))
 }
 
+/// 6.3 Details sub-tabs. Overview = the live sheet; Environment = PEB env block (+CWD);
+/// Modules = loaded DLLs. Session state (not persisted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailsTab {
+    Overview,
+    Environment,
+    Modules,
+}
+
+impl DetailsTab {
+    pub const ALL: [DetailsTab; 3] = [
+        DetailsTab::Overview,
+        DetailsTab::Environment,
+        DetailsTab::Modules,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            DetailsTab::Overview => "Overview",
+            DetailsTab::Environment => "Environment",
+            DetailsTab::Modules => "Modules",
+        }
+    }
+}
+
+/// One environment entry. `dirs` is Some for ';'-delimited vars (PATH): each directory +
+/// whether it still exists on disk (dead entries get flagged, 6.3).
+pub struct EnvEntry {
+    pub key: String,
+    pub value: String,
+    pub dirs: Option<Vec<(String, bool)>>,
+}
+
+/// On-demand fetch result, cached per pid by the view (processes.rs).
+pub struct EnvFetch {
+    pub pid: u32,
+    pub cwd: Option<String>,
+    pub rows: Vec<EnvEntry>,
+}
+
+/// Split "KEY=***" on the FIRST '=' (values may contain '=').
+pub fn split_env_entry(s: &str) -> (String, String) {
+    match s.split_once('=') {
+        Some((k, v)) => (k.to_string(), v.to_string()),
+        None => (s.to_string(), String::new()),
+    }
+}
+
+/// Split a ';'-delimited value into trimmed non-empty parts (PATH directories).
+pub fn split_path_dirs(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Build env rows from the platform block. PATH gets dir-split + existence flags via the
+/// injected `dir_exists` (injected so this stays pure/testable). Only PATH is split: other
+/// ';'-vars (PATHEXT) hold extensions, not directories.
+pub fn build_env_rows(block: &[String], dir_exists: &dyn Fn(&str) -> bool) -> Vec<EnvEntry> {
+    block
+        .iter()
+        .map(|s| {
+            let (key, value) = split_env_entry(s);
+            let dirs = if key.eq_ignore_ascii_case("PATH") {
+                Some(
+                    split_path_dirs(&value)
+                        .into_iter()
+                        .map(|d| (d.clone(), dir_exists(&d)))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            EnvEntry { key, value, dirs }
+        })
+        .collect()
+}
+
+/// Env rows use a wider label column than the overview sheet (keys run long).
+const ENV_LABEL_W: f32 = 190.0;
+
+fn caption(theme: Theme, text: String) -> gpui::Div {
+    div()
+        .text_size(px(tokens::type_scale::SECONDARY))
+        .text_color(rgb(theme.text_tertiary))
+        .child(text)
+}
+
+/// Environment sub-tab: CWD row + one row per entry; PATH renders as a directory list with
+/// dead entries flagged in the danger color.
+pub fn env_page(
+    theme: Theme,
+    data: Option<&DetailsData>,
+    fetch: Option<&EnvFetch>,
+) -> impl IntoElement {
+    let mut col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .px(px(tokens::spacing::S16))
+        .py(px(tokens::spacing::S12));
+    let Some(d) = data else {
+        return col.child(caption(
+            theme,
+            "Select a process on the Processes page, then open Details.".to_string(),
+        ));
+    };
+    if d.vanished() {
+        col = col.child(caption(
+            theme,
+            "This process is no longer in the process table.".to_string(),
+        ));
+    }
+    let cwd = fetch.and_then(|f| f.cwd.clone());
+    col = col.child(field(theme, "Current directory", cwd));
+    let Some(fetch) = fetch else {
+        return col.child(caption(theme, "Environment unreadable.".to_string()));
+    };
+    if fetch.rows.is_empty() {
+        return col.child(caption(theme, "No environment entries readable.".to_string()));
+    }
+    for e in &fetch.rows {
+        let mut row = div().flex().items_start().mb(px(tokens::spacing::S8));
+        row = row.child(
+            div()
+                .w(px(ENV_LABEL_W))
+                .flex_shrink_0()
+                .text_size(px(tokens::type_scale::CAPTION))
+                .text_color(rgb(theme.text_tertiary))
+                .pt(px(2.0))
+                .child(e.key.clone()),
+        );
+        match &e.dirs {
+            Some(dirs) => {
+                let mut list = div().flex_1().min_w(px(0.)).flex().flex_col();
+                for (d, ok) in dirs {
+                    let label = if *ok {
+                        d.clone()
+                    } else {
+                        format!("{d}  (missing)")
+                    };
+                    list = list.child(
+                        div()
+                            .text_size(px(tokens::type_scale::BODY))
+                            .text_color(rgb(if *ok { theme.text } else { theme.danger }))
+                            .child(label),
+                    );
+                }
+                row = row.child(list);
+            }
+            None => {
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(tokens::type_scale::BODY))
+                        .text_color(rgb(theme.text))
+                        .child(e.value.clone()),
+                );
+            }
+        }
+        col = col.child(row);
+    }
+    col
+}
+
+/// Modules sub-tab: header strip + one row per loaded module (name | full path).
+pub fn modules_page(
+    theme: Theme,
+    data: Option<&DetailsData>,
+    fetch: Option<&(u32, Vec<ngtm_platform::ModuleInfo>)>,
+) -> impl IntoElement {
+    let mut col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .px(px(tokens::spacing::S16))
+        .py(px(tokens::spacing::S12));
+    let Some(d) = data else {
+        return col.child(caption(
+            theme,
+            "Select a process on the Processes page, then open Details.".to_string(),
+        ));
+    };
+    if d.vanished() {
+        col = col.child(caption(
+            theme,
+            "This process is no longer in the process table.".to_string(),
+        ));
+    }
+    let Some((_, mods)) = fetch else {
+        return col.child(caption(theme, "Module list unavailable.".to_string()));
+    };
+    if mods.is_empty() {
+        return col.child(caption(theme, "No modules readable.".to_string()));
+    }
+    // Header strip (labels only, same convention as the list headers).
+    let head = div()
+        .flex()
+        .items_center()
+        .mb(px(tokens::spacing::S8))
+        .child(
+            div()
+                .w(px(ENV_LABEL_W))
+                .flex_shrink_0()
+                .text_size(px(tokens::type_scale::CAPTION))
+                .text_color(rgb(theme.text_tertiary))
+                .child("Module"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(tokens::type_scale::CAPTION))
+                .text_color(rgb(theme.text_tertiary))
+                .child("Path"),
+        );
+    col = col.child(head);
+    for m in mods {
+        col = col.child(
+            div()
+                .flex()
+                .items_start()
+                .mb(px(tokens::spacing::S4))
+                .child(
+                    div()
+                        .w(px(ENV_LABEL_W))
+                        .flex_shrink_0()
+                        .text_size(px(tokens::type_scale::BODY))
+                        .text_color(rgb(theme.text))
+                        .child(m.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(tokens::type_scale::SECONDARY))
+                        .text_color(rgb(theme.text_tertiary))
+                        .child(m.path.clone()),
+                ),
+        );
+    }
+    col
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +507,40 @@ mod tests {
         assert!(d.name.is_none() && d.cpu_ticks.is_none() && d.threads.is_none());
         // Extras still carry through when readable (e.g. the process exited mid-read).
         assert!(d.command_line.is_none());
+    }
+
+    #[test]
+    fn split_env_entry_takes_first_equals() {
+        assert_eq!(split_env_entry("A=B=C"), ("A".into(), "B=C".into()));
+        assert_eq!(split_env_entry("NOEQ"), ("NOEQ".into(), String::new()));
+        assert_eq!(split_env_entry("K="), ("K".into(), String::new()));
+    }
+
+    #[test]
+    fn split_path_dirs_trims_and_drops_empties() {
+        assert_eq!(split_path_dirs("a;b;;c "), vec!["a".to_string(), "b".into(), "c".into()]);
+        assert!(split_path_dirs("").is_empty());
+        assert!(split_path_dirs(";;;").is_empty());
+    }
+
+    #[test]
+    fn build_env_rows_splits_only_path() {
+        let block: Vec<String> = vec![
+            "PATH=C:\\one;C:\\two;C:\\gone".into(),
+            "PATHEXT=.EXE;.COM".into(),
+            "PLAIN=value".into(),
+        ];
+        // Synthetic existence: only C:\one exists.
+        let exists = |d: &str| d == "C:\\one";
+        let rows = build_env_rows(&block, &exists);
+        assert_eq!(rows.len(), 3);
+        let path = &rows[0];
+        assert_eq!(path.key, "PATH");
+        let dirs = path.dirs.as_ref().expect("PATH is dir-split");
+        assert_eq!(dirs.len(), 3);
+        assert!(dirs[0].1, "C:\\one exists");
+        assert!(!dirs[2].1, "C:\\gone flagged dead");
+        assert!(rows[1].dirs.is_none(), "PATHEXT is not split");
+        assert!(rows[2].dirs.is_none());
     }
 }
