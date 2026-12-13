@@ -9068,3 +9068,91 @@ mod group_gradient_tests {
         assert_eq!(win.read(|v, _| v.hover_group), None, "header hover clears the group");
     }
 }
+
+#[cfg(test)]
+mod latency_tests {
+    use super::test_harness::{open_view, sproc, synthetic_frame};
+    use super::*;
+
+    /// Owner round 28 certification: input-latency probes for the two VISION.md targets
+    /// (< 16 ms = one 60 Hz frame): search-as-you-type and tree expand/collapse. Headless:
+    /// set the query / toggle group state, draw, time the app-side cost (filter + layout +
+    /// paint build). Environment-dependent, so #[ignore]; run explicitly:
+    /// `cargo test --release -p ngtm-ui latency_probes -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn latency_probes_search_and_tree() {
+        use std::time::Instant;
+        let (_app, mut win) = open_view();
+        // ~200 procs: 20 app groups x (root + 4 members) + 120 background.
+        let mut procs = Vec::new();
+        for g in 0..20 {
+            let root = 1000 + g as u32;
+            procs.push(sproc(root, 4, &format!("app{g}.exe"), true));
+            for m in 0..4 {
+                procs.push(sproc(
+                    root + 100 + m * 10,
+                    root,
+                    &format!("mod{g}_{m}-host.exe"),
+                    false,
+                ));
+            }
+        }
+        for b in 0..120 {
+            procs.push(sproc(5000 + b as u32, 4, &format!("bgproc{b}.exe"), false));
+        }
+        win.update(|v, _, cx| {
+            v.apply_frame(synthetic_frame(procs));
+            cx.notify();
+        });
+        win.draw();
+
+        // Search-as-you-type: a typing sequence over the full row set.
+        let queries = ["n", "no", "not", "exe", ".ex", "app3", "bg", "svc", "z", "r", "e", "s", "o", "c", "h", "m", "p", "a", "i", "t"];
+        let mut t_search: Vec<f64> = Vec::new();
+        for q in queries {
+            let t0 = Instant::now();
+            win.update(|v, _, cx| {
+                v.query = q.to_string();
+                cx.notify();
+            });
+            win.draw();
+            t_search.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        // Tree expand/collapse: toggle each app root once (20 toggles).
+        let mut t_tree: Vec<f64> = Vec::new();
+        for r in 0..20 {
+            let pid = 1000 + r as u32;
+            let t0 = Instant::now();
+            win.update(|v, _, cx| {
+                if v.expanded.contains(&pid) {
+                    v.expanded.remove(&pid);
+                } else {
+                    v.expanded.insert(pid);
+                }
+                cx.notify();
+            });
+            win.draw();
+            t_tree.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        t_search.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        t_tree.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let pct = |v: &[f64], q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        println!(
+            "search-as-you-type: p50={:.2}ms p99={:.2}ms max={:.2}ms (n={})",
+            pct(&t_search, 0.5),
+            pct(&t_search, 0.99),
+            t_search[t_search.len() - 1],
+            t_search.len()
+        );
+        println!(
+            "tree expand/collapse: p50={:.2}ms p99={:.2}ms max={:.2}ms",
+            pct(&t_tree, 0.5),
+            pct(&t_tree, 0.99),
+            t_tree[t_tree.len() - 1]
+        );
+        assert!(pct(&t_search, 0.99) < 16.0, "search p99 must fit one frame");
+        assert!(pct(&t_tree, 0.99) < 16.0, "tree toggle p99 must fit one frame");
+    }
+}

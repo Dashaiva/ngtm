@@ -56,3 +56,6 @@
 | r28 | 2026-12-13 | release exe size | 13.4 MB | PASS (target <= ~20 MB) |
 | r28 | 2026-12-13 | idle GUI footprint | WS 77 MB / private 148 MB / 71 threads / ~900 handles | PASS - beats TM baseline 94.8 MB and MEETS the raised 80 MB internal ceiling (owner 2026-12-13) |
 | r28 | 2026-12-13 | steady-state idle CPU | 0.9% of one core (30 s window, 1 Hz sampler) | PASS-ish vs ~0% goal; event-driven repaint confirmed |
+| r28 | 2026-12-13 | cold start (launch -> window handle) | 198-202 ms warm (x4), 1073 ms first-after-cache-eviction | PASS warm (target <300 ms); first launch is disk-cache/Defender bound |
+| r28 | 2026-12-13 | search-as-you-type latency (headless probe, 200 procs) | p50 1.30 ms / p99 2.24 ms | PASS (target <16 ms, 7x margin) |
+| r28 | 2026-12-13 | tree expand/collapse latency | p50 1.12 ms / p99 1.23 ms | PASS (target <16 ms, 13x margin) |
