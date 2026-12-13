@@ -232,6 +232,25 @@ temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metr
 - **Phase 8 remaining:** 8.5b Authenticode cache → 8.5c privacy + startup expansion →
   close (ONE full suite + single deploy + RAM ≤80 MB + final report).
 
+## Round 42 (2026-12-14) — Phase 8.5b Authenticode signature cache
+
+- **8.5b LANDED (this round):** platform `signature.rs` — pure `SigVerdict` (Signed/
+  Unsigned/Unknown + label), `SigCache` (bounded insertion-ordered (path, mtime-secs, size)
+  → verdict map, FIFO eviction, unit-tested), `file_key_of` (stat), `verify_cached`
+  (cache-first), live `verify_signature` via windows-sys `Win32_Security_WinTrust`
+  bindings (workspace features + `Win32_Security_Cryptography` added — WINTRUST_DATA is
+  cfg'd on it) — WinVerifyTrust(null hwnd, GENERIC_VERIFY_V2, WTD_CHOICE_FILE, UI_NONE,
+  REVOKE_NONE, STATEACTION_IGNORE); hr 0→Signed, 0x800B0100→Unsigned, else Unknown (R7:
+  garbage PE = TRUST_E_SUBJECT_NOT_TRUSTED → Unknown, never guess Unsigned). UI: Security
+  tab gains "Digital signature" row; fetch rides the pid-gated Security fetch via
+  `exe_path_of_pid` + `verify_cached`; `details_sig_cache` (cap 256) survives selection
+  changes. Tests: signature 3 pure + live probe #[ignore] VERIFIED (kernel32.dll Signed,
+  signature-stripped whoami.exe copy Unsigned, missing → Unknown). GOTCHAS: WinVerifyTrust
+  binding takes *mut c_void + *mut GUID; WINTRUST_DATA needs Win32_Security_Cryptography
+  feature; a fake "MZ" file is NOT unsigned (subject-not-trusted).
+- **Phase 8 remaining:** 8.5c privacy + startup expansion → close (ONE full suite + single
+  deploy + RAM ≤80 MB + final report).
+
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
 - **7.1 suspend/resume LANDED (69e6863):** platform `suspend.rs` — dynamic ntdll

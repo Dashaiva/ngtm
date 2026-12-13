@@ -473,6 +473,7 @@ pub fn security_page(
     theme: Theme,
     data: Option<&DetailsData>,
     fetch: Option<&ngtm_platform::ProcessSecurity>,
+    sig: Option<ngtm_platform::SigVerdict>,
 ) -> impl IntoElement {
     let mut col = div()
         .w_full()
@@ -525,6 +526,11 @@ pub fn security_page(
             theme,
             "CFG (control flow guard)",
             Some(on_off_label(sec.cfg_enabled).to_string()),
+        ))
+        .child(field(
+            theme,
+            "Digital signature",
+            Some(sig.map(|v| v.label().to_string()).unwrap_or_else(|| "—".to_string())),
         ));
     col
 }

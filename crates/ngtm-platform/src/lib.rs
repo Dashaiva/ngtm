@@ -111,6 +111,9 @@ pub mod process_security;
 #[cfg(windows)]
 pub use process_security::{integrity_label, security_of_pid, ProcessSecurity};
 
+pub mod signature;
+pub use signature::{file_key_of, verify_cached, verify_signature, SigCache, SigCacheKey, SigVerdict};
+
 #[cfg(windows)]
 pub mod perf_data;
 #[cfg(windows)]

@@ -392,6 +392,10 @@ pub struct ProcessesView {
     details_refresh_ctr: u32,
     /// 8.5a: Security sub-tab — on-demand token/mitigation snapshot (keyed by pid).
     details_security: Option<(u32, ngtm_platform::ProcessSecurity)>,
+    /// 8.5b: Authenticode verdict for the selected pid's exe (keyed by pid) + the
+    /// (path, mtime, size)-keyed signature cache (survives selection changes).
+    details_sig: Option<(u32, ngtm_platform::SigVerdict)>,
+    details_sig_cache: ngtm_platform::SigCache,
     /// 6.4b: per-row stack capture — the tid whose frames are shown (toggle) + frames.
     details_stack_tid: Option<u32>,
     details_stack_frames: Option<(u32, Vec<ngtm_platform::stacks::StackFrame>)>,
@@ -1269,6 +1273,8 @@ impl ProcessesView {
             details_stack_tid: None,
             details_stack_frames: None,
             details_security: None,
+            details_sig: None,
+            details_sig_cache: ngtm_platform::SigCache::new(256),
             last_cpu_map: HashMap::new(),
         net_map: HashMap::new(),
         net_worker: None,
@@ -2462,6 +2468,7 @@ impl ProcessesView {
             self.details_stack_tid = None;
             self.details_stack_frames = None;
             self.details_security = None;
+            self.details_sig = None;
             return;
         };
         if self.details_env.as_ref().map(|e| e.pid) != Some(pid) {
@@ -2480,11 +2487,17 @@ impl ProcessesView {
             self.details_modules = Some((pid, ngtm_platform::modules(pid)));
         }
         // 8.5a: Security tab fetch — pid-gated like the others (R6: unreadable degrades to
-        // all-None, the page renders em-dashes).
+        // all-None, the page renders em-dashes). 8.5b: the exe's Authenticode verdict rides
+        // the same fetch, through the (path, mtime, size) cache.
         if self.details_tab == DetailsTab::Security
             && self.details_security.as_ref().map(|(p, _)| *p) != Some(pid)
         {
             self.details_security = Some((pid, ngtm_platform::security_of_pid(pid)));
+            let sig = match exe_path_of_pid(pid) {
+                Some(path) => ngtm_platform::verify_cached(&mut self.details_sig_cache, &path),
+                None => ngtm_platform::SigVerdict::Unknown,
+            };
+            self.details_sig = Some((pid, sig));
         }
         // 6.4a: Threads tab fetch — pid-gated like the others; the baseline resets with
         // the pid so the CPU-delta column always measures from tab-open-on-this-pid.
@@ -7684,6 +7697,7 @@ impl Render for ProcessesView {
                         theme,
                         self.details.as_ref(),
                         self.details_security.as_ref().map(|(_, s)| s),
+                        self.details_sig.as_ref().map(|(_, v)| *v),
                     ))
                 }
                 DetailsTab::Threads => {
@@ -12963,6 +12977,11 @@ mod details_page_tests {
                 .unwrap_or(false)
         });
         assert!(user_ok, "own token user must be readable");
+        // 8.5b: the exe's Authenticode verdict rides the same fetch (own exe is signed
+        // in dev builds? not guaranteed — accept Signed/Unsigned, reject nothing: the
+        // verdict must simply be present for the selected pid).
+        let sig = win.read(|v, _| v.details_sig.as_ref().map(|(p, _)| *p));
+        assert_eq!(sig, Some(me), "signature verdict fetched for the selected pid");
         win.draw(); // Security sheet renders
         // Vanished pid: degrade to all-None, never panic.
         win.update(|v, _, _| {
