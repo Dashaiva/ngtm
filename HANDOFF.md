@@ -1,6 +1,27 @@
 # NGTM — Handoff
 
-## Current state (2026-12-12) — round 19 (disk card narrow-window)
+## Current state (2026-12-13) — round 20 (net page parity)
+
+- **Round 20 (owner 01:01):** net card TM-parity. (1) Packed single column Link speed →
+  Send → Receive (owner order; `stat_block_tail` gained `split_cols`, net = false).
+  (2) Identity kv column right of the stats: Adapter name / DNS name / Connection type /
+  IPv4 address / IPv6 address. (3) In-card bottom h-strip, same state-shift pattern
+  (`net_stats_scroll` + `net_stats_scroll_x`, drag case `"PerformanceNet"`, bottom gate
+  `!is_mem && !is_disk && !is_net`).
+- **Data (no WMI):** `NetInfo` extended — adapter name from registry
+  `Control\Network\{4d36e972-…}\{uid}\Connection\Name`; conn type from MIB IF type
+  (71→Wi-Fi else Ethernet); IPv4/IPv6 from `GetAdaptersAddresses` (joined by GUID;
+  skip APIPA; prefer global 2000::/3 IPv6) via `SAProbe` sockaddr cast; DNS name =
+  COMPUTERNAME env. `Win32_Networking_WinSock` feature added (IpHelper adapter structs
+  are gated behind it). NetInfo lookup by NAME in the Net branch — the sampler sorts
+  PDH instances, so index order ≠ GetIfTable2 order.
+- **Open question:** reference image shows "DNS name: Ian"; no value on this machine
+  matches (hostname DESKTOP-7BLU568, workgroup WORKGROUP, suffix lan, no PTR). Ours
+  shows DESKTOP-7BLU568. Awaiting owner clarification on what "Ian" is.
+- Suite platform **63/0** (+net_statics sanity), UI **187/0** (+net drag test),
+  commit **1727a23**, pid **21432**.
+
+## Previous state — round 19 (disk card narrow-window)
 
 - **Round 19 (owner 20:50):** disk card gets the memory card's narrow-window treatment:
   clip inside the card (scroll wrapper) + in-card h-strip only when overflowing, and it
