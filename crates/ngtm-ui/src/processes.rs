@@ -880,6 +880,18 @@ pub(crate) enum MenuTarget {
         /// EcoQoS state read on open; None when the OS can't report it.
         eco: Option<bool>,
     },
+    /// Ports-tab row (owner round 33 visual pass): socket-scoped actions. The old reuse
+    /// of the process menu read as wrong-surface ("many don't belong in the ports menu").
+    Port {
+        pid: u32,
+        proc_name: String,
+        proto: &'static str,
+        local: String,
+        local_port: u16,
+        remote: String,
+        remote_port: u16,
+        state: String,
+    },
     Service {
         /// SCM key name — what the menu's Start/Stop/Restart actions take.
         name: String,
@@ -3420,8 +3432,10 @@ impl ProcessesView {
             .justify_center()
             .cursor_pointer()
             .text_size(px(tokens::type_scale::CAPTION))
-            .text_color(rgb(label_color))
-            .hover(|d| d.bg(rgb(theme.wash)));
+            .text_color(rgb(label_color));
+        if self.menu.is_none() {
+            cell = cell.hover(|d| d.bg(rgb(theme.wash)));
+        }
         if let Some((vtext, vcolor)) = value {
             cell = cell.child(
                 div()
@@ -3794,6 +3808,9 @@ impl ProcessesView {
         let density_row = self.settings.density.row_h();
         let pid = row.pid;
         let selected = self.sel_set.contains(&pid);
+        // Round 33 (owner visual pass): with a context menu open, background rows must not
+        // take the hover wash — only menu items highlight.
+        let menu_open = self.menu.is_some();
         let is_app = row.kind.is_app();
         let caret = row.kind == RowKind::AppRoot && row.count > 1;
         let expanded = self.expanded.contains(&pid);
@@ -3810,7 +3827,7 @@ impl ProcessesView {
         // only styles the hovered element, so the cursor's group is tracked in state and
         // every member row renders the wash from it.
         let group = self.row_group.get(&pid).copied();
-        let group_hl = group.is_some() && self.hover_group == group;
+        let group_hl = !menu_open && group.is_some() && self.hover_group == group;
         let mut outer = div()
             .id(("row", pid))
             .w_full()
@@ -3818,8 +3835,10 @@ impl ProcessesView {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .cursor_pointer()
-            .hover(|d| d.bg(rgb(theme.wash)));
+            .cursor_pointer();
+        if !menu_open {
+            outer = outer.hover(|d| d.bg(rgb(theme.wash)));
+        }
         if selected {
             outer = outer.bg(rgb(theme.accent_wash));
         } else if group_hl {
@@ -3828,6 +3847,13 @@ impl ProcessesView {
         // Moving along rows re-targets the group (None for background rows / headers clears
         // it). Notify only on change — the listener fires on every pixel of movement.
         outer = outer.on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+            if this.menu.is_some() {
+                // Stale group wash clears the moment a menu opens; nothing tracks under it.
+                if this.hover_group.take().is_some() {
+                    cx.notify();
+                }
+                return;
+            }
             let target = this.row_group.get(&pid).copied();
             if this.hover_group != target {
                 this.hover_group = target;
@@ -4090,7 +4116,68 @@ impl ProcessesView {
         cx: &mut gpui::Context<Self>,
     ) -> gpui::Div {
         let theme = self.theme;
-        let menu_w = 200.0;
+        // Round 33 (owner visual pass): the fixed 200 px panel overflowed long labels
+        // ("Turn on Efficiency mode (3 selected)" ran past the edge). Width now follows
+        // the widest candidate label, clamped to a sane band.
+        let candidates: Vec<String> = match &menu.target {
+            MenuTarget::Process { pid, eco, .. } => {
+                let multi = self.sel_set.len() > 1 && self.sel_set.contains(pid);
+                let sel_n = self.sel_set.len();
+                let enable = *eco != Some(true);
+                vec![
+                    if multi {
+                        format!("End {sel_n} processes")
+                    } else {
+                        "End task".to_string()
+                    },
+                    "End process tree".to_string(),
+                    "End process".to_string(),
+                    if multi {
+                        format!(
+                            "Turn {} Efficiency mode ({sel_n} selected)",
+                            if enable { "on" } else { "off" }
+                        )
+                    } else if enable {
+                        "Turn on Efficiency mode".to_string()
+                    } else {
+                        "Turn off Efficiency mode".to_string()
+                    },
+                    "Open file location".to_string(),
+                    "Create dump file".to_string(),
+                    "Copy path".to_string(),
+                    "Copy command line".to_string(),
+                    "Copy PID".to_string(),
+                    "Open Folder in Terminal".to_string(),
+                ]
+            }
+            MenuTarget::Service { .. } => vec![
+                "Start".to_string(),
+                "Stop".to_string(),
+                "Restart".to_string(),
+                "Open services".to_string(),
+                "Go to details".to_string(),
+            ],
+            MenuTarget::Startup { .. } => vec![
+                "Enable".to_string(),
+                "Disable".to_string(),
+                "Open file location".to_string(),
+            ],
+            MenuTarget::User { .. } => vec!["Disconnect".to_string(), "Sign off".to_string()],
+            MenuTarget::Port { .. } => vec![
+                "Copy local address".to_string(),
+                "Copy remote address".to_string(),
+                "Copy PID".to_string(),
+                "Go to process".to_string(),
+            ],
+        };
+        let mut menu_w: f32 = 150.0;
+        for l in &candidates {
+            let w: f32 = measure_text(window, l, tokens::type_scale::BODY)
+                + 2.0 * tokens::spacing::S12
+                + 26.0; // check-mark column + slack
+            menu_w = menu_w.max(w);
+        }
+        menu_w = menu_w.min(340.0);
         let item_h = tokens::heights::CTRL_MD;
         let header_h = 26.0;
         let sep_h = tokens::spacing::S4 as f32 * 2.0 + 1.0;
@@ -4108,6 +4195,7 @@ impl ProcessesView {
             MenuTarget::Service { .. } => header_h + 5.0 * item_h + sep_h + pad_h,
             MenuTarget::Startup { .. } => header_h + 2.0 * item_h + sep_h + pad_h,
             MenuTarget::User { .. } => header_h + 2.0 * item_h + pad_h,
+            MenuTarget::Port { .. } => header_h + 4.0 * item_h + pad_h,
         };
         let win = window.bounds().size;
         let x = menu.x.min(win.width.as_f32() - menu_w - 8.0).max(8.0);
@@ -4139,6 +4227,9 @@ impl ProcessesView {
             MenuTarget::Service { display, .. } => display.clone(),
             MenuTarget::Startup { name, .. } => name.clone(),
             MenuTarget::User { user, .. } => user.clone(),
+            MenuTarget::Port {
+                proc_name, local, local_port, ..
+            } => format!("{proc_name} {local}:{local_port}"),
         };
         let mut panel = div()
             .absolute()
@@ -4449,6 +4540,64 @@ impl ProcessesView {
                 } else {
                     self.menu_item_muted("Sign off").into_any_element()
                 });
+            }
+            MenuTarget::Port {
+                pid,
+                proc_name: _,
+                proto: _,
+                local,
+                local_port,
+                remote,
+                remote_port,
+                state: _,
+            } => {
+                // Owner round 33: socket-scoped actions only — copy the endpoints / pid,
+                // or jump to the owning process on the Processes page.
+                let cp_local = format!("{local}:{local_port}");
+                let cp_remote = if remote.is_empty() {
+                    None
+                } else {
+                    Some(format!("{remote}:{remote_port}"))
+                };
+                let cp_pid = format!("{pid}");
+                let jump_pid = *pid;
+                let cl = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    match ngtm_platform::shell::set_clipboard_text(&cp_local) {
+                        Ok(()) => this.status_msg = Some(format!("copied {cp_local}")),
+                        Err(e) => this.status_msg = Some(format!("copy: {e}")),
+                    }
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Copy local address", false, cl));
+                let cr = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    match &cp_remote {
+                        Some(s) => match ngtm_platform::shell::set_clipboard_text(s) {
+                            Ok(()) => this.status_msg = Some(format!("copied {s}")),
+                            Err(e) => this.status_msg = Some(format!("copy: {e}")),
+                        },
+                        None => this.status_msg = Some("no remote endpoint".to_string()),
+                    }
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Copy remote address", false, cr));
+                let cp = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    match ngtm_platform::shell::set_clipboard_text(&cp_pid) {
+                        Ok(()) => this.status_msg = Some(format!("copied PID {cp_pid}")),
+                        Err(e) => this.status_msg = Some(format!("copy PID: {e}")),
+                    }
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Copy PID", false, cp));
+                let gp = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    this.active_page = "Processes".to_string();
+                    this.select_only(jump_pid);
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Go to process", false, gp));
             }
         }
 
@@ -6667,6 +6816,7 @@ impl Render for ProcessesView {
                                         self.selected_port.as_deref(),
                                         &self.ports_cols,
                                         density,
+                                        self.menu.is_some(),
                                         cx,
                                     )
                                     .flex_shrink_0(),
@@ -7651,10 +7801,24 @@ fn keyed_cmp(a: &SortKey, b: &SortKey, spec: SortSpec) -> std::cmp::Ordering {
 /// values, so sorting by CPU/Mem ranks apps by group totals, TM-style. Background block:
 /// flat sort. Group headers hold their positions.
 fn resort_rows_impl(rows: &mut Vec<Row>, spec: SortSpec) {
-    let Some(a) = rows.iter().position(|r| r.kind == RowKind::AppsHeader) else {
-        return;
-    };
-    let Some(b) = rows.iter().position(|r| r.kind == RowKind::BackgroundHeader) else {
+    // Round 33 (owner visual pass): Flat/Tree rows carry no section headers, and the
+    // header-split sort below used to bail out early — those modes never re-sorted.
+    // Headerless path: sort depth-0 segments (Flat = one row each, Tree = subtree with
+    // its descendants attached) by the segment root's key.
+    let (Some(a), Some(b)) = (
+        rows.iter().position(|r| r.kind == RowKind::AppsHeader),
+        rows.iter().position(|r| r.kind == RowKind::BackgroundHeader),
+    ) else {
+        let mut segs: Vec<Vec<Row>> = Vec::with_capacity(rows.len());
+        for r in rows.drain(..) {
+            if r.depth == 0 || segs.is_empty() {
+                segs.push(vec![r]);
+            } else {
+                segs.last_mut().unwrap().push(r);
+            }
+        }
+        segs.sort_by(|s1, s2| keyed_cmp(&row_key(&s1[0]), &row_key(&s2[0]), spec));
+        *rows = segs.into_iter().flatten().collect();
         return;
     };
     if b <= a {
@@ -7804,7 +7968,10 @@ mod menu_tests {
             let menu = win.read(|v, _| {
                 v.menu.as_ref().and_then(|m| match &m.target {
                     super::MenuTarget::Process { pid, name, .. } => Some((*pid, name.clone())),
-                    super::MenuTarget::Service { .. } | super::MenuTarget::Startup { .. } | super::MenuTarget::User { .. } => None,
+                    super::MenuTarget::Service { .. }
+                    | super::MenuTarget::Startup { .. }
+                    | super::MenuTarget::User { .. }
+                    | super::MenuTarget::Port { .. } => None,
                 })
             });
             if let Some((pid, name)) = menu {
@@ -9567,6 +9734,44 @@ mod sort_tests {
     }
 
     #[test]
+    fn flat_mode_sorts_headerless_rows() {
+        // Round 33 (owner visual pass): Flat rows carry no headers and the header-split
+        // sort used to bail early — the mode never re-sorted.
+        let mut rows = vec![
+            row(RowKind::Proc, 1, "zebra.exe", 5.0),
+            row(RowKind::Proc, 2, "alpha.exe", 9.0),
+            row(RowKind::Proc, 3, "mid.exe", 1.0),
+        ];
+        resort_rows_impl(&mut rows, SortSpec { column: SortColumn::Cpu, desc: false });
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["mid.exe", "zebra.exe", "alpha.exe"]);
+    }
+
+    #[test]
+    fn tree_mode_sort_moves_subtrees_with_roots() {
+        // Tree rows nest by depth: sorting reorders depth-0 segments and keeps the
+        // descendants attached to their root (a child's own key never splits the group).
+        let mut rows = vec![
+            row(RowKind::Proc, 1, "root-b.exe", 5.0),
+            Row {
+                depth: 1,
+                ..row(RowKind::Proc, 2, "child-b.exe", 99.0)
+            },
+            row(RowKind::Proc, 3, "root-a.exe", 1.0),
+            Row {
+                depth: 1,
+                ..row(RowKind::Proc, 4, "child-a.exe", 0.0)
+            },
+        ];
+        resort_rows_impl(&mut rows, SortSpec { column: SortColumn::Cpu, desc: false });
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["root-a.exe", "child-a.exe", "root-b.exe", "child-b.exe"]
+        );
+    }
+
+    #[test]
     fn toggle_sort_cycles_three_states() {
         // up → down → default, per column; a different column restarts at up.
         let s1 = toggle_sort(None, SortColumn::Cpu);
@@ -10602,7 +10807,7 @@ mod services_page_tests {
                     *startable,
                     *restartable,
                 )),
-                super::MenuTarget::Process { .. } | super::MenuTarget::Startup { .. } | super::MenuTarget::User { .. } => None,
+                super::MenuTarget::Process { .. } | super::MenuTarget::Startup { .. } | super::MenuTarget::User { .. } | super::MenuTarget::Port { .. } => None,
             })
         });
         let (name, display, pid, stoppable, startable, restartable) =
@@ -11387,6 +11592,64 @@ mod tab_column_tests {
             hit,
             "live listener on port {port} must appear under pid {}",
             std::process::id()
+        );
+    }
+
+    /// Round 33 (owner visual pass): right-clicking a ports row opens the socket-scoped
+    /// menu (not the process menu) and its "Copy PID" item copies the owner pid.
+    #[test]
+    fn ports_right_click_opens_socket_menu_and_copies_pid() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Ports".to_string();
+            v.ports = Some(synthetic_ports());
+            cx.notify();
+        });
+        win.draw();
+        let mut opened = false;
+        for y in [120.0, 140.0, 160.0, 180.0, 200.0] {
+            win.simulate_mouse_down(point(px(400.0), px(y)), MouseButton::Right);
+            win.draw();
+            if win.read(|v, _| v.menu.is_some()) {
+                opened = true;
+                break;
+            }
+        }
+        assert!(opened, "right-click on a port row opens the menu");
+        let (pid, is_port) = win.read(|v, _| {
+            let m = v.menu.as_ref().unwrap();
+            match &m.target {
+                MenuTarget::Port { pid, .. } => (*pid, true),
+                _ => (0, false),
+            }
+        });
+        assert!(
+            is_port,
+            "ports rows must open the socket menu, not the process menu"
+        );
+        assert!(
+            [100, 200, 300].contains(&pid),
+            "menu pid must be a synthetic owner pid, got {pid}"
+        );
+        // "Copy PID" is the third item: header strip + two full item rows, then half a row.
+        let (mx, my) = win.read(|v, _| {
+            let m = v.menu.as_ref().unwrap();
+            (m.x, m.y)
+        });
+        let item_h = tokens::heights::CTRL_MD as f32;
+        win.simulate_mouse_down(
+            point(
+                px(mx + 60.0),
+                px(my + 26.0 + 2.0 * item_h + item_h / 2.0),
+            ),
+            MouseButton::Left,
+        );
+        win.draw();
+        let status = win.read(|v, _| v.status_msg.clone());
+        assert_eq!(
+            status.as_deref(),
+            Some(format!("copied PID {pid}").as_str()),
+            "Copy PID must copy the owner pid (status: {status:?})"
         );
     }
 

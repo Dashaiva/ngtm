@@ -307,6 +307,7 @@ pub fn rows(
     selected: Option<&str>,
     cols: &TabCols<8>,
     density: crate::settings::Density,
+    menu_open: bool,
     cx: &mut gpui::Context<ProcessesView>,
 ) -> gpui::Div {
     let mut col = div().w_full().flex().flex_col();
@@ -364,6 +365,12 @@ pub fn rows(
         let key = row.key();
         let pid = row.pid;
         let proc_name = row.proc_name.clone();
+        let proto = row.proto;
+        let local = row.local.clone();
+        let local_port = row.local_port;
+        let remote = row.remote.clone();
+        let remote_port = row.remote_port;
+        let state = row.state.clone();
         let mut row_div = div()
             .id(("port-row", idx))
             .w_full()
@@ -372,8 +379,12 @@ pub fn rows(
             .flex()
             .items_center()
             .cursor_pointer()
-            .hover(|d| d.bg(rgb(theme.wash)))
             .child(inner);
+        // Round 33 (owner visual pass): no hover wash on background rows while a menu
+        // is open — only the menu items highlight.
+        if !menu_open {
+            row_div = row_div.hover(|d| d.bg(rgb(theme.wash)));
+        }
         if is_selected {
             row_div = row_div.bg(rgb(theme.accent_wash));
         }
@@ -383,12 +394,18 @@ pub fn rows(
         }));
         row_div = row_div.on_mouse_down(MouseButton::Right, cx.listener(
             move |this, event: &MouseDownEvent, _, cx| {
+                // Owner round 33: the ports tab gets a socket-scoped menu (copy endpoints /
+                // pid, jump to the owner) — not the process menu.
                 this.menu = Some(crate::processes::MenuState {
-                    target: crate::processes::MenuTarget::Process {
+                    target: crate::processes::MenuTarget::Port {
                         pid,
-                        name: proc_name.clone(),
-                        is_app: false,
-                        eco: None,
+                        proc_name: proc_name.clone(),
+                        proto,
+                        local: local.clone(),
+                        local_port,
+                        remote: remote.clone(),
+                        remote_port,
+                        state: state.clone(),
                     },
                     x: event.position.x.as_f32(),
                     y: event.position.y.as_f32(),

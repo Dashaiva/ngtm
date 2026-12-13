@@ -97,6 +97,28 @@
   delivered to owner. Owner visual pass still open: 5.2 switcher / 5.3 confirm modal /
   6.x Details surfaces (Threads tab, Stacks buttons, symbol chip, new menu items).
 
+## Round 33 (2026-12-13) — owner visual-pass fixes
+
+- **Flat/Tree sorting (owner: "sorting doesn't work"):** root cause — `resort_rows_impl`
+  early-returns when AppsHeader/BackgroundHeader are absent, and Flat/Tree rows carry none.
+  Fixed: headerless path sorts depth-0 segments (Flat = one row each; Tree = subtree keeps
+  descendants attached to its root) by the segment root's key. Tests: flat_mode_sorts…,
+  tree_mode_sort_moves_subtrees….
+- **Menu overflow (screenshot):*** fixed 200 px panel ran long labels off the edge.
+  `menu_layer` now measures the widest candidate label (measure_text BODY + 2×S12 + 26
+  check slack), clamped 150–340 px; dismiss rect follows.
+- **Ports tab menu (owner: items don't belong / don't work):** ports rows now open a
+  dedicated `MenuTarget::Port` (Copy local address / Copy remote address / Copy PID /
+  Go to process) instead of reusing the process menu. Harness test right-clicks a real
+  ports row, asserts the Port target + Copy PID status.
+- **Hover bleed (owner: background rows highlight under an open menu):** proc_row, ports
+  rows and header cells skip the hover wash while `menu.is_some()`; the group-wash move
+  listener clears `hover_group` and stops tracking while a menu is open.
+- **Open questions for owner:** 5.1 sentence truncated ("even when you unfreeze, they
+  don't…") — needs completion; net column with UAC on needs a live retest (status line
+  will say which stage failed; no stuck ETW session found via logman).
+- Suite: ui 230/0/1 (perf_disk_page_tm_statics_render flaky under load, green isolated).
+
 ## Current state (2026-12-13) — round 30 (post-roadmap Phase 5: power-user UX)
 
 - **5.1 Freeze List (commit 74ca31f):** toolbar Freeze/Unfreeze toggle (always on the
