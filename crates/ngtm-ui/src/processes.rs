@@ -347,6 +347,10 @@ pub struct ProcessesView {
     /// pid → app-group root pid (3.5 grouping parity, owner spec 2026-12-11): drives the
     /// whole-group hover wash — hovering any row highlights its root + every member.
     row_group: HashMap<u32, u32>,
+    /// 6.5: Chromium/Electron role tags for app members (pid → concise tag; "" = read
+    /// once, no role). Populated lazily (one cmdline read per new member pid of a
+    /// Chromium-family group), pruned to live pids every frame — never per-tick reads.
+    role_map: HashMap<u32, &'static str>,
     /// App group currently under the cursor (root pid), for the whole-group hover wash.
     hover_group: Option<u32>,
     /// Physical memory total in MiB (latest frame) — denominator for the Mem heat gradient.
@@ -548,6 +552,37 @@ fn row_friendly(p: &ProcCounters, svchost_map: &HashMap<u32, Vec<String>>) -> Op
     }
     p.friendly_name.clone()
 }
+
+/// 6.5: app-member display name with an optional Chromium role tag appended
+/// ("Google Chrome (Renderer)"). Falls back to the raw exe name as the tag's base when
+/// there is no friendly name, so the tag is always visible on Chromium children.
+fn member_friendly(
+    p: &ProcCounters,
+    svchost_map: &HashMap<u32, Vec<String>>,
+    role: Option<&'static str>,
+) -> Option<String> {
+    let role = role.filter(|r| !r.is_empty());
+    match role {
+        None => row_friendly(p, svchost_map),
+        Some(r) => {
+            let base = row_friendly(p, svchost_map).unwrap_or_else(|| p.name.clone());
+            Some(format!("{base} ({r})"))
+        }
+    }
+}
+
+/// Chromium/Electron family roots whose members get role tags (6.5). Matched on the exe
+/// name stem (case-insensitive, `.exe` stripped).
+const CHROMIUM_FAMILY: &[&str] = &[
+    "chrome",
+    "msedge",
+    "msedgewebview2",
+    "brave",
+    "opera",
+    "vivaldi",
+    "code",
+    "electron",
+];
 
 /// Whether an SCM error message means "administrator rights may fix this" (2.c4). The
 /// platform maps ERROR_ACCESS_DENIED to a message containing this phrase (both the
@@ -1138,6 +1173,7 @@ impl ProcessesView {
         net_worker: None,
         net_snapshot: Vec::new(),
         row_group: HashMap::new(),
+        role_map: HashMap::new(),
         hover_group: None,
         mem_total_mib: 0.0,
         hdr_cpu_pct: 0.0,
@@ -1160,6 +1196,43 @@ impl ProcessesView {
     /// 5.2 view modes: build the row list for the active mode. Flat = Details-style
     /// PID list; Tree = full parent-child nesting (depth indent); Grouped keeps the
     /// TM Apps/Background structure. Pure w.r.t. frame data (net cells read self).
+    /// 6.5: lazily fill role tags for app members of Chromium-family groups. One cmdline
+    /// read per new member pid (cached, pruned to live pids by the caller); members of
+    /// non-family groups are never read. The common path is a map lookup per member row.
+    fn update_role_tags(
+        role_map: &mut HashMap<u32, &'static str>,
+        row_group: &HashMap<u32, u32>,
+        rows: &[Row],
+        procs: &[ProcCounters],
+    ) {
+        for row in rows.iter().filter(|r| r.kind == RowKind::AppMember) {
+            if role_map.contains_key(&row.pid) {
+                continue;
+            }
+            let root_pid = row_group.get(&row.pid).copied().unwrap_or(row.pid);
+            let root_name = procs
+                .iter()
+                .find(|p| p.pid == root_pid)
+                .map(|p| p.name.to_ascii_lowercase())
+                .unwrap_or_default();
+            let stem = root_name.strip_suffix(".exe").unwrap_or(&root_name);
+            if !CHROMIUM_FAMILY.contains(&stem) {
+                continue;
+            }
+            let cmd = details_of_pid(row.pid).command_line.unwrap_or_default();
+            // Some(role) tags the member; None records "read once, no tag" so the pid is
+            // never re-read this frame.
+            match ngtm_core::chromium_role(&cmd) {
+                Some(role) => {
+                    role_map.insert(row.pid, role);
+                }
+                None => {
+                    role_map.insert(row.pid, "");
+                }
+            }
+        }
+    }
+
     fn build_rows_for_mode(
         &self,
         procs: &[ProcCounters],
@@ -1274,7 +1347,7 @@ impl ProcessesView {
                     pid: m.proc.pid,
                     depth: m.depth,
                     name: m.proc.name.clone(),
-                    friendly: row_friendly(&m.proc, svchost_map),
+                    friendly: member_friendly(&m.proc, svchost_map, self.role_map.get(&m.proc.pid).copied()),
                     cpu: cpu_map[&m.proc.pid],
                     mem_mib: m.proc.mem_mib(),
                     disk: disk_map.get(&m.proc.pid).copied().unwrap_or(0.0),
@@ -1517,6 +1590,9 @@ impl ProcessesView {
         self.icons.retain(|pid, _| live.contains(pid));
         // Phase 4.1: prune net readings to live pids (pid reuse would otherwise pin a stale rate).
         self.net_map.retain(|pid, _| live.contains(pid));
+        // 6.5: prune role tags + lazily fill them for Chromium-family group members.
+        self.role_map.retain(|pid, _| live.contains(pid));
+        Self::update_role_tags(&mut self.role_map, &self.row_group, &self.rows, &frame.procs);
         self.counts = (frame.procs.len(), g.apps.len(), g.background.len());
         self.tick_ms = wall / 1_000_000;
         self.prev = Some(frame.procs);
@@ -7761,6 +7837,48 @@ mod keyboard_tests {
         win.simulate_keystroke("up");
         win.simulate_keystroke("up");
         assert_eq!(win.read(|v, _| v.selected), Some(nav[0]));
+    }
+
+    /// 6.5: Chromium role tags render on app members. The role map is seeded (the lazy
+    /// reader skips seeded pids — no platform reads in the test), and a non-family group's
+    /// member gets no tag and is never read.
+    #[test]
+    fn chromium_role_tags_render_on_members() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| v.sampler.shutdown());
+        win.update(|v, _, _| {
+            v.role_map.insert(900_002, "Renderer");
+            v.apply_frame(synthetic_frame(vec![
+                sproc(900_001, 4, "chrome.exe", true),
+                sproc(900_002, 900_001, "chrome.exe", false),
+            ]));
+        });
+        let tagged = win.read(|v, _| {
+            v.rows
+                .iter()
+                .find(|r| r.pid == 900_002)
+                .map(|r| r.display().to_string())
+        });
+        assert_eq!(tagged.as_deref(), Some("chrome.exe (Renderer)"));
+        win.draw(); // tagged row renders
+        // Non-family root: member stays untagged and is never read (no cmdline syscall).
+        win.update(|v, _, _| {
+            v.apply_frame(synthetic_frame(vec![
+                sproc(900_101, 4, "notepad.exe", true),
+                sproc(900_102, 900_101, "notepad.exe", false),
+            ]));
+        });
+        let plain = win.read(|v, _| {
+            v.rows
+                .iter()
+                .find(|r| r.pid == 900_102)
+                .map(|r| r.display().to_string())
+        });
+        assert_eq!(plain.as_deref(), Some("notepad.exe"));
+        assert!(
+            !win.read(|v, _| v.role_map.contains_key(&900_102)),
+            "non-family member must never be read"
+        );
     }
 
     #[test]

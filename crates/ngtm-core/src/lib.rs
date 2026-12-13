@@ -52,6 +52,36 @@ impl ProcCounters {
     }
 }
 
+/// 6.5: classify a Chromium/Electron/WebView2 child process command line into a concise
+/// role tag for the grouped list's member rows. Pure (unit-tested, zero-dep). `None` =
+/// no tag (browser main process, non-Chromium command line, or unreadable cmdline).
+///
+/// Recognized: `--type=renderer|gpu-process|utility|crashpad-handler|zygote` plus the
+/// standalone `--extension-process` flag. `--type=browser` is the main process (no tag).
+pub fn chromium_role(cmdline: &str) -> Option<&'static str> {
+    let mut role = None;
+    for tok in cmdline.split_whitespace() {
+        // Extension processes carry both --extension-process and --type=renderer; the
+        // specific tag wins regardless of token order.
+        if tok == "--extension-process" {
+            return Some("Extension");
+        }
+        if role.is_none() {
+            if let Some(val) = tok.strip_prefix("--type=") {
+                role = match val {
+                    "renderer" => Some("Renderer"),
+                    "gpu-process" => Some("GPU"),
+                    "utility" => Some("Utility"),
+                    "crashpad-handler" => Some("Crashpad"),
+                    "zygote" => Some("Zygote"),
+                    _ => None,
+                };
+            }
+        }
+    }
+    role
+}
+
 /// CPU percent of total system capacity between two samples of the same process.
 ///
 /// `wall_ns` is the elapsed wall time between the samples; `num_cpus` normalizes to a share of
@@ -793,5 +823,24 @@ mod tests {
         // 125_000 B/s * 8 = 1 Mbit/s = 1 Mbps (decimal, matching net_mbps).
         assert!((bytes_to_mbps(125_000.0) - 1.0).abs() < 1e-9);
         assert_eq!(bytes_to_mbps(0.0), 0.0);
+    }
+
+    #[test]
+    fn chromium_role_classifies_child_types() {
+        // 6.5: concise role tags for Chromium/Electron/WebView2 children.
+        assert_eq!(chromium_role("chrome.exe --type=renderer --field-trial=abc"), Some("Renderer"));
+        assert_eq!(chromium_role("chrome.exe --type=gpu-process"), Some("GPU"));
+        assert_eq!(chromium_role("chrome.exe --type=utility --utility-sub-type=network.mojom.NetworkService"), Some("Utility"));
+        assert_eq!(chromium_role("chrome.exe --type=crashpad-handler"), Some("Crashpad"));
+        assert_eq!(chromium_role("chrome.exe --type=zygote"), Some("Zygote"));
+        assert_eq!(chromium_role("chrome.exe --extension-process --type=renderer"), Some("Extension"));
+        assert_eq!(chromium_role("chrome.exe --type=renderer --extension-process"), Some("Extension"));
+        // Main process / unknown type / non-Chromium: no tag.
+        assert_eq!(chromium_role("chrome.exe --type=browser"), None);
+        assert_eq!(chromium_role("chrome.exe --type=weird"), None);
+        assert_eq!(chromium_role("notepad.exe"), None);
+        assert_eq!(chromium_role(""), None);
+        // The flag must be a standalone token, not a substring of an argument value.
+        assert_eq!(chromium_role("app.exe --msg=--type=renderer"), None);
     }
 }

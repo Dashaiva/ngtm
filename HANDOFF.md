@@ -65,7 +65,18 @@
   pure `threads_page` removed, `priority_label`+`caption` kept). Hermetic tests: parked
   sibling-thread walk yields frames; bogus pid/tid degrade empty; symbols default off;
   settings round-trip; harness test captures a live own-thread stack.
-- **Next:** 6.5 Chromium/WSL attribution, 6.6 --json CLI. Then FULL suite + single
+- **6.5 Chromium attribution (this round):** `ngtm_core::chromium_role(cmdline) ->
+  Option<&'static str>` — pure classifier (`--type=renderer|gpu-process|utility|
+  crashpad-handler|zygote`, `--extension-process` wins over type; standalone-token match,
+  `--msg=--type=x` never matches) + tests. UI: `role_map: HashMap<u32, &'static str>` on
+  the view, filled lazily by `update_role_tags` in apply_frame — ONE cmdline read per new
+  member pid, only for Chromium-family roots (chrome/msedge/msedgewebview2/brave/opera/
+  vivaldi/code/electron), pruned to live pids; member rows render "name (Role)" via
+  `member_friendly`. Platform `wsl.rs`: `wsl_distros()` (wsl.exe --list --quiet, UTF-16LE
+  decode) + `parse_wsl_list` + tests (live probe #[ignore]) — UI hook deferred (roadmap
+  marks it optional; zero overhead when absent). Tree-view tagging deferred (Grouped is
+  the default surface; Details already shows the full cmdline).
+- **Next:** 6.6 --json CLI (+ context-menu hooks check). Then FULL suite + single
   phase-end deploy.
 
 ## Current state (2026-12-13) — round 30 (post-roadmap Phase 5: power-user UX)
