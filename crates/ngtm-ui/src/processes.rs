@@ -150,6 +150,10 @@ pub struct ProcessesView {
     perf_hist: performance::PerfHist,
     /// CPU page graph view: Total line vs per-core grid (TM toggle).
     cpu_view: performance::CpuView,
+    /// GPU page: metric shown in each of the four graph areas (owner round 25).
+    gpu_slots: [String; 4],
+    /// Which GPU slot chip has its metric list expanded (None = closed).
+    gpu_slot_menu: Option<usize>,
     /// Timeline window in seconds driving every perf graph cap (top-bar dropdown).
     perf_window: usize,
     /// Timeline dropdown open state.
@@ -900,6 +904,13 @@ impl ProcessesView {
             perf_sel: performance::PerfSel::Cpu,
             perf_hist: performance::PerfHist::default(),
             cpu_view: performance::CpuView::default(),
+            gpu_slots: [
+                "3D".to_string(),
+                "Video Encode".to_string(),
+                "Video Decode".to_string(),
+                "Dedicated GPU memory".to_string(),
+            ],
+            gpu_slot_menu: None,
             perf_window: performance::DEFAULT_WINDOW,
             perf_menu_open: false,
             perf_sidebar_scroll: ScrollHandle::new(),
@@ -4084,6 +4095,85 @@ impl Render for ProcessesView {
                                 cx.notify();
                             })),
                     )
+            } else if let performance::PerfSel::Gpu(gi) = self.perf_sel {
+                // GPU page: four slot chips; clicking one expands its metric list
+                // (live engine types + the two memory graphs).
+                let mut opts: Vec<String> = self
+                    .perf_snap
+                    .as_ref()
+                    .and_then(|s| s.gpu.get(gi))
+                    .map(|g| g.engines.iter().map(|(l, _)| l.clone()).collect())
+                    .unwrap_or_default();
+                if opts.is_empty() {
+                    opts = ngtm_platform::perf_data::gpu_engine_labels();
+                }
+                opts.push("Dedicated GPU memory".into());
+                opts.push("Shared GPU memory".into());
+                let menu_open = self.gpu_slot_menu;
+                let mut chip_row = div().flex().gap(px(tokens::spacing::S4)).flex_shrink_0();
+                for k in 0..4usize {
+                    let active = menu_open == Some(k);
+                    let id: &'static str = match k {
+                        0 => "perf-gpu-slot-0",
+                        1 => "perf-gpu-slot-1",
+                        2 => "perf-gpu-slot-2",
+                        _ => "perf-gpu-slot-3",
+                    };
+                    chip_row = chip_row.child(
+                        performance::toggle_chip(theme, &self.gpu_slots[k], active, id)
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Self, _, _, cx| {
+                                this.gpu_slot_menu = if this.gpu_slot_menu == Some(k) { None } else { Some(k) };
+                                cx.notify();
+                            })),
+                    );
+                }
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(tokens::spacing::S4))
+                    .flex_shrink_0()
+                    .mb(px(tokens::spacing::S8))
+                    .child(chip_row);
+                if let Some(k) = menu_open {
+                    let cur = self.gpu_slots[k].clone();
+                    let mut opt_row = div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(tokens::spacing::S4))
+                        .flex_shrink_0();
+                    for (n, label) in opts.iter().enumerate().take(16) {
+                        let id: &'static str = match n {
+                            0 => "perf-gpu-opt-0",
+                            1 => "perf-gpu-opt-1",
+                            2 => "perf-gpu-opt-2",
+                            3 => "perf-gpu-opt-3",
+                            4 => "perf-gpu-opt-4",
+                            5 => "perf-gpu-opt-5",
+                            6 => "perf-gpu-opt-6",
+                            7 => "perf-gpu-opt-7",
+                            8 => "perf-gpu-opt-8",
+                            9 => "perf-gpu-opt-9",
+                            10 => "perf-gpu-opt-10",
+                            11 => "perf-gpu-opt-11",
+                            12 => "perf-gpu-opt-12",
+                            13 => "perf-gpu-opt-13",
+                            14 => "perf-gpu-opt-14",
+                            _ => "perf-gpu-opt-15",
+                        };
+                        let active = *label == cur;
+                        let label = label.clone();
+                        opt_row = opt_row.child(
+                            performance::toggle_chip(theme, &label, active, id)
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut Self, _, _, cx| {
+                                    this.gpu_slots[k] = label.clone();
+                                    this.gpu_slot_menu = None;
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    row = row.child(opt_row);
+                }
+                row
             } else {
                 div()
             };
@@ -4201,6 +4291,7 @@ impl Render for ProcessesView {
                                     &self.perf_hist,
                                     self.perf_data.as_ref(),
                                     self.cpu_view,
+                                    &self.gpu_slots,
                                     &self.perf_stats_scroll,
                                     hover.as_ref(),
                                     &mut geoms,

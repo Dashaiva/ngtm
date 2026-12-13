@@ -172,6 +172,12 @@ pub struct NetInfo {
 #[derive(Debug, Clone)]
 pub struct GpuInfo {
     pub name: String,
+    /// Driver version string from Win32_VideoController (prewarm merge; empty until it lands).
+    pub driver_version: String,
+    /// Driver date as "M/d/yyyy" (prewarm merge; empty until it lands).
+    pub driver_date: String,
+    /// Total dedicated VRAM in bytes (nvidia-smi merge; 0 on non-NVIDIA or until it lands).
+    pub dedicated_total_bytes: u64,
 }
 
 fn pw(s: &str) -> Vec<u16> {
@@ -879,7 +885,12 @@ fn gpus_static() -> Vec<GpuInfo> {
                 continue; // basic display driver / remote desktop
             }
             if !out.iter().any(|g: &GpuInfo| g.name == name) {
-                out.push(GpuInfo { name });
+                out.push(GpuInfo {
+                    name,
+                    driver_version: String::new(),
+                    driver_date: String::new(),
+                    dedicated_total_bytes: 0,
+                });
             }
         }
     }
@@ -925,11 +936,15 @@ pub struct NetLive {
     pub speed_bps: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct GpuLive {
     pub util_pct: f64,
     pub dedicated_bytes: u64,
     pub shared_bytes: u64,
+    /// Per-engine utilization labels (canonical order, see [`ENGINE_LABELS`]).
+    pub engines: Vec<(String, f64)>,
+    /// Die temperature in °C (-1 = unknown / non-NVIDIA).
+    pub temp_c: i32,
 }
 
 /// One tick of everything the Performance tab displays.
@@ -1016,6 +1031,62 @@ fn parse_pdh_luid(s: &str) -> Option<(u32, u32)> {
     let lo_part = &rest[j..];
     let lo = u32::from_str_radix(&lo_part.get(..8)?, 16).ok()?;
     Some((hi, lo))
+}
+
+/// Engine-type suffix order in GPU Engine instance names (`..._engtype_3d`). Display
+/// labels follow the Task Manager GPU engine menu; unknown suffixes pass through.
+const ENGINE_LABELS: &[(&str, &str)] = &[
+    ("3d", "3D"),
+    ("copy", "Copy"),
+    ("videoencode", "Video Encode"),
+    ("videodecode", "Video Decode"),
+    ("security", "Security"),
+    ("security_1", "Security_1"),
+    ("ofa", "OFA"),
+    ("jpeg_decode", "JPEG Decode"),
+    ("vr", "VR"),
+];
+
+fn parse_engtype(instance: &str) -> Option<String> {
+    let i = instance.find("engtype_")? + "engtype_".len();
+    let t = &instance[i..];
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn eng_label(raw: &str) -> String {
+    ENGINE_LABELS
+        .iter()
+        .find(|(k, _)| *k == raw)
+        .map(|(_, v)| (*v).to_string())
+        .unwrap_or_else(|| raw.to_string())
+}
+
+fn engine_order(label: &str) -> usize {
+    ENGINE_LABELS
+        .iter()
+        .position(|(_, v)| *v == label)
+        .unwrap_or(ENGINE_LABELS.len())
+}
+
+/// Canonical engine display labels (the GPU page slot menu falls back to this when
+/// the live snapshot reports no engines yet).
+pub fn gpu_engine_labels() -> Vec<String> {
+    ENGINE_LABELS.iter().map(|(_, v)| (*v).to_string()).collect()
+}
+
+/// CIM datetime `"20261026000000.000000+000"` → `"10/26/2026"` (TM display format).
+fn fmt_cim_date(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 8 && b[..4].iter().all(|c| c.is_ascii_digit()) {
+        if let (Ok(m), Ok(d)) = (s[4..6].parse::<u32>(), s[6..8].parse::<u32>()) {
+            return format!("{m}/{d}/{}", &s[..4]);
+        }
+    }
+    String::new()
 }
 
 fn capacity_of(letter: char) -> u64 {
@@ -1136,6 +1207,17 @@ pub fn prewarm_disk_extras() {
             }
         });
     });
+    GPU_EXTRAS_SPAWNED.call_once(|| {
+        std::thread::spawn(|| {
+            let r = GpuExtras {
+                driver: gpu_driver_rows(),
+            };
+            if let Ok(mut g) = GPU_EXTRAS.lock() {
+                *g = Some(r);
+            }
+        });
+    });
+    spawn_nvidia_poller();
 }
 
 /// Move any finished extras into `disks` (by index); no-op until the thread lands.
@@ -1151,6 +1233,110 @@ fn merge_disk_extras(disks: &mut [DiskInfo]) {
                     d.has_pagefile = e.has_pagefile;
                     d.media = e.media.clone();
                 }
+            }
+        }
+    }
+}
+
+/// GPU statics pre-warm: Win32_VideoController driver rows land here (off the UI
+/// thread, same pattern as disk extras); merged into `gpus` by [`PerfData::sample`].
+#[derive(Default)]
+struct GpuExtras {
+    driver: Vec<(String, String, String)>,
+}
+static GPU_EXTRAS: Mutex<Option<GpuExtras>> = Mutex::new(None);
+static GPU_EXTRAS_SPAWNED: Once = Once::new();
+
+fn gpu_driver_rows() -> Vec<(String, String, String)> {
+    let Ok(con) = wmi::WMIConnection::new() else {
+        return Vec::new();
+    };
+    let Ok(rows): Result<Vec<HashMap<String, wmi::Variant>>, _> =
+        con.raw_query("SELECT Name, DriverVersion, DriverDate FROM Win32_VideoController")
+    else {
+        return Vec::new();
+    };
+    rows.iter()
+        .map(|r| {
+            (
+                wmi_str(r, "Name"),
+                wmi_str(r, "DriverVersion"),
+                fmt_cim_date(&wmi_str(r, "DriverDate")),
+            )
+        })
+        .filter(|(n, _, _)| !n.is_empty())
+        .collect()
+}
+
+/// nvidia-smi poller state: die temperature (°C) + total VRAM (bytes), per NVIDIA
+/// GPU in nvidia-smi index order. The poller thread runs every 5 s (cheap query,
+/// off the UI thread); empty vectors = no data yet / non-NVIDIA machine.
+static NV_TEMPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+static NV_TOTALS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static NV_SMI_SPAWNED: Once = Once::new();
+
+fn spawn_nvidia_poller() {
+    NV_SMI_SPAWNED.call_once(|| {
+        std::thread::spawn(|| loop {
+            let got = std::process::Command::new("nvidia-smi")
+                .args([
+                    "--query-gpu=index,temperature.gpu,memory.total",
+                    "--format=csv,noheader,nounits",
+                ])
+                .output()
+                .map(|o| {
+                    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+                    let mut temps: Vec<i32> = Vec::new();
+                    let mut totals: Vec<u64> = Vec::new();
+                    for line in text.lines() {
+                        let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
+                        if parts.len() >= 3 {
+                            if let Ok(t) = parts[1].parse::<i32>() {
+                                temps.push(t);
+                            }
+                            if let Ok(mb) = parts[2].parse::<u64>() {
+                                totals.push(mb.saturating_mul(1024 * 1024));
+                            }
+                        }
+                    }
+                    (temps, totals)
+                });
+            if let Ok((temps, totals)) = got {
+                if !temps.is_empty() {
+                    if let Ok(mut g) = NV_TEMPS.lock() {
+                        *g = temps;
+                    }
+                    if let Ok(mut g) = NV_TOTALS.lock() {
+                        *g = totals;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+    });
+}
+
+/// Merge driver rows (by name) and nvidia-smi totals (by NVIDIA-GPU order) into the
+/// static list; no-op until the prewarm/poller threads land.
+fn merge_gpu_extras(gpus: &mut [GpuInfo]) {
+    if let Ok(g) = GPU_EXTRAS.lock() {
+        if let Some(ex) = g.as_ref() {
+            for gu in gpus.iter_mut() {
+                if let Some((_, v, d)) = ex.driver.iter().find(|(n, _, _)| *n == gu.name) {
+                    gu.driver_version = v.clone();
+                    gu.driver_date = d.clone();
+                }
+            }
+        }
+    }
+    if let Ok(t) = NV_TOTALS.lock() {
+        let mut ni = 0;
+        for gu in gpus.iter_mut() {
+            if gu.name.to_uppercase().contains("NVIDIA") {
+                if let Some(bytes) = t.get(ni) {
+                    gu.dedicated_total_bytes = *bytes;
+                }
+                ni += 1;
             }
         }
     }
@@ -1185,6 +1371,7 @@ impl PerfData {
     /// One live tick. `procs`/`threads` are the frame's totals (no extra enumeration).
     pub fn sample(&mut self, procs: usize, threads: u32) -> PerfSnapshot {
         merge_disk_extras(&mut self.disks);
+        merge_gpu_extras(&mut self.gpus);
         // SAFETY: collect advances every counter in the query once; reads parse the exact
         // buffers PDH reports. First call after construction yields zeros (no delta yet).
         unsafe {
@@ -1334,22 +1521,41 @@ impl PerfData {
                 per_luid.entry(l).or_default().1 += *v as u64;
             }
         }
+        // Per-engine utilization: max across processes per engine-type label.
+        let mut eng_by_luid: HashMap<(u32, u32), HashMap<String, f64>> = HashMap::new();
+        for (n, v) in &util {
+            if let (Some(l), Some(t)) = (parse_pdh_luid(n), parse_engtype(n)) {
+                let m = eng_by_luid.entry(l).or_default();
+                let e = m.entry(eng_label(&t)).or_insert(*v);
+                *e = e.max(*v);
+            }
+        }
         for (n, v) in &util {
             if let Some(l) = parse_pdh_luid(n) {
                 let e = per_luid.entry(l).or_default();
                 e.2 = e.2.max(*v);
             }
         }
-        let mut ranked: Vec<(u64, u64, f64)> =
-            per_luid.into_values().map(|(d, s, u)| (d, s, u)).collect();
+        let mut ranked: Vec<(u64, u64, f64, HashMap<String, f64>)> = per_luid
+            .into_iter()
+            .map(|(l, (d, s, u))| {
+                let engs = eng_by_luid.remove(&l).unwrap_or_default();
+                (d, s, u, engs)
+            })
+            .collect();
         ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        let temps = NV_TEMPS.lock().map(|t| t.clone()).unwrap_or_default();
         let mut gpu = vec![GpuLive::default(); self.gpus.len()];
         for (i, g) in gpu.iter_mut().enumerate() {
-            if let Some((d, s, u)) = ranked.get(i) {
+            if let Some((d, s, u, engs)) = ranked.get(i) {
                 g.dedicated_bytes = *d;
                 g.shared_bytes = *s;
                 g.util_pct = *u;
+                let mut ev: Vec<(String, f64)> = engs.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                ev.sort_by_key(|(l, _)| engine_order(l));
+                g.engines = ev;
             }
+            g.temp_c = temps.get(i).copied().unwrap_or(-1);
         }
 
         PerfSnapshot {
@@ -1443,6 +1649,28 @@ mod tests {
         assert_eq!(parse_disk_instance_clean("0 D:"), Some((0, Some('D'))));
         assert_eq!(parse_disk_instance_clean("_Total"), None);
         assert_eq!(parse_disk_instance_clean("garbage"), None);
+    }
+
+    #[test]
+    fn gpu_engine_type_parse_and_labels() {
+        let inst = "pid_10252_luid_0x00000000_0x00013a0e_phys_0_eng_1_engtype_videodecode";
+        assert_eq!(parse_engtype(inst).as_deref(), Some("videodecode"));
+        assert_eq!(eng_label("videodecode"), "Video Decode");
+        assert_eq!(eng_label("3d"), "3D");
+        assert_eq!(eng_label("security_1"), "Security_1");
+        assert_eq!(eng_label("weird_type"), "weird_type");
+        assert_eq!(parse_engtype("pid_1_luid_0x0_phys_0_eng_0"), None);
+        // Canonical order matches ENGINE_LABELS; unknowns sort last.
+        assert!(engine_order("3D") < engine_order("Copy"));
+        assert!(engine_order("Copy") < engine_order("Video Encode"));
+        assert_eq!(engine_order("weird"), ENGINE_LABELS.len());
+    }
+
+    #[test]
+    fn cim_date_formats_like_tm() {
+        assert_eq!(fmt_cim_date("20261026000000.000000+000"), "10/26/2026");
+        assert_eq!(fmt_cim_date(""), "");
+        assert_eq!(fmt_cim_date("garbage"), "");
     }
 
     #[test]

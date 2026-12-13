@@ -56,6 +56,11 @@ pub struct PerfHist {
     /// Parallel to the snapshot's PDH-ordered NIC list: `[rx_bps, tx_bps]`.
     pub nets: Vec<VecDeque<[f64; 2]>>,
     pub gpus: Vec<VecDeque<f64>>,
+    /// Per GPU: per-engine series (label, ring) in first-seen order.
+    pub gpu_engines: Vec<Vec<(String, VecDeque<f64>)>>,
+    /// Per GPU: dedicated/shared usage bytes (memory graph slots).
+    pub gpu_ded: Vec<VecDeque<f64>>,
+    pub gpu_shared: Vec<VecDeque<f64>>,
 }
 
 impl Default for PerfHist {
@@ -69,6 +74,9 @@ impl Default for PerfHist {
             disks: Vec::new(),
             nets: Vec::new(),
             gpus: Vec::new(),
+            gpu_engines: Vec::new(),
+            gpu_ded: Vec::new(),
+            gpu_shared: Vec::new(),
         }
     }
 }
@@ -93,6 +101,17 @@ pub fn set_cap(h: &mut PerfHist, cap: usize) {
         trim(q, cap);
     }
     for q in h.gpus.iter_mut() {
+        trim(q, cap);
+    }
+    for es in h.gpu_engines.iter_mut() {
+        for (_, q) in es.iter_mut() {
+            trim(q, cap);
+        }
+    }
+    for q in h.gpu_ded.iter_mut() {
+        trim(q, cap);
+    }
+    for q in h.gpu_shared.iter_mut() {
         trim(q, cap);
     }
 }
@@ -134,6 +153,28 @@ impl PerfHist {
         }
         for (i, g) in s.gpu.iter().enumerate() {
             push_cap(&mut self.gpus[i], g.util_pct, cap);
+        }
+        while self.gpu_engines.len() < s.gpu.len() {
+            self.gpu_engines.push(Vec::new());
+        }
+        while self.gpu_ded.len() < s.gpu.len() {
+            self.gpu_ded.push(VecDeque::new());
+        }
+        while self.gpu_shared.len() < s.gpu.len() {
+            self.gpu_shared.push(VecDeque::new());
+        }
+        for (i, g) in s.gpu.iter().enumerate() {
+            for (label, v) in &g.engines {
+                if let Some(pos) = self.gpu_engines[i].iter().position(|(l, _)| l == label) {
+                    push_cap(&mut self.gpu_engines[i][pos].1, *v, cap);
+                } else {
+                    let mut q = VecDeque::new();
+                    push_cap(&mut q, *v, cap);
+                    self.gpu_engines[i].push((label.clone(), q));
+                }
+            }
+            push_cap(&mut self.gpu_ded[i], g.dedicated_bytes as f64, cap);
+            push_cap(&mut self.gpu_shared[i], g.shared_bytes as f64, cap);
         }
     }
 }
@@ -757,6 +798,7 @@ pub fn page(
     hist: &PerfHist,
     data: Option<&PerfData>,
     cpu_view: CpuView,
+    gpu_slots: &[String; 4],
     stats_scroll: &ScrollHandle,
     hover: Option<&PerfHover>,
     geoms: &mut std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<GraphGeom>>>,
@@ -1266,18 +1308,128 @@ pub fn page(
             let info = data.and_then(|d| d.gpus.get(i));
             let live = snap.and_then(|s| s.gpu.get(i));
             let device = info.map(|g| g.name.clone()).unwrap_or_else(|| em.clone());
-            let util: Vec<f64> = hist
-                .gpus
-                .get(i)
-                .map(|q| q.iter().copied().collect())
-                .unwrap_or_default();
-            let rows = match live {
-                Some(g) => vec![
-                    ("Utilization", format!("{:.0}%", g.util_pct)),
-                    ("Dedicated GPU memory", fmt_bytes(g.dedicated_bytes)),
-                    ("Shared GPU memory", fmt_bytes(g.shared_bytes)),
-                ],
-                None => vec![],
+            // TM caps shared GPU memory at half of system RAM.
+            let shared_total = snap.map(|s| s.mem.total / 2).unwrap_or(0);
+            // owner round 25: four graph areas, each selectable from the engine /
+            // memory list (chips in processes.rs); CPU-page card pattern.
+            let mut graphs: Vec<gpui::AnyElement> = Vec::new();
+            for (s, metric) in gpu_slots.iter().enumerate() {
+                let is_mem_slot =
+                    metric == "Dedicated GPU memory" || metric == "Shared GPU memory";
+                let (series, value_txt): (Vec<f64>, String) = if is_mem_slot {
+                    let q = if metric == "Dedicated GPU memory" {
+                        hist.gpu_ded.get(i)
+                    } else {
+                        hist.gpu_shared.get(i)
+                    };
+                    let cur = live
+                        .map(|g| {
+                            if metric == "Dedicated GPU memory" {
+                                g.dedicated_bytes
+                            } else {
+                                g.shared_bytes
+                            }
+                        })
+                        .unwrap_or(0);
+                    (
+                        q.map(|q| q.iter().copied().collect()).unwrap_or_default(),
+                        fmt_bytes(cur),
+                    )
+                } else {
+                    let cur = live
+                        .and_then(|g| {
+                            g.engines
+                                .iter()
+                                .find(|(l, _)| l == metric)
+                                .map(|(_, v)| *v)
+                        })
+                        .unwrap_or(0.0);
+                    let series = hist
+                        .gpu_engines
+                        .get(i)
+                        .and_then(|es| es.iter().find(|(l, _)| l == metric))
+                        .map(|(_, q)| q.iter().copied().collect())
+                        .unwrap_or_default();
+                    (series, format!("{:.0}%", cur))
+                };
+                let (geom, hi) = slot_for(geoms, hover, &format!("gpu-{i}-{s}"));
+                let color = if is_mem_slot {
+                    theme.accent
+                } else {
+                    accents::ORANGE
+                };
+                graphs.push(
+                    div()
+                        .flex_col()
+                        .gap(px(tokens::spacing::S4))
+                        .flex_shrink_0()
+                        .child(caption_row(theme, metric, &value_txt))
+                        .child(sparkline(
+                            vec![SparkSeries {
+                                values: series,
+                                color,
+                                fill: None,
+                            }],
+                            if is_mem_slot { None } else { Some(100.0) },
+                            GRAPH_H,
+                            geom,
+                            hi,
+                        ))
+                        .into_any_element(),
+                );
+            }
+            let rows: Vec<(&str, String)> = match (live, info) {
+                (Some(g), Some(info)) => {
+                    let mut v: Vec<(&str, String)> = vec![
+                        (
+                            "Utilization",
+                            format!("{:.0}%", g.util_pct),
+                        ),
+                        (
+                            "Dedicated GPU memory",
+                            if info.dedicated_total_bytes > 0 {
+                                format!(
+                                    "{} / {}",
+                                    fmt_bytes(g.dedicated_bytes),
+                                    fmt_bytes(info.dedicated_total_bytes)
+                                )
+                            } else {
+                                fmt_bytes(g.dedicated_bytes)
+                            },
+                        ),
+                        (
+                            "Shared GPU memory",
+                            if shared_total > 0 {
+                                format!("{} / {}", fmt_bytes(g.shared_bytes), fmt_bytes(shared_total))
+                            } else {
+                                fmt_bytes(g.shared_bytes)
+                            },
+                        ),
+                        (
+                            "GPU memory",
+                            {
+                                let used = g.dedicated_bytes.saturating_add(g.shared_bytes);
+                                let cap = info.dedicated_total_bytes.saturating_add(shared_total);
+                                if cap > 0 {
+                                    format!("{} / {}", fmt_bytes(used), fmt_bytes(cap))
+                                } else {
+                                    fmt_bytes(used)
+                                }
+                            },
+                        ),
+                    ];
+                    if !info.driver_version.is_empty() {
+                        v.push(("Driver version", info.driver_version.clone()));
+                    }
+                    if !info.driver_date.is_empty() {
+                        v.push(("Driver date", info.driver_date.clone()));
+                    }
+                    if g.temp_c >= 0 {
+                        v.push(("Temperature", format!("{} °C", g.temp_c)));
+                    }
+                    v
+                }
+                _ => vec![],
             };
             let mut el = div()
                 .w_full()
@@ -1285,17 +1437,7 @@ pub fn page(
                 .flex_col()
                 .gap(px(tokens::spacing::S8))
                 .child(header(theme, "GPU", &device))
-                .child(caption_row(theme, "GPU utilization", "100%"))
-                .child({
-                    let (geom, hi) = slot_for(geoms, hover, &format!("gpu-{i}"));
-                    sparkline(
-                        vec![SparkSeries { values: util, color: accents::ORANGE, fill: Some(theme.wash) }],
-                        Some(100.0),
-                        GRAPH_H,
-                        geom,
-                        hi,
-                    )
-                });
+                .children(graphs);
             if !rows.is_empty() {
                 el = el.child(stat_block(theme, rows));
             }
@@ -1423,6 +1565,8 @@ mod tests {
                 util_pct: 30.0,
                 dedicated_bytes: 8 * 1024 * 1024 * 1024,
                 shared_bytes: 0,
+                engines: vec![("3D".to_string(), 12.0)],
+                temp_c: -1,
             }],
             uptime_ms: 1000,
             procs: 100,
@@ -1485,7 +1629,13 @@ mod tests {
     fn page_renders_empty_and_populated() {
         let theme = Theme::dark();
         let hist = PerfHist::default();
-        let empty = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::Total, &ScrollHandle::new(),
+        let gpu_slots = [
+            "3D".to_string(),
+            "Video Encode".to_string(),
+            "Video Decode".to_string(),
+            "Dedicated GPU memory".to_string(),
+        ];
+        let empty = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::Total, &gpu_slots, &ScrollHandle::new(),
             None,
             &mut std::collections::HashMap::new(),
             None,
@@ -1495,7 +1645,7 @@ mod tests {
             &ScrollHandle::new(),
             0.0);
         let _ = empty.into_element();
-        let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore, &ScrollHandle::new(),
+        let percore = page(theme, PerfSel::Cpu, None, &hist, None, CpuView::PerCore, &gpu_slots, &ScrollHandle::new(),
             None,
             &mut std::collections::HashMap::new(),
             None,
@@ -1516,7 +1666,7 @@ mod tests {
             PerfSel::Gpu(0),
         ] {
             for view in [CpuView::Total, CpuView::PerCore] {
-                let el = page(theme, sel, Some(&snap), &h2, None, view, &ScrollHandle::new(),
+                let el = page(theme, sel, Some(&snap), &h2, None, view, &gpu_slots, &ScrollHandle::new(),
             None,
             &mut std::collections::HashMap::new(),
             None,
