@@ -1,6 +1,23 @@
 # NGTM — Handoff
 
-## Current state (2026-12-13) — round 26 (console-flash fix)
+## Current state (2026-12-13) — round 27 (GPU page follow-ups)
+
+- **Owner 02:47, five items — all shipped (commit 35e4bc8, pid 6580):**
+  1. Memory captions show used/total (dedicated total from nvidia-smi; shared = phys/2).
+  2. **Temp bug fixed**: RTX 5080 reports decimal temp ("48.91"); old i32 parse dropped
+     the row. `parse_nv_row` parses f64 → round (unit-tested).
+  3. Graphs halved (GRAPH_H/2 = 75 px), 2 per row, window-resizable, CPU card pattern
+     (rows built by flushing `row` Vec every 2 cells — AnyElement is NOT Clone).
+  4. New stats: **DirectX version** (one-shot D3D11CreateDevice via GetProcAddress —
+     windows-sys 0.61 has no Dxgi/D3D bindings and no plain FreeLibrary either; local
+     extern decl; vtable slot 2 release), **physical location** (cfgmgr32 CM_Locate_DevNodeW
+     + CM_Get_DevNode_PropertyW DEVPKEY_Device_LocationInfo; new windows-sys features
+     Win32_Devices_DeviceAndDriverInstallation/Properties), **hardware reserved memory**
+     (GetPhysicallyInstalledSystemMemory − ullTotalPhys ≈ 413 MB here).
+  5. Fixed last row: dedicated + shared memory graphs side by side.
+- Suite platform **67/0** (dx_level test caught "12.2" vs runtime "12" display), UI 187/0.
+
+## Previous state — round 26 (console-flash fix)
 
 - **Owner 02:37:** DOS box flashing every few seconds after reboot. Cause: the
   round-25 nvidia-smi poller spawned the console exe without `CREATE_NO_WINDOW`.
