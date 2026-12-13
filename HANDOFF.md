@@ -1,6 +1,18 @@
 # NGTM — Handoff
 
-## Current state (2026-12-13) — round 20 (net page parity)
+## Current state (2026-12-13) — round 21 (branding)
+
+- **Round 21 (owner 01:17):** branding assets wired. (1) Top-bar wordmark: "NGTM" text
+  replaced by `ngtm_app_logo.png` (106x35) via `include_bytes!` +
+  `img(ImageSource::Image(...))`, height = WINDOW_TITLE scale, bar's items_center aligns
+  it (crates/ngtm-ui/assets/). (2) Desktop icon: `ngtm-app/build.rs` + `ngtm.rc` via
+  embed-resource 3 (rc.exe found through VS 18 BuildTools/SDK) — id 101 desktop,
+  id 102 tray. (3) Tray: `shell.rs load_resource_icon(102)` (LoadImageW +
+  MAKEINTRESOURCE buffer, LR_SHARED) with the code-drawn tile as fallback (headless
+  tests run outside the exe). Suites 63/0 + 187/0; `.rsrc` verified in the exe via
+  dumpbin; pid **19644**.
+
+## Previous state — round 20 (net page parity)
 
 - **Round 20 (owner 01:01):** net card TM-parity. (1) Packed single column Link speed →
   Send → Receive (owner order; `stat_block_tail` gained `split_cols`, net = false).

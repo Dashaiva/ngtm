@@ -14,3 +14,6 @@ ngtm-core = { workspace = true }
 ngtm-platform = { workspace = true }
 ngtm-ui = { workspace = true }
 windows-sys = { workspace = true }
+
+[build-dependencies]
+embed-resource = "3"

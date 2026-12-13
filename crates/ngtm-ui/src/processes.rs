@@ -29,6 +29,23 @@ use ngtm_platform::{
 use ngtm_platform::startup::list_startup_apps;
 use ngtm_platform::users::list_sessions;
 use ngtm_platform::perf_data::PerfSnapshot;
+
+/// Owner 2026-12-13: branded wordmark logo (106x35 PNG) replaces the "NGTM"
+/// text in the top bar. Embedded bytes; gpui's image asset decodes on first paint.
+const BRAND_LOGO_PNG: &[u8] = include_bytes!("../assets/ngtm_app_logo.png");
+
+fn brand_logo() -> std::sync::Arc<gpui::Image> {
+    static LOGO: std::sync::OnceLock<std::sync::Arc<gpui::Image>> = std::sync::OnceLock::new();
+    LOGO
+        .get_or_init(|| {
+            std::sync::Arc::new(gpui::Image {
+                format: ImageFormat::Png,
+                bytes: BRAND_LOGO_PNG.to_vec(),
+                id: 0x4E47_544D, // "NGTM"
+            })
+        })
+        .clone()
+}
 use ngtm_platform::session_of_pid;
 use ngtm_platform::shell::{ShellEvent, ShellHandle};
 use ngtm_platform::services::{
@@ -4673,12 +4690,12 @@ impl Render for ProcessesView {
             .flex_shrink_0()
             .child(nav_toggle)
             .child(
-                div()
-                    .flex_shrink_0()
-                    .pl(px(tokens::spacing::S8))
-                    .text_size(px(tokens::type_scale::WINDOW_TITLE))
-                    .text_color(rgb(theme.text))
-                    .child("NGTM"),
+                // Owner 2026-12-13: branded logo in place of the NGTM text; height
+                // matches the title text scale, width follows the 106:35 aspect;
+                // the bar's items_center keeps it aligned with the toggle.
+                img(ImageSource::Image(brand_logo()))
+                    .h(px(tokens::type_scale::WINDOW_TITLE))
+                    .pl(px(tokens::spacing::S8)),
             );
 
         let trailing = if self.active_page == "Services" {

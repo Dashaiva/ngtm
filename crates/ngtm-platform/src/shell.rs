@@ -38,10 +38,12 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetMessageW, GetCursorPos, GetWindowLongPtrW,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassExW,
+    IsIconic, IsWindow, IsWindowVisible, LoadImageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW,
     SetForegroundWindow,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
-    HICON, ICONINFO, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_RIGHTBUTTON, WM_APP,
+    HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MF_STRING, MSG, SW_HIDE,
+    SW_RESTORE, SW_SHOW, TPM_RIGHTBUTTON, WM_APP,
     WM_COMMAND,
     WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP,
 };
@@ -351,7 +353,11 @@ fn shell_thread(main_hwnd: HWND, tx: Sender<ShellEvent>, hwnd_tx: Sender<isize>)
                 != 0;
 
         // Tray icon (R6: icon/window failures -> no tray icon, hotkey still works).
-        let hicon = build_tray_icon(ICON_SIZE);
+        // Owner 2026-12-13: branded icon from the exe's resource section (compiled by
+        // ngtm-app's build.rs); the code-drawn tile stays as the fallback for contexts
+        // without the resource (headless tests run outside the app exe).
+        let hicon =
+            load_resource_icon(TRAY_ICON_RES_ID).unwrap_or_else(|| build_tray_icon(ICON_SIZE));
         let mut tray_added = false;
         if !hicon.is_null() {
             let tip = wide("NGTM — press Ctrl+Alt+T to open");
@@ -475,6 +481,29 @@ pub fn tray_icon_mask(size: usize) -> Vec<u8> {
 }
 
 /// Assemble the HICON: 32bpp top-down DIB (pixels from the pure functions) + 1bpp mask
+/// Tray icon resource id - must match ngtm.rc in ngtm-app.
+const TRAY_ICON_RES_ID: u16 = 102;
+
+/// Load an icon from the exe's resource section (MAKEINTRESOURCEW by numeric id);
+/// None when absent - callers fall back to the code-drawn icon.
+fn load_resource_icon(id: u16) -> Option<HICON> {
+    // MAKEINTRESOURCEW(id): the id as a one-character wide string.
+    let name = [id as u16, 0];
+    // SAFETY: LoadImageW with LR_SHARED borrows the cached icon; the name buffer
+    // outlives the call; GetModuleHandleW(null) is the exe module (always loaded).
+    let h = unsafe {
+        LoadImageW(
+            GetModuleHandleW(ptr::null()),
+            name.as_ptr() as windows_sys::core::PCWSTR,
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        )
+    };
+    if h.is_null() { None } else { Some(h as HICON) }
+}
+
 /// → CreateIconIndirect. Source bitmaps are deleted (the icon owns copies). None on any
 /// GDI failure (R6 — the shell just runs without a tray icon).
 fn build_tray_icon(size: usize) -> HICON {
