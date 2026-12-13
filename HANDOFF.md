@@ -1,6 +1,25 @@
 # NGTM — Handoff
 
-## Current state (2026-12-13) — round 24 (network DNS field)
+## Current state (2026-12-13) — round 25 (GPU page parity)
+
+- **Round 25 (owner 02:15):** GPU page rebuilt to the Task Manager GPU pane pattern,
+  owner-directed: **four graph areas, each selectable from the engine/memory list**
+  (CPU page untouched). Slot chips + expandable metric lists live in processes.rs
+  (`gpu_slots: [String;4]` default 3D/Video Encode/Video Decode/Dedicated GPU memory,
+  `gpu_slot_menu`); page() takes `gpu_slots` and renders 4 caption+sparkline cards.
+- Data: `\GPU Engine(*)\Utilization Percentage` instances parsed per `engtype_` suffix,
+  max-aggregated per engine-type label (ENGINE_LABELS canonical order) into
+  `GpuLive.engines`; PerfHist gained gpu_engines/gpu_ded/gpu_shared rings. Driver
+  version/date from Win32_VideoController (prewarm thread, fmt_cim_date M/d/yyyy);
+  dedicated VRAM total + temperature from a 5 s nvidia-smi poller thread
+  (NV_TEMPS/NV_TOTALS, NVIDIA-name match); shared total = phys/2 (TM pattern).
+- **windows-sys 0.61 has NO Dxgi/Direct3D bindings** (features absent from the crate)
+  — DirectX feature level + hardware-reserved memory deferred (need `windows` crate);
+  physical location also deferred. Suite platform **65/0** (2 new tests), UI 187/0;
+  commit **11d85eb**, pid **23076**. Live GPU-page click-through unverified (no input
+  node; owner visual pass pending).
+
+## Previous state — round 24 (network DNS field)
 
 - **Round 24 (owner 02:03):** network page kv column: "DNS name:" (was COMPUTERNAME,
   same host value on every adapter) → "DNS:" showing the adapter's configured DNS
