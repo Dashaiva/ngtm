@@ -45,8 +45,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetLogicalProcessorInformation, GetLogicalProcessorInformationEx, GetTickCount64,
-    GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
-    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, RelationCache,
+    GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, RelationCache,
 };
 use windows_sys::Win32::System::Threading::{
     GetActiveProcessorCount, GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -178,6 +178,15 @@ pub struct GpuInfo {
     pub driver_date: String,
     /// Total dedicated VRAM in bytes (nvidia-smi merge; 0 on non-NVIDIA or until it lands).
     pub dedicated_total_bytes: u64,
+    /// DirectX feature level as "DirectX 12 (FL 12_2)" (prewarm D3D11 probe; empty on
+    /// failure).
+    pub dx_version: String,
+    /// Device Manager-style physical location, e.g. "PCI bus 9, device 0, function 0"
+    /// (DEVPKEY_Device_LocationInfo merge; empty until it lands).
+    pub location: String,
+    /// System hardware-reserved memory in bytes (installed RAM minus OS-visible; same
+    /// value on every GPU row, 0 until the prewarm lands).
+    pub hw_reserved_bytes: u64,
 }
 
 fn pw(s: &str) -> Vec<u16> {
@@ -890,6 +899,9 @@ fn gpus_static() -> Vec<GpuInfo> {
                     driver_version: String::new(),
                     driver_date: String::new(),
                     dedicated_total_bytes: 0,
+                    dx_version: String::new(),
+                    location: String::new(),
+                    hw_reserved_bytes: 0,
                 });
             }
         }
@@ -1211,6 +1223,8 @@ pub fn prewarm_disk_extras() {
         std::thread::spawn(|| {
             let r = GpuExtras {
                 driver: gpu_driver_rows(),
+                dx_version: dx_version(),
+                hw_reserved: hw_reserved_bytes(),
             };
             if let Ok(mut g) = GPU_EXTRAS.lock() {
                 *g = Some(r);
@@ -1242,30 +1256,211 @@ fn merge_disk_extras(disks: &mut [DiskInfo]) {
 /// thread, same pattern as disk extras); merged into `gpus` by [`PerfData::sample`].
 #[derive(Default)]
 struct GpuExtras {
-    driver: Vec<(String, String, String)>,
+    /// (name, driver version, driver date, PNPDeviceID, physical location) per GPU.
+    driver: Vec<(String, String, String, String, String)>,
+    /// System-wide DirectX feature-level string (one probe, shared by all rows).
+    dx_version: String,
+    /// System-wide hardware-reserved bytes.
+    hw_reserved: u64,
 }
 static GPU_EXTRAS: Mutex<Option<GpuExtras>> = Mutex::new(None);
 static GPU_EXTRAS_SPAWNED: Once = Once::new();
 
-fn gpu_driver_rows() -> Vec<(String, String, String)> {
+fn gpu_driver_rows() -> Vec<(String, String, String, String, String)> {
     let Ok(con) = wmi::WMIConnection::new() else {
         return Vec::new();
     };
-    let Ok(rows): Result<Vec<HashMap<String, wmi::Variant>>, _> =
-        con.raw_query("SELECT Name, DriverVersion, DriverDate FROM Win32_VideoController")
-    else {
+    let Ok(rows): Result<Vec<HashMap<String, wmi::Variant>>, _> = con.raw_query(
+        "SELECT Name, DriverVersion, DriverDate, PNPDeviceID FROM Win32_VideoController",
+    ) else {
         return Vec::new();
     };
     rows.iter()
         .map(|r| {
+            let name = wmi_str(r, "Name");
+            let pnp = wmi_str(r, "PNPDeviceID");
+            let loc = gpu_location(&pnp);
             (
-                wmi_str(r, "Name"),
+                name,
                 wmi_str(r, "DriverVersion"),
                 fmt_cim_date(&wmi_str(r, "DriverDate")),
+                pnp,
+                loc,
             )
         })
-        .filter(|(n, _, _)| !n.is_empty())
+        .filter(|(n, _, _, _, _)| !n.is_empty())
         .collect()
+}
+
+/// Device Manager physical location ("PCI bus 9, device 0, function 0") for one PnP
+/// instance id, via cfgmgr32. Empty on any failure — the row degrades, never panics.
+fn gpu_location(pnp: &str) -> String {
+    if pnp.is_empty() {
+        return String::new();
+    }
+    // SAFETY: CM_Locate_DevNodeW resolves the instance to a devnode; the property call
+    // honors the size-in/out contract (retry while the reported size grows).
+    unsafe {
+        use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+            CM_Get_DevNode_PropertyW, CM_Locate_DevNodeW,
+        };
+        use windows_sys::Win32::Devices::Properties::DEVPKEY_Device_LocationInfo;
+        let mut devinst: u32 = 0;
+        if CM_Locate_DevNodeW(&mut devinst, pw(pnp).as_ptr(), 0) != 0 {
+            return String::new();
+        }
+        let mut ptype: u32 = 0;
+        let mut size: u32 = 256;
+        for _ in 0..3 {
+            let mut buf: Vec<u8> = vec![0; size as usize];
+            let hr = CM_Get_DevNode_PropertyW(
+                devinst,
+                &DEVPKEY_Device_LocationInfo,
+                &mut ptype,
+                buf.as_mut_ptr(),
+                &mut size,
+                0,
+            );
+            if hr == 0 {
+                if ptype == 1 /* DEVPROP_TYPE_STRING */ && !buf.is_empty() {
+                    let mut words: Vec<u16> = buf
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    while words.last() == Some(&0) {
+                        words.pop();
+                    }
+                    return String::from_utf16_lossy(&words);
+                }
+                return String::new();
+            }
+            if size as usize <= buf.len() {
+                break; // no progress reported
+            }
+        }
+        String::new()
+    }
+}
+
+/// System hardware-reserved memory: installed RAM (firmware view) minus the OS-visible
+/// total — the same quantity Task Manager reports on the memory page.
+fn hw_reserved_bytes() -> u64 {
+    // SAFETY: GlobalMemoryStatusEx fills the caller struct (dwLength set first);
+    // GetPhysicallyInstalledSystemMemory writes one u64.
+    unsafe {
+        let mut ms: MEMORYSTATUSEX = mem::zeroed();
+        ms.dwLength = mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut ms) == 0 {
+            return 0;
+        }
+        let mut installed_kb: u64 = 0;
+        if GetPhysicallyInstalledSystemMemory(&mut installed_kb) == 0 {
+            return 0;
+        }
+        installed_kb
+            .saturating_mul(1024)
+            .saturating_sub(ms.ullTotalPhys)
+    }
+}
+
+/// One nvidia-smi CSV row (`index, temperature, total-MiB`). Temperature can carry a
+/// decimal on newer drivers ("48.91") — round it; a failed field drops the row.
+fn parse_nv_row(line: &str) -> Option<(i32, u64)> {
+    let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let t = parts[1].parse::<f64>().ok()?.round() as i32;
+    let mb = parts[2].parse::<u64>().ok()?;
+    Some((t, mb.saturating_mul(1024 * 1024)))
+}
+
+/// DirectX feature level from a one-shot D3D11CreateDevice probe. windows-sys 0.61 ships
+/// no Dxgi/Direct3D bindings, so the export is resolved by name; zero new dependencies.
+/// Degrades to "" when d3d11 is missing or device creation fails.
+fn dx_version() -> String {
+    // SAFETY: LoadLibrary/GetProcAddress on a system DLL; the device and context are
+    // released through their IUnknown vtables (slot 2 = Release) before returning.
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        // windows-sys 0.61 ships no plain FreeLibrary binding (only the *AndExit /
+        // *WhenCallbackReturns variants), so declare the kernel32 export directly.
+        extern "system" {
+            fn FreeLibrary(hlibmodule: *mut c_void) -> i32;
+        }
+        let dll = LoadLibraryW(pw("d3d11.dll").as_ptr());
+        if dll.is_null() {
+            return String::new();
+        }
+        let Some(sym) = GetProcAddress(dll, b"D3D11CreateDevice\0".as_ptr() as *const u8) else {
+            FreeLibrary(dll);
+            return String::new();
+        };
+        type CreateDeviceFn = unsafe extern "system" fn(
+            *const c_void,
+            i32,
+            *const c_void,
+            u32,
+            *const u32,
+            u32,
+            u32,
+            *mut *const c_void,
+            *mut u32,
+            *mut *const c_void,
+        ) -> i32;
+        let create: CreateDeviceFn = mem::transmute(sym);
+        // D3D_DRIVER_TYPE_HARDWARE = 1, D3D11_SDK_VERSION = 7; offer 12_2..11_0.
+        let levels = [0xC400u32, 0xC300, 0xC200, 0xC100, 0xC000];
+        let mut dev: *const c_void = std::ptr::null();
+        let mut fl: u32 = 0;
+        let mut ctx: *const c_void = std::ptr::null();
+        let hr = create(
+            std::ptr::null(),
+            1,
+            std::ptr::null(),
+            0,
+            levels.as_ptr(),
+            levels.len() as u32,
+            7,
+            &mut dev,
+            &mut fl,
+            &mut ctx,
+        );
+        let out = if hr == 0 && !dev.is_null() {
+            fmt_dx_level(fl)
+        } else {
+            String::new()
+        };
+        for p in [dev, ctx] {
+            if !p.is_null() {
+                // SAFETY: p points at a COM object whose first word is its vtable;
+                // slot 2 is IUnknown::Release.
+                let vt: *const *const c_void = *(p as *const *const *const c_void);
+                let release: unsafe extern "system" fn(*const c_void) -> u32 =
+                    mem::transmute(*vt.add(2));
+                release(p);
+            }
+        }
+        FreeLibrary(dll);
+        out
+    }
+}
+
+/// D3D_FEATURE_LEVEL → display string ("DirectX 12 (FL 12_2)").
+fn fmt_dx_level(fl: u32) -> String {
+    let (maj, minor) = match fl {
+        0xC000 => (11u32, 0u32),
+        0xC100 => (11, 1),
+        0xC200 => (12, 0),
+        0xC300 => (12, 1),
+        0xC400 => (12, 2),
+        _ => return String::new(),
+    };
+    let ver = match (maj, minor) {
+        (11, 1) => "11.1".to_string(),
+        _ => format!("{maj}"), // 12_0/12_1/12_2 all report as runtime "DirectX 12"
+    };
+    format!("DirectX {ver} (FL {maj}_{minor})")
 }
 
 /// nvidia-smi poller state: die temperature (°C) + total VRAM (bytes), per NVIDIA
@@ -1293,14 +1488,9 @@ fn spawn_nvidia_poller() {
                     let mut temps: Vec<i32> = Vec::new();
                     let mut totals: Vec<u64> = Vec::new();
                     for line in text.lines() {
-                        let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
-                        if parts.len() >= 3 {
-                            if let Ok(t) = parts[1].parse::<i32>() {
-                                temps.push(t);
-                            }
-                            if let Ok(mb) = parts[2].parse::<u64>() {
-                                totals.push(mb.saturating_mul(1024 * 1024));
-                            }
+                        if let Some((t, bytes)) = parse_nv_row(line) {
+                            temps.push(t);
+                            totals.push(bytes);
                         }
                     }
                     (temps, totals)
@@ -1326,10 +1516,13 @@ fn merge_gpu_extras(gpus: &mut [GpuInfo]) {
     if let Ok(g) = GPU_EXTRAS.lock() {
         if let Some(ex) = g.as_ref() {
             for gu in gpus.iter_mut() {
-                if let Some((_, v, d)) = ex.driver.iter().find(|(n, _, _)| *n == gu.name) {
+                if let Some((_, v, d, _, loc)) = ex.driver.iter().find(|(n, _, _, _, _)| *n == gu.name) {
                     gu.driver_version = v.clone();
                     gu.driver_date = d.clone();
+                    gu.location = loc.clone();
                 }
+                gu.dx_version = ex.dx_version.clone();
+                gu.hw_reserved_bytes = ex.hw_reserved;
             }
         }
     }
@@ -1618,6 +1811,24 @@ mod tests {
             Some((0x0000_0000, 0x0001_3A0E))
         );
         assert_eq!(parse_pdh_luid("no luid here"), None);
+    }
+
+    /// owner round 27: RTX 5080 reports a decimal temperature ("48.91"); the old
+    /// i32 parse dropped the whole row, so the temp never showed.
+    #[test]
+    fn nv_row_parses_decimal_temp() {
+        assert_eq!(parse_nv_row("0, 48.91, 16303"), Some((49, 16303 * 1024 * 1024)));
+        assert_eq!(parse_nv_row("0, 49, 16303"), Some((49, 16303 * 1024 * 1024)));
+        assert_eq!(parse_nv_row("garbage"), None);
+        assert_eq!(parse_nv_row("0, abc, 16303"), None);
+    }
+
+    #[test]
+    fn dx_level_formats() {
+        assert_eq!(fmt_dx_level(0xC400), "DirectX 12 (FL 12_2)");
+        assert_eq!(fmt_dx_level(0xC100), "DirectX 11.1 (FL 11_1)");
+        assert_eq!(fmt_dx_level(0xC000), "DirectX 11 (FL 11_0)");
+        assert_eq!(fmt_dx_level(0x9999), "");
     }
 
     /// owner 20:38: opening the Performance tab blocked the UI thread ~63 s because

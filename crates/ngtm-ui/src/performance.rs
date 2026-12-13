@@ -1311,29 +1311,60 @@ pub fn page(
             // TM caps shared GPU memory at half of system RAM.
             let shared_total = snap.map(|s| s.mem.total / 2).unwrap_or(0);
             // owner round 25: four graph areas, each selectable from the engine /
-            // memory list (chips in processes.rs); CPU-page card pattern.
-            let mut graphs: Vec<gpui::AnyElement> = Vec::new();
+            // memory list (chips in processes.rs). owner round 27: half-height cards,
+            // two per row, resizing with the window (CPU per-core card pattern), plus
+            // a fixed last row with the dedicated/shared memory pair side by side.
+            let cell_h = GRAPH_H / 2.0;
+            let card = || {
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .rounded(px(tokens::radii::R8))
+                    .bg(rgb(theme.card))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .px(px(tokens::spacing::S8))
+                    .py(px(tokens::spacing::S4))
+            };
+            let mut grid = div()
+                .flex()
+                .flex_col()
+                .gap(px(tokens::spacing::S4))
+                .flex_shrink_0();
+            let mut row: Vec<gpui::AnyElement> = Vec::new();
             for (s, metric) in gpu_slots.iter().enumerate() {
                 let is_mem_slot =
                     metric == "Dedicated GPU memory" || metric == "Shared GPU memory";
                 let (series, value_txt): (Vec<f64>, String) = if is_mem_slot {
-                    let q = if metric == "Dedicated GPU memory" {
+                    let dedicated = metric == "Dedicated GPU memory";
+                    let q = if dedicated {
                         hist.gpu_ded.get(i)
                     } else {
                         hist.gpu_shared.get(i)
                     };
                     let cur = live
                         .map(|g| {
-                            if metric == "Dedicated GPU memory" {
+                            if dedicated {
                                 g.dedicated_bytes
                             } else {
                                 g.shared_bytes
                             }
                         })
                         .unwrap_or(0);
+                    // owner round 27: show the used/total amount (e.g. 14 GB / 16 GB).
+                    let total = if dedicated {
+                        info.map(|g| g.dedicated_total_bytes).unwrap_or(0)
+                    } else {
+                        shared_total
+                    };
+                    let txt = if total > 0 {
+                        format!("{} / {}", fmt_bytes(cur), fmt_bytes(total))
+                    } else {
+                        fmt_bytes(cur)
+                    };
                     (
                         q.map(|q| q.iter().copied().collect()).unwrap_or_default(),
-                        fmt_bytes(cur),
+                        txt,
                     )
                 } else {
                     let cur = live
@@ -1358,11 +1389,8 @@ pub fn page(
                 } else {
                     accents::ORANGE
                 };
-                graphs.push(
-                    div()
-                        .flex_col()
-                        .gap(px(tokens::spacing::S4))
-                        .flex_shrink_0()
+                row.push(
+                    card()
                         .child(caption_row(theme, metric, &value_txt))
                         .child(sparkline(
                             vec![SparkSeries {
@@ -1371,13 +1399,67 @@ pub fn page(
                                 fill: None,
                             }],
                             if is_mem_slot { None } else { Some(100.0) },
-                            GRAPH_H,
+                            cell_h,
+                            geom,
+                            hi,
+                        ))
+                        .into_any_element(),
+                );
+                if row.len() == 2 {
+                    grid = grid
+                        .child(div().flex().gap(px(tokens::spacing::S4)).flex_shrink_0().children(std::mem::take(&mut row)));
+                }
+            }
+            if !row.is_empty() {
+                grid = grid
+                    .child(div().flex().gap(px(tokens::spacing::S4)).flex_shrink_0().children(row));
+            }
+            // owner round 27 item 5: fixed dedicated + shared memory pair, last row.
+            let mut mem_cells: Vec<gpui::AnyElement> = Vec::new();
+            for (suffix, label, q, cur, total) in [
+                (
+                    "ded",
+                    "Dedicated GPU memory",
+                    hist.gpu_ded.get(i),
+                    live.map(|g| g.dedicated_bytes).unwrap_or(0),
+                    info.map(|g| g.dedicated_total_bytes).unwrap_or(0),
+                ),
+                (
+                    "shared",
+                    "Shared GPU memory",
+                    hist.gpu_shared.get(i),
+                    live.map(|g| g.shared_bytes).unwrap_or(0),
+                    shared_total,
+                ),
+            ] {
+                let (geom, hi) = slot_for(geoms, hover, &format!("gpu-{i}-{suffix}"));
+                let txt = if total > 0 {
+                    format!("{} / {}", fmt_bytes(cur), fmt_bytes(total))
+                } else {
+                    fmt_bytes(cur)
+                };
+                mem_cells.push(
+                    card()
+                        .child(caption_row(theme, label, &txt))
+                        .child(sparkline(
+                            vec![SparkSeries {
+                                values: q.map(|q| q.iter().copied().collect()).unwrap_or_default(),
+                                color: theme.accent,
+                                fill: None,
+                            }],
+                            None,
+                            cell_h,
                             geom,
                             hi,
                         ))
                         .into_any_element(),
                 );
             }
+            let mem_row = div()
+                .flex()
+                .gap(px(tokens::spacing::S4))
+                .flex_shrink_0()
+                .children(mem_cells);
             let rows: Vec<(&str, String)> = match (live, info) {
                 (Some(g), Some(info)) => {
                     let mut v: Vec<(&str, String)> = vec![
@@ -1427,6 +1509,21 @@ pub fn page(
                     if g.temp_c >= 0 {
                         v.push(("Temperature", format!("{} °C", g.temp_c)));
                     }
+                    // owner round 27 item 4: DX version, physical location, hardware
+                    // reserved memory (platform prewarm; hidden until each lands).
+                    if !info.dx_version.is_empty() {
+                        v.push(("DirectX version", info.dx_version.clone()));
+                    }
+                    if !info.location.is_empty() {
+                        v.push(("Physical location", info.location.clone()));
+                    }
+                    if let Some(hw) = data
+                        .and_then(|d| d.gpus.first())
+                        .map(|g| g.hw_reserved_bytes)
+                        .filter(|b| *b > 0)
+                    {
+                        v.push(("Hardware reserved memory", fmt_bytes(hw)));
+                    }
                     v
                 }
                 _ => vec![],
@@ -1437,7 +1534,8 @@ pub fn page(
                 .flex_col()
                 .gap(px(tokens::spacing::S8))
                 .child(header(theme, "GPU", &device))
-                .children(graphs);
+                .child(grid)
+                .child(mem_row);
             if !rows.is_empty() {
                 el = el.child(stat_block(theme, rows));
             }
