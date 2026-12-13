@@ -487,14 +487,15 @@ const TRAY_ICON_RES_ID: u16 = 102;
 /// Load an icon from the exe's resource section (MAKEINTRESOURCEW by numeric id);
 /// None when absent - callers fall back to the code-drawn icon.
 fn load_resource_icon(id: u16) -> Option<HICON> {
-    // MAKEINTRESOURCEW(id): the id as a one-character wide string.
-    let name = [id as u16, 0];
-    // SAFETY: LoadImageW with LR_SHARED borrows the cached icon; the name buffer
-    // outlives the call; GetModuleHandleW(null) is the exe module (always loaded).
+    // MAKEINTRESOURCEW(id): the id IS the pointer value - Win32 treats pointer-
+    // sized names (< 256) as numeric resource ids, NOT wide-string buffers.
+    let name = (id as usize) as windows_sys::core::PCWSTR;
+    // SAFETY: LoadImageW with LR_SHARED borrows the cached icon;
+    // GetModuleHandleW(null) is the exe module (always loaded).
     let h = unsafe {
         LoadImageW(
             GetModuleHandleW(ptr::null()),
-            name.as_ptr() as windows_sys::core::PCWSTR,
+            name,
             IMAGE_ICON,
             0,
             0,

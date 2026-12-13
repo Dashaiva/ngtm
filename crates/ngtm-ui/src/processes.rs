@@ -4690,12 +4690,14 @@ impl Render for ProcessesView {
             .flex_shrink_0()
             .child(nav_toggle)
             .child(
-                // Owner 2026-12-13: branded logo in place of the NGTM text; height
-                // matches the title text scale, width follows the 106:35 aspect;
-                // the bar's items_center keeps it aligned with the toggle.
+                // Owner 2026-12-13 (round 22): branded logo in place of the NGTM text;
+                // height matches the title text scale, width follows the 106:35 aspect.
+                // gpui's Img paints from the box edge and ignores padding, so the gap to
+                // the toggle is an explicit margin - the owner's red-line alignment puts
+                // the ink 18px right of the 36px toggle.
                 img(ImageSource::Image(brand_logo()))
                     .h(px(tokens::type_scale::WINDOW_TITLE))
-                    .pl(px(tokens::spacing::S8)),
+                    .ml(px(18.0)),
             );
 
         let trailing = if self.active_page == "Services" {
