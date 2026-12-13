@@ -91,8 +91,11 @@
   the Process arm updated 6→10 items, 2→3 separators. gpui 0.3 has no entity-listener
   clipboard, so copy goes straight to Win32. Suites: core 34/0/1, platform 97/0/13,
   ui 227/0/1, app cli_json 4/0.
-- **Next:** FULL suite once (core+platform+ui+app), then single phase-end deploy
-  (Stop-Process ngtm, release build, schtasks /Run "NGTM"), then final phase report.
+- **Phase 6 COMPLETE (2026-12-13):** full suite green (app 6/0, core 34/0/1,
+  platform 97/0/13, ui 227/0/1 — 0 failures); deployed pid 19488 @ 78.7 MB (settled;
+  80.7 transient at launch), `--list --json` verified on the deployed exe. Final report
+  delivered to owner. Owner visual pass still open: 5.2 switcher / 5.3 confirm modal /
+  6.x Details surfaces (Threads tab, Stacks buttons, symbol chip, new menu items).
 
 ## Current state (2026-12-13) — round 30 (post-roadmap Phase 5: power-user UX)
 
