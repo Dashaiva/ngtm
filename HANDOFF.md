@@ -97,6 +97,33 @@
   delivered to owner. Owner visual pass still open: 5.2 switcher / 5.3 confirm modal /
   6.x Details surfaces (Threads tab, Stacks buttons, symbol chip, new menu items).
 
+## Round 35 (2026-12-13) — owner retest round 2 (live-path diagnosis)
+
+Harness-vs-live gaps found by reproduction tests (not assumption):
+
+- **Scan button closed the dialog (owner: "Scan button just closes the window"):** round-34
+  moved the lock-finder dismiss layer to `top(TOPBAR_H)` but the panel is a CHILD of the
+  layer — its absolute `top(y)` is layer-relative, so the panel rendered TOPBAR_H below
+  the window-coord dismiss rect; the bottom Scan button fell outside the rect and the
+  dismiss handler ate the click (46 = DLG_BTN_H+DLG_PAD < 48 = TOPBAR_H). Fix: panel
+  `top(y - TOPBAR_H)` so it renders at window-y again.
+- **Menu-item hover invisible (owner: "doesn't work or I can't see it"):** the menu panel
+  bg is `theme.overlay` (0x2A2A31) and the hover used `theme.wash` — the SAME color.
+  Fix: `wash_strong` (visible step in both themes).
+- **Search typing (owner: "doesn't allow you to type"):** harness repro proved keystrokes
+  only reach `on_key` when the view is focused; the live window starts unfocused. Fix:
+  (1) startup auto-focus via `focus_root` in lib.rs window init, (2) explicit top-bar
+  click-to-focus wrapper (pill clicks focus the view), test `search_typing_after_topbar_click`.
+- **Freeze:** harness proved the toggle works both ways even with a menu open; added
+  `menu = None` on freeze click so the menu-open auto-freeze can't fight the toggle.
+  Button tints/renames + status line confirm state. If owner still sees no freeze, the
+  open question is expectation (numbers refresh in place by design; order locks).
+- **6.2 file picker (owner ask):** "Browse…" button in the lock finder opens the native
+  Open-file dialog (`ngtm_platform::pick_file`, comdlg32 GetOpenFileNameW, new
+  `Win32_UI_Controls_Dialogs` feature); chosen path lands in the input. Type-in remains.
+- Suite: all green in one pass (core 34, platform 97, ui 234, app 3+2+4) — the usual
+  perf_disk flake did not trigger this run.
+
 ## Round 34 (2026-12-13) — owner retest fixes
 
 - **Freeze button (owner: "clicking it doesn't freeze"):** the lock-finder modal's

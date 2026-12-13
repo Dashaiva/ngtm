@@ -2241,6 +2241,12 @@ impl ProcessesView {
         self.resort_users();
     }
 
+    /// Round 35: focus the root view so type-anywhere search receives keys from the
+    /// first keystroke (no click required). Called from the window init (lib.rs).
+    pub fn focus_root(&self, window: &mut gpui::Window, cx: &mut gpui::App) {
+        self.focus_handle.focus(window, cx);
+    }
+
     /// Install the global-hotkey/tray shell (2.7b) — called from the window init (lib.rs)
     /// once the shell thread is up. The view's fields stay private, so installation is a
     /// method (same convention as `select_service`).
@@ -4646,7 +4652,11 @@ impl ProcessesView {
         // through an explicit move listener — the implicit wash was not visibly
         // lighting menu items.
         if self.menu_hover.as_deref() == Some(label) {
-            item = item.bg(rgb(theme.wash));
+            // Round 35 (owner: "highlight doesn't work or I can't see it"): the menu
+            // panel background is `overlay`, and `wash` == `overlay` exactly — the hover
+            // was invisible. `wash_strong` is a visible step above the panel in both
+            // themes.
+            item = item.bg(rgb(theme.wash_strong));
         }
         let hov_label = label.to_string();
         item = item.on_mouse_move(cx.listener(move |this, _, _, cx| {
@@ -4771,7 +4781,13 @@ impl ProcessesView {
 
         let mut panel = div()
             .absolute()
-            .top(px(y))
+            // Round 35 (owner: "Scan button just closes the window"): the layer is
+            // offset to TOPBAR_H (so the toolbar stays clickable), and the panel is a
+            // CHILD of the layer — its absolute top is relative to the layer. Offset by
+            // -TOPBAR_H so the panel still renders at window-y, matching the dismiss
+            // rect (window coords). Without this the panel + its bottom Scan button sat
+            // TOPBAR_H below the rect and the dismiss layer ate the Scan click.
+            .top(px(y - widgets::TOPBAR_H))
             .left(px(x))
             .w(px(W))
             .flex()
@@ -5007,6 +5023,34 @@ impl ProcessesView {
             cx.notify();
         }));
 
+        // Round 35 (owner ask 6.2): "Browse…" opens the native Open-file picker and drops
+        // the chosen path into the input (type-in stays the primary route).
+        let mut browse = div()
+            .id("lf-browse-btn")
+            .h(px(DLG_BTN_H))
+            .px(px(tokens::spacing::S16))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(theme.line_strong))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(theme.text))
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child("Browse…");
+        browse = browse.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if let Some(path) = ngtm_platform::pick_file(None) {
+                if let Some(lf) = this.lock_finder.as_mut() {
+                    lf.text = path;
+                    lf.cursor = lf.text.len();
+                    lf.error = None;
+                    lf.outcome = None;
+                }
+                cx.notify();
+            }
+        }));
+
         let disabled = lf.is_blank() || lf.scanning;
         let mut scan = div()
             .id("lf-scan-btn")
@@ -5031,6 +5075,7 @@ impl ProcessesView {
             .items_center()
             .justify_end()
             .gap_2()
+            .child(browse)
             .child(close_btn)
             .child(scan);
         panel = panel.child(btns);
@@ -7333,6 +7378,9 @@ impl Render for ProcessesView {
             }
             freeze_btn = freeze_btn.on_mouse_down(MouseButton::Left, cx.listener(
                 |this, _, _, cx| {
+                    // Round 35: dismiss any open menu first so the menu-open auto-freeze
+                    // never fights the explicit toggle.
+                    this.menu = None;
                     this.toggle_freeze(cx);
                 },
             ));
@@ -7430,13 +7478,25 @@ impl Render for ProcessesView {
             // wordmark lead at the top-left corner, the search pill centers, page actions +
             // gear trail. The rail sits BELOW this bar, so the toggle no longer shifts when
             // the rail collapses.
-            .child(widgets::top_bar(
-                theme,
-                &self.query,
-                !self.query.is_empty(),
-                Some(nav_brand),
-                Some(trailing),
-            ))
+            .child(
+                div()
+                    .w_full()
+                    // Round 35 (owner: "Search processes doesn't allow you to type"): a click
+                    // anywhere on the top bar — including the search pill — must focus the
+                    // view so type-anywhere search receives keys. This explicit handler is
+                    // closer to the click than the root-level one, so it fires even if the
+                    // root bubble is ever consumed.
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        this.focus_handle.focus(window, cx);
+                    }))
+                    .child(widgets::top_bar(
+                        theme,
+                        &self.query,
+                        !self.query.is_empty(),
+                        Some(nav_brand),
+                        Some(trailing),
+                    )),
+            )
             .child(
                 div()
                     .flex_1()
@@ -8092,6 +8152,23 @@ mod keyboard_tests {
     /// Focus the root so simulated keystrokes reach `on_key` (same pattern as menu_tests).
     fn focus(win: &mut gpui::TestAppWindow<ProcessesView>) {
         win.simulate_mouse_down(point(px(400.0), px(150.0)), MouseButton::Left);
+    }
+
+    /// Round 35 (owner: "Search processes doesn't allow you to type"): clicking the
+    /// search pill (anywhere on the top bar) must focus the view so type-anywhere
+    /// search receives the next keystrokes. Startup also auto-focuses (lib.rs), so
+    /// typing works before any click too.
+    #[test]
+    fn search_typing_after_topbar_click() {
+        let (_app, mut win) = open_view();
+        win.simulate_mouse_down(point(px(350.0), px(24.0)), MouseButton::Left);
+        win.simulate_keystroke("n");
+        win.simulate_keystroke("g");
+        assert_eq!(
+            win.read(|v, _| v.query.clone()),
+            "ng",
+            "typing after clicking the search pill must reach the query"
+        );
     }
 
     #[test]

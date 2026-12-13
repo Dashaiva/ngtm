@@ -85,7 +85,7 @@ pub use perf_data::PerfData;
 #[cfg(windows)]
 pub mod shell;
 #[cfg(windows)]
-pub use shell::{spawn_shell, ShellEvent, ShellHandle};
+pub use shell::{pick_file, spawn_shell, ShellEvent, ShellHandle};
 
 #[cfg(test)]
 mod etw_net_probe;

@@ -50,6 +50,10 @@ pub fn run() {
             |window, cx| {
                 let view = cx.new(|cx| processes::ProcessesView::new(cx));
                 let weak = view.downgrade();
+                // Round 35 (owner: "Search processes doesn't allow you to type"): focus the
+                // root view at startup so type-anywhere search works from the first
+                // keystroke, before any click.
+                view.update(cx, |v, cx| v.focus_root(window, cx));
                 processes::schedule_frame_pump(window, weak.clone());
                 // 2.7b: global hotkey + tray shell. gpui owns the main window's message
                 // loop and gpui 0.3 has no raw message hook, so the shell runs as its own

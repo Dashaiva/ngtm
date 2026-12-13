@@ -687,6 +687,53 @@ fn build_tray_icon(size: usize) -> HICON {
     }
 }
 
+/// Round 35 (owner ask 6.2): native "Open file" picker for the lock finder — makes
+/// targeting a file easier than typing the full path. Returns the chosen absolute path,
+/// or `None` when the user cancels. Blocks the calling (UI) thread while the dialog is up
+/// (standard modal file-picker behavior). comdlg32 is a core Windows DLL, so the static
+/// import is fine (cf. the dbghelp dynamic-import RAM note). Degrades to `None` on any
+/// failure (R6) — the type-in path stays the primary route.
+pub fn pick_file(initial_dir: Option<&str>) -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    };
+
+    const BUF: usize = 1024;
+    let mut file_buf = [0u16; BUF];
+    // Filter: "All files\0*.*\0\0" (double-NUL-terminated wide string).
+    let filter: Vec<u16> = "All files\0*.*\0\0".encode_utf16().collect();
+    // Initial directory (optional; must outlive the call).
+    let initial: Option<Vec<u16>> = initial_dir.map(|d| {
+        let mut v: Vec<u16> = d.encode_utf16().collect();
+        if v.last() != Some(&0) {
+            v.push(0);
+        }
+        v
+    });
+
+    let mut ofn = OPENFILENAMEW::default();
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = BUF as u32;
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST;
+    if let Some(dir) = initial.as_ref() {
+        ofn.lpstrInitialDir = dir.as_ptr();
+    }
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(BUF);
+    let path = String::from_utf16_lossy(&file_buf[..len]);
+    if path.trim().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Test-only bindings (clipboard read-back); kept out of the non-test import list.
