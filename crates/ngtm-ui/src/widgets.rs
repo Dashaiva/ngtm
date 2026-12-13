@@ -50,11 +50,12 @@ pub fn top_bar(
     theme: Theme,
     query: &str,
     has_focus: bool,
+    caret: bool,
     leading: Option<impl IntoElement>,
     trailing: Option<impl IntoElement>,
 ) -> impl IntoElement {
     let placeholder = query.is_empty() && !has_focus;
-    let pill = div()
+    let mut pill = div()
         .flex_1()
         .max_w(px(360.0))
         .h(px(tokens::heights::CTRL_MD))
@@ -67,12 +68,24 @@ pub fn top_bar(
         .items_center()
         .truncate()
         .text_size(px(tokens::type_scale::BODY))
-        .text_color(rgb(if placeholder { theme.text_tertiary } else { theme.text }))
-        .child(if placeholder {
-            "Search processes…".to_string()
-        } else {
-            query.to_string()
-        });
+        .text_color(rgb(if placeholder { theme.text_tertiary } else { theme.text }));
+    if placeholder {
+        pill = pill.child("Search processes…".to_string());
+    } else {
+        pill = pill.child(query.to_string());
+        // Round 36 (owner: "put a blinking cursor so the user knows they can type"): the
+        // caret bar blinks via the view's caret_on state (~530 ms toggle in the pump).
+        if caret {
+            pill = pill.child(
+                div()
+                    .w(px(1.5))
+                    .h(px(16.0))
+                    .ml(px(1.0))
+                    .flex_shrink_0()
+                    .bg(rgb(theme.accent)),
+            );
+        }
+    }
     let mut bar = div()
         .h(px(TOPBAR_H))
         .bg(rgb(theme.window))

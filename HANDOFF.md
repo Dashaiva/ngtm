@@ -97,6 +97,25 @@
   delivered to owner. Owner visual pass still open: 5.2 switcher / 5.3 confirm modal /
   6.x Details surfaces (Threads tab, Stacks buttons, symbol chip, new menu items).
 
+## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
+
+- **Search caret (owner: "blinking cursor so the user knows they can type"):**
+  `widgets::top_bar` gained `caret: bool`; the pill renders a 1.5×16 accent caret bar
+  when `view_focused && caret_on`. View fields `caret_on`/`caret_deadline`/`view_focused`;
+  `render` caches `focus_handle.is_focused(window)`; `pump_caret_blink()` (called from the
+  frame pump) toggles every 530 ms only while focused and no modal (menu/run-dialog/
+  lock-finder/settings/confirm) is open. `has_focus` arg now = real focus (border accent
+  + placeholder only when unfocused+empty). Test `caret_blinks_only_while_view_focused_and_no_modal`.
+- **Row-hover bleed on other right-click pages (owner: "some still have the original
+  background highlight issue"):** Services/Startup/Users rows now take a `menu_open: bool`
+  and suppress the hover wash while any menu/dialog is open — same guard as Ports (round 33).
+  Menu-item highlight itself is shared (`widgets::menu_item` wash_strong, round 35) so all
+  pages benefit. Call sites pass `menu.is_some() || lock_finder.is_some() || run_dialog.is_some()`.
+- **Phase 7 scoped** (roadmap §6): 7.1 suspend/resume (dynamic ntdll, UI-side suspended set —
+  sampler carries no wait reasons, so NO tick syscalls), 7.2 topology + rules.ini, 7.3 EcoQoS
+  rules (actions.rs already has set/get), 7.4 power plan + keep-awake refcount, 7.5 governor
+  dry-run + EmptyWorkingSet. Settings dialog stays FROZEN — menu-only / fixed chords.
+
 ## Round 35 (2026-12-13) — owner retest round 2 (live-path diagnosis)
 
 Harness-vs-live gaps found by reproduction tests (not assumption):
@@ -1264,13 +1283,12 @@ Harness-vs-live gaps found by reproduction tests (not assumption):
 
 ## Next task (exact, in order)
 
-1. **Owner visual pass** on the five round-29 surfaces (Startup/Services/Users right-click
-   menus, Details sheet fields, Process menu tail) — synthetic clicks don't drive gpui
-   pages, so the owner's eyes are the live check.
-2. **Phase 5+ per `docs/post_parity_roadmap.md`** once the owner signs off round 29.
-3. **Owner to-do (not agent action):** Inno Setup install decision; code-signing cert and
+1. **Phase 7 build** (`docs/post_parity_roadmap.md` §6, chunks 7.1→7.5, per-chunk protocol:
+   targeted tests → HANDOFF + memory + commit; FULL suite once before final report; single
+   deploy at phase end). Start with 7.1 suspend/resume.
+2. **Owner to-do (not agent action):** Inno Setup install decision; code-signing cert and
    Scoop bucket deferred by owner — revisit only if owner raises them.
-4. **Optional follow-ups (values-aligned, do not act without steer):** event-driven sampler
+3. **Optional follow-ups (values-aligned, do not act without steer):** event-driven sampler
    wake; scroll-into-view for arrow navigation; benchmark round 3; TM comparison reopen;
    dump-file async worker if the synchronous block ever bites (large processes).
 

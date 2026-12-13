@@ -325,6 +325,7 @@ pub fn rows(
     selected: Option<&str>,
     cols: &TabCols<4>,
     density: crate::settings::Density,
+    menu_open: bool,
     cx: &mut gpui::Context<ProcessesView>,
 ) -> gpui::Div {
     let mut col = div().w_full().flex().flex_col();
@@ -412,8 +413,12 @@ pub fn rows(
             .flex()
             .items_center()
             .cursor_pointer()
-            .hover(|d| d.bg(rgb(theme.wash)))
             .child(inner);
+        // Round 36 (owner visual pass): no hover wash on rows while a menu is open —
+        // only the menu items highlight (same guard as the Ports page, round 33).
+        if !menu_open {
+            row_div = row_div.hover(|d| d.bg(rgb(theme.wash)));
+        }
         if is_selected {
             row_div = row_div.bg(rgb(theme.accent_wash));
         }

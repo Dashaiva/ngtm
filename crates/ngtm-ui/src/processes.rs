@@ -224,6 +224,11 @@ pub struct ProcessesView {
     pub(crate) menu: Option<MenuState>,
     /// Round 34: hovered menu-item label (deterministic hover wash for menu items).
     menu_hover: Option<String>,
+    /// Round 36: search-pill caret blink state + cached view focus (set in render, read
+    /// by the pump so the blink only runs while the view owns the keyboard).
+    caret_on: bool,
+    caret_deadline: std::time::Instant,
+    view_focused: bool,
     /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
     /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
     run_dialog: Option<RunDialog>,
@@ -1133,6 +1138,9 @@ impl ProcessesView {
             scroll_x: 0.0,
             menu: None,
             menu_hover: None,
+            caret_on: true,
+            caret_deadline: std::time::Instant::now() + std::time::Duration::from_millis(530),
+            view_focused: false,
             run_dialog: None,
             lock_finder: None,
             settings,
@@ -5852,10 +5860,32 @@ impl ProcessesView {
         layer = layer.child(panel);
         layer
     }
+
+    /// Round 36: toggle the search caret when its 530 ms deadline passes and the view
+    /// owns the keyboard (no modal open). Returns true when the caret state changed.
+    fn pump_caret_blink(&mut self) -> bool {
+        if !self.view_focused
+            || self.menu.is_some()
+            || self.run_dialog.is_some()
+            || self.lock_finder.is_some()
+            || self.settings_open
+            || self.pending_confirm.is_some()
+        {
+            return false;
+        }
+        if std::time::Instant::now() < self.caret_deadline {
+            return false;
+        }
+        self.caret_on = !self.caret_on;
+        self.caret_deadline = std::time::Instant::now() + std::time::Duration::from_millis(530);
+        true
+    }
 }
 
 impl Render for ProcessesView {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        // Round 36: cache focus state for the search caret blink (pump reads it).
+        self.view_focused = self.focus_handle.is_focused(window);
         #[cfg(test)]
         {
             self.render_count += 1;
@@ -6404,6 +6434,9 @@ impl Render for ProcessesView {
                                         &self.startup_icons,
                                         &self.startup_cols,
                                         density,
+                                        self.menu.is_some()
+                                            || self.lock_finder.is_some()
+                                            || self.run_dialog.is_some(),
                                         cx,
                                     )
                                     .flex_shrink_0(),
@@ -6464,6 +6497,9 @@ impl Render for ProcessesView {
                                         self.selected_service.as_deref(),
                                         &self.services_cols,
                                         density,
+                                        self.menu.is_some()
+                                            || self.lock_finder.is_some()
+                                            || self.run_dialog.is_some(),
                                         cx,
                                     )
                                     .flex_shrink_0(),
@@ -6830,7 +6866,7 @@ impl Render for ProcessesView {
                                 .track_scroll(&self.users_scroll)
                                 .flex()
                                 .flex_col()
-                                .child(users_page::rows(theme, rows, &self.users_cols, density, cx).flex_shrink_0()),
+                                .child(users_page::rows(theme, rows, &self.users_cols, density, self.menu.is_some() || self.lock_finder.is_some() || self.run_dialog.is_some(), cx).flex_shrink_0()),
                         )
                         .child(self.scrollbar_for(theme, "Users", cx)),
                 );
@@ -7492,7 +7528,8 @@ impl Render for ProcessesView {
                     .child(widgets::top_bar(
                         theme,
                         &self.query,
-                        !self.query.is_empty(),
+                        self.view_focused,
+                        self.view_focused && self.caret_on,
                         Some(nav_brand),
                         Some(trailing),
                     )),
@@ -7743,6 +7780,9 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
         let mut quit = false;
         let alive = weak
             .update(cx, |v, vcx| {
+                if v.pump_caret_blink() {
+                    changed = true;
+                }
                 while let Some(frame) = v.sampler.try_recv() {
                     v.apply_frame(frame);
                     PUMP_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8169,6 +8209,31 @@ mod keyboard_tests {
             "ng",
             "typing after clicking the search pill must reach the query"
         );
+    }
+
+    #[test]
+    fn caret_blinks_only_while_view_focused_and_no_modal() {
+        let (_app, mut win) = open_view();
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        // Unfocused: the caret never blinks.
+        win.update(|v, _, _| v.caret_deadline = past);
+        assert!(!win.update(|v, _, _| v.pump_caret_blink()));
+        assert!(win.read(|v, _| v.caret_on));
+        // Focused + deadline passed: the caret toggles.
+        win.update(|v, _, _| {
+            v.view_focused = true;
+            v.caret_deadline = past;
+        });
+        assert!(win.update(|v, _, _| v.pump_caret_blink()));
+        assert!(!win.read(|v, _| v.caret_on));
+        // Deadline not yet reached: no toggle.
+        assert!(!win.update(|v, _, _| v.pump_caret_blink()));
+        // A modal open suppresses the blink even while focused.
+        win.update(|v, _, _| {
+            v.caret_deadline = past;
+            v.settings_open = true;
+        });
+        assert!(!win.update(|v, _, _| v.pump_caret_blink()));
     }
 
     #[test]

@@ -342,7 +342,7 @@ fn col_handle(idx: usize, cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
 /// One row per session: full-width hover wash with the fixed-width column strip inside,
 /// shifted by `scroll_x`. Same row pattern as the other pages (id-bearing rows for hover
 /// invalidation; no selection in v1 — no page actions yet).
-pub fn rows(theme: Theme, rows: &[UserRow], cols: &TabCols<6>, density: crate::settings::Density, cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
+pub fn rows(theme: Theme, rows: &[UserRow], cols: &TabCols<6>, density: crate::settings::Density, menu_open: bool, cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
     let mut col = div().w_full().flex().flex_col();
 
     if rows.is_empty() {
@@ -429,23 +429,27 @@ pub fn rows(theme: Theme, rows: &[UserRow], cols: &TabCols<6>, density: crate::s
         inner = inner.child(div().w(px(cols::COL_GAP)).flex_shrink_0());
         inner = inner.child(div().w(px(cols::RIGHT_PAD)).flex_shrink_0());
 
-        col = col.child(
-            div()
-                .id(("user-row", idx))
-                .w_full()
-                .h(px(density.row_h()))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .hover(|d| d.bg(rgb(theme.wash)))
-                .on_mouse_down(MouseButton::Right, cx.listener(
-                    move |this, event: &MouseDownEvent, _, cx| {
-                        this.user_menu_at(idx, event.position.x.as_f32(), event.position.y.as_f32());
-                        cx.notify();
-                    },
-                ))
-                .child(inner),
-        );
+        let mut row_div = div()
+            .id(("user-row", idx))
+            .w_full()
+            .h(px(density.row_h()))
+            .flex_shrink_0()
+            .flex()
+            .items_center();
+        // Round 36 (owner visual pass): no hover wash on rows while a menu is open —
+        // only the menu items highlight (same guard as the Ports page, round 33).
+        if !menu_open {
+            row_div = row_div.hover(|d| d.bg(rgb(theme.wash)));
+        }
+        row_div = row_div
+            .on_mouse_down(MouseButton::Right, cx.listener(
+                move |this, event: &MouseDownEvent, _, cx| {
+                    this.user_menu_at(idx, event.position.x.as_f32(), event.position.y.as_f32());
+                    cx.notify();
+                },
+            ))
+            .child(inner);
+        col = col.child(row_div);
     }
     col
 }

@@ -290,6 +290,7 @@ pub fn rows(
     icons: &HashMap<String, Option<Arc<Image>>>,
     cols: &TabCols<3>,
     density: crate::settings::Density,
+    menu_open: bool,
     cx: &mut gpui::Context<ProcessesView>,
 ) -> gpui::Div {
     let mut col = div().w_full().flex().flex_col();
@@ -373,23 +374,27 @@ pub fn rows(
         inner = inner.child(div().w(px(cols::COL_GAP)).flex_shrink_0());
         inner = inner.child(div().w(px(cols::RIGHT_PAD)).flex_shrink_0());
 
-        col = col.child(
-            div()
-                .id(("startup-row", idx))
-                .w_full()
-                .h(px(density.row_h()))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .hover(|d| d.bg(rgb(theme.wash)))
-                .on_mouse_down(MouseButton::Right, cx.listener(
-                    move |this, event: &MouseDownEvent, _, cx| {
-                        this.startup_menu_at(idx, event.position.x.as_f32(), event.position.y.as_f32());
-                        cx.notify();
-                    },
-                ))
-                .child(inner),
-        );
+        let mut row_div = div()
+            .id(("startup-row", idx))
+            .w_full()
+            .h(px(density.row_h()))
+            .flex_shrink_0()
+            .flex()
+            .items_center();
+        // Round 36 (owner visual pass): no hover wash on rows while a menu is open —
+        // only the menu items highlight (same guard as the Ports page, round 33).
+        if !menu_open {
+            row_div = row_div.hover(|d| d.bg(rgb(theme.wash)));
+        }
+        row_div = row_div
+            .on_mouse_down(MouseButton::Right, cx.listener(
+                move |this, event: &MouseDownEvent, _, cx| {
+                    this.startup_menu_at(idx, event.position.x.as_f32(), event.position.y.as_f32());
+                    cx.notify();
+                },
+            ))
+            .child(inner);
+        col = col.child(row_div);
     }
     col
 }
