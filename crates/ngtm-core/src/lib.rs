@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub mod filter;
+pub mod power;
 pub mod rules;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

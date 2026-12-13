@@ -129,8 +129,19 @@
   re-throttles on minimize), "Apply rules to tree" menu item (name-only matching, children
   from new `last_ppid_map` — rows carry no ppid; appended, est_h 12). Tests: core 5,
   ui 5 (ecoqos idle-restore + re-assertion rewind; tree match count).
-  NEXT: 7.4 power plan/keep-awake (pure core PowerTracker refcount + powrprof/SetThreadExecutionState),
-  7.5 governor + EmptyWorkingSet.
+- **7.4 POWER PLANS + KEEP-AWAKE LANDED (commit pending):** core `power.rs` pure
+  ref-counted `PowerTracker` (Activate on first watcher, Restore only on last exit /
+  graceful Drop; `mark_awake` is the UI's job after the platform call succeeds);
+  platform `power.rs` (powrprof `PowerGetActiveScheme`/`PowerSetActiveScheme` + GUID
+  parse/format mixed-endian round-trip + `SetThreadExecutionState` keep-awake;
+  workspace Cargo.toml +`Win32_System_Power` feature); rules `power_plan`/`keep_awake`
+  ini keys (parse+render round-trip); UI `power_tracker`/`power_watch` fields, activate/
+  restore appliers, graceful-exit Drop restore, per-frame watcher prune.
+  GOTCHA: powrprof returns ERROR_SUCCESS (**0**) — the MSDN "nonzero" note is wrong for
+  this pair (verified: ok=0 + valid GUID + err 0); SetThreadExecutionState keeps the
+  nonzero-prev-state convention. Tests: core power 4 + rules 5, platform 4 (live GUID
+  round-trip, same-scheme switch is the mutation-safe probe), ui keep_awake 1.
+  NEXT: 7.5 governor + EmptyWorkingSet, then full suite + single deploy + phase report.
 
 - **Search caret (owner: "blinking cursor so the user knows they can type"):**
   `widgets::top_bar` gained `caret: bool`; the pill renders a 1.5×16 accent caret bar
@@ -1316,9 +1327,14 @@ Harness-vs-live gaps found by reproduction tests (not assumption):
 
 ## Next task (exact, in order)
 
-1. **Phase 7 build** (`docs/post_parity_roadmap.md` §6, chunks 7.1→7.5, per-chunk protocol:
-   targeted tests → HANDOFF + memory + commit; FULL suite once before final report; single
-   deploy at phase end). Start with 7.1 suspend/resume.
+1. **Phase 7 build** (`docs/post_parity_roadmap.md` §6): 7.1 suspend/resume DONE (`69e6863`),
+   7.2 topology+rules DONE (`3d7d46b`), 7.3 EcoQoS DONE (`13add29`), 7.4 power plans+
+   keep-awake DONE (this commit). REMAINING: **7.5 opt-in restraint governor** (disabled by
+   default, dry-run + ring-buffer audit log, foreground/whitelist never demoted, pure core
+   state-machine tests) + on-demand EmptyWorkingSet/SetProcessWorkingSetSizeEx menu action;
+   then FULL suite once (`cargo test --release -p ngtm-core -p ngtm-platform -p ngtm-ui
+   -p ngtm-app`), single deploy (Stop-Process ngtm, cargo build --release -p ngtm-app,
+   schtasks /Run /TN "NGTM"), RAM ≤80 MB check, final phase report (present final products only).
 2. **Owner to-do (not agent action):** Inno Setup install decision; code-signing cert and
    Scoop bucket deferred by owner — revisit only if owner raises them.
 3. **Optional follow-ups (values-aligned, do not act without steer):** event-driven sampler

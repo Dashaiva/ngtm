@@ -259,6 +259,10 @@ pub struct ProcessesView {
     /// 7.3: pid -> ppid of the latest frame (tree walk for "Apply rules to tree"; rows
     /// carry no ppid).
     last_ppid_map: HashMap<u32, u32>,
+    /// 7.4: ref-counted power triggers (plan switch + keep-awake) driven by rules.ini.
+    power_tracker: ngtm_core::power::PowerTracker,
+    /// 7.4: watched pids -> (plan, keep_awake) of the rule that caught them.
+    power_watch: HashMap<u32, (Option<String>, bool)>,
     /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
     /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
     run_dialog: Option<RunDialog>,
@@ -1176,6 +1180,8 @@ impl ProcessesView {
             eco_watch: HashMap::new(),
             last_eco_reassert: std::time::Instant::now(),
             last_ppid_map: HashMap::new(),
+            power_tracker: ngtm_core::power::PowerTracker::default(),
+            power_watch: HashMap::new(),
             run_dialog: None,
             lock_finder: None,
             settings,
@@ -1656,6 +1662,20 @@ impl ProcessesView {
         // 7.3: prune + refill the tree-walk ppid map (rows carry no ppid).
         self.eco_watch.retain(|pid, _| live.contains(pid));
         self.last_ppid_map = frame.procs.iter().map(|p| (p.pid, p.ppid)).collect();
+        // 7.4: exited watchers release their power trigger (ref-counted restore on the
+        // last one).
+        let gone: Vec<u32> = self
+            .power_watch
+            .iter()
+            .filter(|(pid, _)| !live.contains(pid))
+            .map(|(pid, _)| *pid)
+            .collect();
+        self.power_watch.retain(|pid, _| live.contains(pid));
+        for pid in gone {
+            if let Some(ev) = self.power_tracker.remove(pid) {
+                self.apply_power_restore(&ev);
+            }
+        }
         // 7.2: rules enforcement — pids new to this frame are matched once against the
         // resident rules (exe path + cmdline read per new pid, role_map pattern; the whole
         // hook is gated off when rules.ini is absent/empty).
@@ -2937,6 +2957,24 @@ impl ProcessesView {
         if hits.is_empty() {
             return;
         }
+        // 7.4: rule-level power triggers (ref-counted across watched pids).
+        let power: Vec<(Option<String>, bool)> = hits
+            .iter()
+            .map(|&i| {
+                let r = &self.rules[i];
+                (r.power_plan.clone(), r.keep_awake)
+            })
+            .filter(|(plan, awake)| plan.is_some() || *awake)
+            .collect();
+        if !power.is_empty() {
+            // First matching rule with a plan wins; keep-awake ORs across matches.
+            let plan = power.iter().find_map(|(p, _)| p.clone());
+            let awake = power.iter().any(|(_, a)| *a);
+            if let Some(ev) = self.power_tracker.add(pid, plan.as_deref(), awake) {
+                self.apply_power_activate(&ev);
+            }
+            self.power_watch.insert(pid, (plan, awake));
+        }
         let mut applied = 0usize;
         let mut denied = 0usize;
         for &i in &hits {
@@ -2974,6 +3012,54 @@ impl ProcessesView {
         } else {
             format!("rules for {name} ({pid}): {applied} applied, {denied} denied")
         });
+    }
+
+    /// 7.4: apply an Activate transition — capture the original scheme once, switch to
+    /// the rule's plan, assert keep-awake. Failures degrade to the status line (R6).
+    fn apply_power_activate(&mut self, ev: &ngtm_core::power::PowerEvent) {
+        if let ngtm_core::power::PowerEvent::Activate {
+            plan,
+            keep_awake,
+            original_plan,
+        } = ev
+        {
+            if original_plan.is_none() {
+                if let Some(cur) = ngtm_platform::active_scheme() {
+                    self.power_tracker.set_original_plan(&cur);
+                }
+            }
+            if let Some(plan) = plan {
+                if let Err(e) = ngtm_platform::set_scheme(plan) {
+                    self.status_msg = Some(format!("power plan: {e}"));
+                }
+            }
+            if *keep_awake {
+                match ngtm_platform::set_keep_awake(true) {
+                    Ok(()) => self.power_tracker.mark_awake(true),
+                    Err(e) => self.status_msg = Some(format!("keep awake: {e}")),
+                }
+            }
+        }
+    }
+
+    /// 7.4: apply a Restore transition — put the original scheme back and release
+    /// keep-awake when it was asserted.
+    fn apply_power_restore(&mut self, ev: &ngtm_core::power::PowerEvent) {
+        if let ngtm_core::power::PowerEvent::Restore {
+            original_plan,
+            release_awake,
+        } = ev
+        {
+            if let Some(plan) = original_plan {
+                if let Err(e) = ngtm_platform::set_scheme(plan) {
+                    self.status_msg = Some(format!("power restore: {e}"));
+                }
+            }
+            if *release_awake {
+                let _ = ngtm_platform::set_keep_awake(false);
+                self.power_tracker.mark_awake(false);
+            }
+        }
     }
 
     /// 7.3: apply one EcoQoS mode to a pid. ForceDisable also restores Normal priority
@@ -6239,6 +6325,17 @@ impl ProcessesView {
     }
 }
 
+impl Drop for ProcessesView {
+    fn drop(&mut self) {
+        // 7.4: graceful exit restores the power scheme + releases keep-awake (best
+        // effort — the OS drops the execution-state request when the process dies anyway;
+        // the scheme switch is the part that needs an explicit undo).
+        if let Some(ev) = self.power_tracker.restore_on_exit() {
+            self.apply_power_restore(&ev);
+        }
+    }
+}
+
 impl Render for ProcessesView {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         // Round 36: cache focus state for the search caret blink (pump reads it).
@@ -8677,6 +8774,8 @@ mod keyboard_tests {
                 match_path: None,
                 match_cmdline: None,
                 actions: vec![ngtm_core::rules::RuleAction::Priority(0x80)],
+                power_plan: None,
+                keep_awake: false,
             }];
             v.apply_frame(synthetic_frame(vec![sproc(pid, 0, "cmd.exe", true)]));
         });
@@ -8694,6 +8793,8 @@ mod keyboard_tests {
                 match_path: None,
                 match_cmdline: None,
                 actions: vec![ngtm_core::rules::RuleAction::Priority(0x80)],
+                power_plan: None,
+                keep_awake: false,
             }];
             v.apply_frame(synthetic_frame(vec![sproc(3_999_999, 0, "ghost.exe", true)]));
         });
@@ -8716,6 +8817,8 @@ mod keyboard_tests {
                 actions: vec![ngtm_core::rules::RuleAction::EcoQos(
                     ngtm_core::rules::EcoQosMode::ForceDisable,
                 )],
+                power_plan: None,
+                keep_awake: false,
             }];
             v.apply_frame(synthetic_frame(vec![sproc(pid, 0, "cmd.exe", true)]));
         });
@@ -8751,6 +8854,8 @@ mod keyboard_tests {
                 match_path: None,
                 match_cmdline: None,
                 actions: vec![ngtm_core::rules::RuleAction::Priority(0x80)],
+                power_plan: None,
+                keep_awake: false,
             }];
             v.apply_frame(synthetic_frame(vec![sproc(pid, 0, "cmd.exe", true)]));
             v.last_ppid_map = [(pid, 0u32)].into();
@@ -8760,6 +8865,42 @@ mod keyboard_tests {
             .read(|v, _| v.status_msg.clone().unwrap_or_default());
         assert!(msg.contains("1 matches"), "tree match count, got: {msg}");
         let _ = ngtm_platform::set_priority_class(pid, 0x20);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn keep_awake_rule_watches_and_releases_on_exit() {
+        let (_app, mut win) = open_view();
+        let mut child = spawn_busy_child();
+        let pid = child.id();
+        // keep_awake only — never touches the real power plan in tests.
+        win.update(|v, _, _| {
+            v.rules = vec![ngtm_core::rules::Rule {
+                name: "awake".into(),
+                match_name: Some("cmd.exe".into()),
+                match_path: None,
+                match_cmdline: None,
+                actions: vec![],
+                power_plan: None,
+                keep_awake: true,
+            }];
+            v.apply_frame(synthetic_frame(vec![sproc(pid, 0, "cmd.exe", true)]));
+        });
+        assert!(
+            win.read(|v, _| v.power_watch.contains_key(&pid)),
+            "watcher tracked"
+        );
+        assert!(win.read(|v, _| v.power_tracker.active()), "tracker active");
+        // The pid leaves the frame: the watcher releases and the tracker goes idle.
+        win.update(|v, _, _| {
+            v.apply_frame(synthetic_frame(vec![]));
+        });
+        assert!(
+            !win.read(|v, _| v.power_watch.contains_key(&pid)),
+            "watcher released on exit"
+        );
+        assert!(!win.read(|v, _| v.power_tracker.active()), "tracker idle");
         let _ = child.kill();
         let _ = child.wait();
     }

@@ -72,6 +72,11 @@ pub mod topology;
 pub use topology::{cpu_topology, node_core_counts, physical_core_count, physical_cores_only, smt_sibling_map, CpuSetInfo};
 
 #[cfg(windows)]
+pub mod power;
+#[cfg(windows)]
+pub use power::{active_scheme, parse_guid, set_keep_awake, set_scheme};
+
+#[cfg(windows)]
 pub mod rule_actions;
 #[cfg(windows)]
 pub use rule_actions::{

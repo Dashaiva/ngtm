@@ -58,6 +58,11 @@ pub struct Rule {
     /// Case-insensitive substring of the command line.
     pub match_cmdline: Option<String>,
     pub actions: Vec<RuleAction>,
+    /// 7.4: switch the active power scheme to this GUID while any matched pid is alive
+    /// (ref-counted; the last exit restores the original).
+    pub power_plan: Option<String>,
+    /// 7.4: inhibit sleep while any matched pid is alive (ref-counted).
+    pub keep_awake: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +228,8 @@ pub fn parse_rules(text: &str) -> Vec<Rule> {
                 match_path: None,
                 match_cmdline: None,
                 actions: Vec::new(),
+                power_plan: None,
+                keep_awake: false,
             });
             continue;
         }
@@ -261,6 +268,10 @@ pub fn parse_rules(text: &str) -> Vec<Rule> {
                         if let Some(v) = EcoQosMode::parse(val) {
                             r.actions.push(RuleAction::EcoQos(v));
                         }
+                    }
+                    "power_plan" => r.power_plan = Some(val.to_string()),
+                    "keep_awake" => {
+                        r.keep_awake = matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
                     }
                     _ => {} // unknown key: degrade silently
                 }
@@ -335,6 +346,12 @@ pub fn render_rules(rules: &[Rule]) -> String {
                 }
             }
         }
+        if let Some(p) = &r.power_plan {
+            out.push_str(&format!("power_plan = {p}\n"));
+        }
+        if r.keep_awake {
+            out.push_str("keep_awake = true\n");
+        }
     }
     out
 }
@@ -395,15 +412,17 @@ mod tests {
             match_path: None,
             match_cmdline: Some("--watch".into()),
             actions: vec![],
+            power_plan: None,
+            keep_awake: false,
         };
         assert!(rule_matches(&r, "CODE.EXE", None, Some("code.exe --watch x")));
         assert!(!rule_matches(&r, "code.exe", None, Some("code.exe")));
         assert!(!rule_matches(&r, "other.exe", None, Some("--watch")));
         // No keys = inert.
-        let inert = Rule { name: "i".into(), match_name: None, match_path: None, match_cmdline: None, actions: vec![] };
+        let inert = Rule { name: "i".into(), match_name: None, match_path: None, match_cmdline: None, actions: vec![], power_plan: None, keep_awake: false };
         assert!(!rule_matches(&inert, "anything.exe", Some("p"), Some("c")));
         // Path glob key works alone.
-        let rp = Rule { name: "p".into(), match_name: None, match_path: Some("*\\git.exe".into()), match_cmdline: None, actions: vec![] };
+        let rp = Rule { name: "p".into(), match_name: None, match_path: Some("*\\git.exe".into()), match_cmdline: None, actions: vec![], power_plan: None, keep_awake: false };
         assert!(rule_matches(&rp, "git.exe", Some("C:\\Program Files\\Git\\git.exe"), None));
         assert!(!rule_matches(&rp, "git.exe", None, None));
     }
@@ -420,6 +439,8 @@ io_priority = low
 cpu_sets = 0-3,8
 affinity = 0xFFFF
 ecoqos = force_disable
+power_plan = {FECF727C-5E3F-4F1E-9B46-1E3F5A2B8F6C}
+keep_awake = true
 
 [broken]
 match_name = x.exe
@@ -437,6 +458,11 @@ cpu_sets = ???
         assert_eq!(rules[0].actions[2], RuleAction::SoftCpuSets(vec![0, 1, 2, 3, 8]));
         assert_eq!(rules[0].actions[3], RuleAction::HardAffinity(0xFFFF));
         assert_eq!(rules[0].actions[4], RuleAction::EcoQos(EcoQosMode::ForceDisable));
+        assert_eq!(
+            rules[0].power_plan.as_deref(),
+            Some("{FECF727C-5E3F-4F1E-9B46-1E3F5A2B8F6C}")
+        );
+        assert!(rules[0].keep_awake);
         // "broken" has match_name but zero usable actions -> dropped.
         assert!(rules.iter().all(|r| r.name != "broken"));
         // Round-trip: render -> parse yields the same rules.
