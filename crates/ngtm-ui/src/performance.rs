@@ -1210,7 +1210,7 @@ pub fn page(
                 };
                 let kv: Vec<(&str, String)> = vec![
                     ("Adapter name:", val(&nf.adapter_name)),
-                    ("DNS name:", val(&nf.dns_name)),
+                    ("DNS:", val(&nf.dns_servers)),
                     ("Connection type:", val(&nf.conn_type)),
                     ("IPv4 address:", val(&nf.ipv4)),
                     ("IPv6 address:", val(&nf.ipv6)),

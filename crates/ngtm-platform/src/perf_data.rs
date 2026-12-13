@@ -149,7 +149,7 @@ pub struct DiskInfo {
 }
 
 /// One network adapter: PDH instance name (= `MIB_IF_ROW2.Description`), link speed,
-/// and the TM-parity identity fields (connection name, type, addresses, DNS name).
+/// and the TM-parity identity fields (connection name, type, addresses, DNS servers).
 #[derive(Debug, Clone)]
 pub struct NetInfo {
     pub name: String,
@@ -162,8 +162,9 @@ pub struct NetInfo {
     pub ipv4: String,
     /// Preferred global IPv6 (2000::/3), else first non-link-local/ULA.
     pub ipv6: String,
-    /// Host DNS name (COMPUTERNAME) - TM's per-adapter "DNS name" field.
-    pub dns_name: String,
+    /// Primary configured DNS server for this adapter (DhcpNameServer, else static
+    /// NameServer); empty when the adapter has no DNS configured.
+    pub dns_servers: String,
 }
 
 /// One GPU (deduped display devices). EnumDisplayDevices exposes no adapter LUID, so PDH
@@ -681,7 +682,6 @@ fn nets_static() -> Vec<NetInfo> {
             }
         }
     }
-    let dns_name = std::env::var("COMPUTERNAME").unwrap_or_default();
     let mut out = Vec::new();
     // SAFETY: GetIfTable2 fills the table pointer on success; FreeMibTable releases it
     // (same pattern as windows.rs sample_net_split).
@@ -715,7 +715,7 @@ fn nets_static() -> Vec<NetInfo> {
                         .or_else(|| v6_other.get(&up))
                         .cloned()
                         .unwrap_or_default(),
-                    dns_name: dns_name.clone(),
+                    dns_servers: net_dns_servers(&key),
                 });
             }
             FreeMibTable(table as *const c_void);
@@ -757,6 +757,62 @@ fn guid_str(g: &windows_sys::core::GUID) -> String {
         g.data4[6],
         g.data4[7]
     )
+}
+
+/// Primary configured DNS server for an adapter (registry Tcpip\Parameters\Interfaces\
+/// {guid}): DhcpNameServer (DHCP-assigned, space-separated) else NameServer (static).
+fn net_dns_servers(guid: &str) -> String {
+    let path = format!(
+        "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\{}",
+        guid
+    );
+    let mut out = String::new();
+    // SAFETY: fixed HKLM path, bounded stack buffer; RegCloseKey on every open.
+    unsafe {
+        let mut hkey = mem::zeroed();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            pw(&path).as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        ) == 0
+        {
+            let mut buf = [0u16; 256];
+            let mut len = (buf.len() * 2) as u32;
+            let mut ty = 0u32;
+            if RegQueryValueExW(
+                hkey,
+                pw("DhcpNameServer").as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut len,
+            ) == 0
+                && ty == 1
+            {
+                out = wide(&buf);
+            }
+            if out.is_empty() {
+                let mut len = (buf.len() * 2) as u32;
+                if RegQueryValueExW(
+                    hkey,
+                    pw("NameServer").as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    buf.as_mut_ptr() as *mut u8,
+                    &mut len,
+                ) == 0
+                    && ty == 1
+                {
+                    out = wide(&buf);
+                }
+            }
+            RegCloseKey(hkey);
+        }
+    }
+    // Space-separated list; the first entry is the primary resolver.
+    out.split_whitespace().next().unwrap_or("").to_string()
 }
 
 /// Connection name (what the Network Connections folder / TM call it, e.g. "Ethernet")
@@ -1403,7 +1459,7 @@ mod tests {
             );
             eprintln!(
                 "NET {:?} | adapter={:?} type={:?} v4={:?} v6={:?} dns={:?} speed={}",
-                n.name, n.adapter_name, n.conn_type, n.ipv4, n.ipv6, n.dns_name, n.speed_bps
+                n.name, n.adapter_name, n.conn_type, n.ipv4, n.ipv6, n.dns_servers, n.speed_bps
             );
         }
         assert!(
@@ -1411,8 +1467,8 @@ mod tests {
             "at least one adapter has an IPv4"
         );
         assert!(
-            nets.iter().all(|n| !n.dns_name.is_empty()),
-            "DNS name (host) present"
+            nets.iter().any(|n| !n.dns_servers.is_empty()),
+            "at least one adapter has a configured DNS server"
         );
     }
 
