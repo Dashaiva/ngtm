@@ -200,7 +200,16 @@ pub fn start_pick() -> PickHandle {
             let own = std::process::id();
             let armed = std::time::Instant::now();
             let mut target: Option<u32> = None;
+            // Session phases: ARMED tracks the initial press gesture (drag-or-quick-click).
+            // A quick click (released <400 ms, no target) flips to STICKY, where hover
+            // tracking continues indefinitely and only a press+release over a window (or
+            // stop()) ends the session — the elapsed check must NOT re-run in sticky, or
+            // the crosshair cancels itself one poll after the quick-click window (owner
+            // report 2026-12-13: "stays on cancel for a second then goes back").
+            let mut sticky = false;
+            let mut pressed = false;
             while !stop2.load(Ordering::Relaxed) {
+                let down = left_button_down();
                 let pid = pid_at_cursor().filter(|p| *p != own);
                 if let Some(pid) = pid {
                     target = Some(pid);
@@ -208,10 +217,31 @@ pub fn start_pick() -> PickHandle {
                         show_highlight(rect);
                     }
                 }
-                if !left_button_down() {
-                    if let Some(ev) = pick_release_action(target, armed.elapsed().as_millis()) {
-                        let _ = tx.send(ev);
-                        break;
+                if down {
+                    if !pressed && sticky {
+                        // Fresh press in sticky: re-resolve from the cursor, don't keep a
+                        // stale target (clicking NGTM itself must not re-jump to the last
+                        // hovered window).
+                        target = None;
+                    }
+                    pressed = true;
+                } else if pressed {
+                    // A press cycle just completed.
+                    pressed = false;
+                    if sticky {
+                        if let Some(pid) = target {
+                            let _ = tx.send(PickEvent::Done(pid));
+                            break;
+                        }
+                        // Clicked nothing — stay sticky.
+                    } else {
+                        match pick_release_action(target, armed.elapsed().as_millis()) {
+                            Some(ev) => {
+                                let _ = tx.send(ev);
+                                break;
+                            }
+                            None => sticky = true,
+                        }
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(40));
