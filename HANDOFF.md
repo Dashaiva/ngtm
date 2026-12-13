@@ -1,6 +1,26 @@
 # NGTM — Handoff
 
-## Current state (2026-12-13) — round 23 (tray icon full-bleed)
+## Current state (2026-12-13) — round 24 (network DNS field)
+
+- **Round 24 (owner 02:03):** network page kv column: "DNS name:" (was COMPUTERNAME,
+  same host value on every adapter) → "DNS:" showing the adapter's configured DNS
+  server. New `net_dns_servers(guid)` in perf_data.rs reads
+  `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{guid}` →
+  DhcpNameServer (DHCP, space-separated) else NameServer (static); first token =
+  primary resolver. NetInfo field `dns_name` → `dns_servers`; test now asserts
+  `any` adapter has one (virtual adapters may not). Commit **4ac95b7**, pid **16500**.
+- Owner also asked (analysis only, not built): CPU page feature gaps vs the Task
+  Manager reference image (which is TM's GPU pane) + implementation plan. Data
+  sources verified on this machine: PDH `\GPU Engine(*)\Utilization Percentage`
+  exposes per-engine instances (`engtype_3d/copy/videodecode/videoencode/security/
+  vr/...`, 437 samples); `\GPU Adapter Memory(*)` Dedicated/Shared Usage + Total
+  Committed; Win32_VideoController DriverVersion/DriverDate/PNPDeviceID; GPU temps
+  need nvidia-smi (no public PDH/WMI); hardware-reserved memory has no public API.
+  Our CPU page is at TM parity (utilization/speed/processes/threads/handles/uptime/
+  base speed/sockets/cores/logical/virtualization/L1-L3 caches + Total/PerCore
+  toggle); only diff vs TM: live % overlay top-right of the graph.
+
+## Previous state — round 23 (tray icon full-bleed)
 
 - **Round 23 (owner 01:49):** owner confirmed logo alignment good; tray icon now
   renders but is tiny — the .ico artwork only filled ~50% of each canvas (16x16
