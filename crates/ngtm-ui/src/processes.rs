@@ -532,6 +532,8 @@ const AUTOFIT_BUFFER: f32 = 4.0;
 /// Sized for icon (16) + gap + label at SECONDARY: "Run new task" ≈ 78px text, "End task" ≈ 52.
 const TB_BTN_RUN_W: f32 = 124.0;
 const TB_BTN_END_W: f32 = 100.0;
+/// Freeze toggle (5.1): "Unfreeze" is the longer label; the width fits it.
+const TB_BTN_FREEZE_W: f32 = 92.0;
 /// "Run new task" dialog width (px); height is computed from the fixed row heights below.
 const RUN_DLG_W: f32 = 440.0;
 /// Run-dialog row heights (px): title / input / checkbox / buttons + panel padding. The
@@ -561,8 +563,8 @@ const SETTINGS_DLG_H: f32 = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S8
     + SETTINGS_LABEL_H + tokens::spacing::S4 + SETTINGS_SWATCH + tokens::spacing::S16
     + SETTINGS_LABEL_H + tokens::spacing::S4 + tokens::heights::CTRL_MD + tokens::spacing::S12
     + SETTINGS_LABEL_H + tokens::spacing::S4 + tokens::heights::CTRL_MD + tokens::spacing::S12
-    // Keyboard shortcuts (3.2b): label + four rows + hint caption.
-    + SETTINGS_LABEL_H + tokens::spacing::S4 + SETTINGS_KEY_ROW_H * 4.0 + tokens::spacing::S12
+    // Keyboard shortcuts (3.2b): label + one row per action + hint caption.
+    + SETTINGS_LABEL_H + tokens::spacing::S4 + SETTINGS_KEY_ROW_H * settings::Action::COUNT as f32 + tokens::spacing::S12
     + SETTINGS_HINT_H + tokens::spacing::S12
     // Toolbar layout (3.2b): label + two toggle rows.
     + SETTINGS_LABEL_H + tokens::spacing::S4 + SETTINGS_KEY_ROW_H * 2.0 + tokens::spacing::S12
@@ -1293,8 +1295,19 @@ impl ProcessesView {
             });
         }
 
-        self.natural = rows;
-        self.resort_rows();
+        // 5.1 Freeze list: while frozen (the setting, or a context menu is open — the
+        // menu-open auto-freeze keeps rows under the cursor from sliding away), the row
+        // order stays locked: numbers update in place, vanished rows drop, new pids append
+        // at the end. Unfrozen resumes normal grouping + sort.
+        let frozen = self.settings.freeze_list || self.menu.is_some();
+        if frozen && !self.rows.is_empty() {
+            let merged = Self::freeze_merge(&self.rows, rows);
+            self.natural = merged.clone();
+            self.rows = merged;
+        } else {
+            self.natural = rows;
+            self.resort_rows();
+        }
         // Prune the icon cache to live pids (pid reuse would otherwise pin a stale icon).
         let live: HashSet<u32> = self.rows.iter().map(|r| r.pid).collect();
         self.icons.retain(|pid, _| live.contains(pid));
@@ -1326,6 +1339,56 @@ impl ProcessesView {
         if let Some(spec) = self.sort {
             resort_rows_impl(&mut self.rows, spec);
         }
+    }
+
+    /// 5.1 Freeze merge: keep the old row order (the pid sequence) while refreshing the
+    /// numeric cells from the new frame. Section headers refresh in place (counts track
+    /// the fresh frame), vanished rows drop, and pids absent from the old order append at
+    /// the end in fresh order. Pure + unit-tested.
+    fn freeze_merge(old: &[Row], new: Vec<Row>) -> Vec<Row> {
+        let mut by_pid: HashMap<u32, &Row> = HashMap::with_capacity(new.len());
+        for r in &new {
+            if r.pid != 0 {
+                by_pid.insert(r.pid, r);
+            }
+        }
+        let mut out: Vec<Row> = Vec::with_capacity(new.len());
+        let mut seen: HashSet<u32> = HashSet::with_capacity(new.len());
+        for r in old {
+            match r.kind {
+                RowKind::AppsHeader | RowKind::BackgroundHeader => {
+                    if let Some(h) = new.iter().find(|n| n.kind == r.kind) {
+                        out.push(h.clone());
+                    }
+                }
+                _ => {
+                    if let Some(n) = by_pid.get(&r.pid) {
+                        seen.insert(r.pid);
+                        out.push((*n).clone());
+                    }
+                    // Vanished pid: dropped (the frozen order never resurrects ghosts).
+                }
+            }
+        }
+        // New pids (never seen in the frozen order) append at the end, fresh order.
+        for r in new {
+            if r.pid != 0 && !seen.contains(&r.pid) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// 5.1 Freeze toggle: flips the persisted state (toolbar button + F5/default action).
+    /// The status bar confirms; the toolbar button tints while frozen.
+    fn toggle_freeze(&mut self, cx: &mut gpui::Context<Self>) {
+        self.settings.freeze_list = !self.settings.freeze_list;
+        self.status_msg = Some(if self.settings.freeze_list {
+            "list frozen — row order locked".to_string()
+        } else {
+            "list unfrozen".to_string()
+        });
+        self.apply_settings(cx);
     }
 
     /// Phase 4.1b: the Net cell for a pid. Worker on: the snapshot reading, or observed
@@ -2048,6 +2111,9 @@ impl ProcessesView {
                         self.request_efficiency(pid, eco != Some(true));
                     }
                 }
+            }
+            settings::Action::FreezeList => {
+                self.toggle_freeze(cx);
             }
         }
         cx.notify();
@@ -5195,6 +5261,33 @@ impl Render for ProcessesView {
             if self.settings.show_end_button {
                 page_actions = page_actions.child(end_btn);
             }
+            // 5.1 Freeze toggle: always present on the Processes page; the active state
+            // tints the button (accent border + wash) so the frozen state is unmistakable.
+            let frozen = self.settings.freeze_list;
+            let mut freeze_btn = div()
+                .id("btn-freeze")
+                .w(px(TB_BTN_FREEZE_W))
+                .h(px(tokens::heights::CTRL_MD))
+                .rounded(px(tokens::radii::R8))
+                .border_1()
+                .border_color(rgb(if frozen { theme.accent } else { theme.line_strong }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(if frozen { theme.accent } else { theme.text }))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child(if frozen { "Unfreeze" } else { "Freeze" });
+            if frozen {
+                freeze_btn = freeze_btn.bg(rgb(theme.accent_wash));
+            }
+            freeze_btn = freeze_btn.on_mouse_down(MouseButton::Left, cx.listener(
+                |this, _, _, cx| {
+                    this.toggle_freeze(cx);
+                },
+            ));
+            page_actions = page_actions.child(freeze_btn);
             page_actions
         } else {
             // Performance/Startup/…: no primary page actions yet — empty trailing slot (the
@@ -5909,8 +6002,8 @@ mod run_dialog_tests {
     use super::test_harness::{open_view, WIN_H};
     use super::*;
 
-    const RUN_BTN_X: f32 = 674.0;
-    const END_BTN_X: f32 = 794.0;
+    const RUN_BTN_X: f32 = 574.0;
+    const END_BTN_X: f32 = 694.0;
     const TB_Y: f32 = 24.0;
     const CHK_X: f32 = 255.0;
     const CHK_Y: f32 = 314.0;
@@ -6562,12 +6655,12 @@ mod settings_tests {
     // toolbar toggles, Done. The dialog grew (keyboard shortcuts + toolbar layout), so every
     // y shifted up when the taller dialog re-centers.
     const KEY_ROW_END_X: f32 = 400.0;
-    const KEY_ROW_END_Y: f32 = 344.0;
+    const KEY_ROW_END_Y: f32 = 333.0;
     const TOGGLE_RUN_X: f32 = 400.0;
-    const TOGGLE_RUN_Y: f32 = 492.0;
-    const TOGGLE_END_Y: f32 = 514.0;
+    const TOGGLE_RUN_Y: f32 = 503.0;
+    const TOGGLE_END_Y: f32 = 525.0;
     const DONE_X: f32 = 580.0;
-    const DONE_Y: f32 = 552.0;
+    const DONE_Y: f32 = 563.0;
 
     /// Keep test writes out of the real %APPDATA% (the gear test changes nothing, so it
     /// needs no override; the change test redirects the path BEFORE any change).
@@ -9350,6 +9443,134 @@ mod group_gradient_tests {
         assert_eq!(win.read(|v, _| v.hover_group), Some(10));
         phase(&mut win, 100.0); // Apps section header — clears
         assert_eq!(win.read(|v, _| v.hover_group), None, "header hover clears the group");
+    }
+}
+
+#[cfg(test)]
+mod freeze_tests {
+    use super::test_harness::{open_view, sproc, synthetic_frame};
+    use super::*;
+
+    fn row(kind: RowKind, pid: u32, cpu: f64) -> Row {
+        Row {
+            kind,
+            pid,
+            depth: 0,
+            name: format!("p{pid}"),
+            friendly: None,
+            cpu,
+            mem_mib: 1.0,
+            disk: 0.0,
+            net: None,
+            count: 0,
+        }
+    }
+
+    /// Pure merge contract: order locked, numbers refreshed, ghosts dropped, newcomers
+    /// appended, headers kept in place with fresh counts.
+    #[test]
+    fn freeze_merge_locks_order_and_refreshes_numbers() {
+        let old = vec![
+            row(RowKind::AppsHeader, 0, 0.0),
+            row(RowKind::AppRoot, 10, 50.0),
+            row(RowKind::Proc, 20, 30.0),
+            row(RowKind::BackgroundHeader, 0, 0.0),
+            row(RowKind::Proc, 30, 10.0),
+        ];
+        // Fresh frame: cpu swapped between 10 and 20, pid 30 gone, pid 40 new.
+        let new = vec![
+            row(RowKind::AppsHeader, 0, 0.0),
+            row(RowKind::AppRoot, 10, 5.0),
+            row(RowKind::Proc, 20, 60.0),
+            row(RowKind::BackgroundHeader, 0, 0.0),
+            row(RowKind::Proc, 40, 99.0),
+        ];
+        let merged = ProcessesView::freeze_merge(&old, new);
+        let pids: Vec<u32> = merged.iter().map(|r| r.pid).collect();
+        // 30 vanished (dropped); 40 appended AFTER the frozen rows; headers stay put.
+        assert_eq!(pids, vec![0, 10, 20, 0, 40]);
+        assert_eq!(merged[1].cpu, 5.0, "numbers refresh in place");
+        assert_eq!(merged[2].cpu, 60.0);
+        assert_eq!(merged.last().unwrap().cpu, 99.0);
+        assert_eq!(merged[0].kind, RowKind::AppsHeader);
+        assert_eq!(merged[3].kind, RowKind::BackgroundHeader);
+    }
+
+    /// The frozen setting holds row order across frames whose CPU values would reorder.
+    #[test]
+    fn freeze_setting_holds_row_order_across_frames() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| v.sampler.shutdown());
+        win.update(|v, _, cx| {
+            v.active_page = "Processes".to_string();
+            v.settings.freeze_list = true;
+            v.apply_frame(synthetic_frame(vec![
+                sproc(10, 1, "heavy.exe", false),
+                sproc(20, 1, "light.exe", false),
+            ]));
+            let before = v.rows.iter().map(|r| r.pid).collect::<Vec<_>>();
+            assert!(!before.is_empty());
+            // Fresh frame in the opposite enumeration order: frozen => order must hold.
+            v.apply_frame(synthetic_frame(vec![
+                sproc(20, 1, "light.exe", false),
+                sproc(10, 1, "heavy.exe", false),
+            ]));
+            let after = v.rows.iter().map(|r| r.pid).collect::<Vec<_>>();
+            assert_eq!(before, after, "frozen order must survive a reordering frame");
+            cx.notify();
+        });
+        win.draw();
+    }
+
+    /// Auto-freeze: while a context menu is open, incoming frames must not reorder rows
+    /// (the cursor stays on its row), even without the setting.
+    #[test]
+    fn open_menu_auto_freezes_row_order() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| v.sampler.shutdown());
+        win.update(|v, _, cx| {
+            v.active_page = "Processes".to_string();
+            v.settings.freeze_list = false;
+            v.apply_frame(synthetic_frame(vec![
+                sproc(10, 1, "a.exe", false),
+                sproc(20, 1, "b.exe", false),
+            ]));
+            // Open a menu on a row.
+            v.menu = Some(MenuState {
+                target: MenuTarget::Process {
+                    pid: 10,
+                    name: "a.exe".to_string(),
+                    is_app: false,
+                    eco: None,
+                },
+                x: 100.0,
+                y: 100.0,
+            });
+            let before = v.rows.iter().map(|r| r.pid).collect::<Vec<_>>();
+            v.apply_frame(synthetic_frame(vec![
+                sproc(20, 1, "b.exe", false),
+                sproc(10, 1, "a.exe", false),
+            ]));
+            let after = v.rows.iter().map(|r| r.pid).collect::<Vec<_>>();
+            assert_eq!(before, after, "menu-open must auto-freeze the order");
+            cx.notify();
+        });
+        win.draw();
+    }
+
+    /// The F5 default binding flips the persisted freeze state through the real dispatch.
+    #[test]
+    fn f5_binding_toggles_freeze_and_persists() {
+        let (_app, mut win) = open_view();
+        win.simulate_mouse_down(point(px(400.0), px(150.0)), MouseButton::Left); // focus
+        win.update(|v, _, _| v.sampler.shutdown());
+        win.simulate_keystroke("f5");
+        assert!(
+            win.read(|v, _| v.settings.freeze_list),
+            "F5 must toggle freeze (default binding)"
+        );
+        win.simulate_keystroke("f5");
+        assert!(!win.read(|v, _| v.settings.freeze_list), "F5 toggles back");
     }
 }
 

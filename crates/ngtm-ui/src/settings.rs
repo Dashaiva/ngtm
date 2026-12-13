@@ -135,15 +135,18 @@ pub enum Action {
     FocusSearch,
     /// Toggle efficiency mode on the selection. Default: unassigned.
     Efficiency,
+    /// Freeze/unfreeze the process list order (5.1). Default: F5.
+    FreezeList,
 }
 
 impl Action {
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 5;
     pub const ALL: [Action; Self::COUNT] = [
         Action::EndTask,
         Action::RunNewTask,
         Action::FocusSearch,
         Action::Efficiency,
+        Action::FreezeList,
     ];
 
     /// Persistence token — the ini key is `key_<id>`.
@@ -153,6 +156,7 @@ impl Action {
             Self::RunNewTask => "run_new_task",
             Self::FocusSearch => "focus_search",
             Self::Efficiency => "efficiency",
+            Self::FreezeList => "freeze_list",
         }
     }
 
@@ -163,6 +167,7 @@ impl Action {
             Self::RunNewTask => "Run new task",
             Self::FocusSearch => "Focus search",
             Self::Efficiency => "Efficiency mode",
+            Self::FreezeList => "Freeze list",
         }
     }
 
@@ -171,6 +176,7 @@ impl Action {
         match self {
             Self::EndTask => Some("delete"),
             Self::FocusSearch => Some("ctrl+f"),
+            Self::FreezeList => Some("f5"),
             Self::RunNewTask => None,
             Self::Efficiency => None,
         }
@@ -257,6 +263,8 @@ pub struct Settings {
     pub show_run_button: bool,
     /// Layout editor (3.2b): whether the toolbar shows the "End task" button.
     pub show_end_button: bool,
+    /// Freeze-list state (5.1): row order locked; numbers still update in place.
+    pub freeze_list: bool,
     /// Remappable shortcuts (3.2), indexed by [`Action`] as usize; `None` = unassigned.
     pub bindings: [Option<KeyChord>; Action::COUNT],
 }
@@ -274,6 +282,7 @@ impl Default for Settings {
             nav: NavStyle::Expanded,
             show_run_button: true,
             show_end_button: true,
+            freeze_list: false,
             bindings,
         }
     }
@@ -315,6 +324,7 @@ impl Settings {
                 "nav" => s.nav = NavStyle::parse(value),
                 "show_run_task" => s.show_run_button = parse_bool(value, true),
                 "show_end_task" => s.show_end_button = parse_bool(value, true),
+                "freeze_list" => s.freeze_list = parse_bool(value, false),
                 "accent" => {
                     if let Some(color) = parse_hex(value) {
                         if tokens::accents::ALL.contains(&color) {
@@ -331,13 +341,14 @@ impl Settings {
     /// The serialized form (round-trips through [`Settings::parse`]).
     pub fn to_string_form(&self) -> String {
         let mut out = format!(
-            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\nshow_run_task={}\nshow_end_task={}\n",
+            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\nshow_run_task={}\nshow_end_task={}\nfreeze_list={}\n",
             self.theme_mode.as_str(),
             self.accent,
             self.density.as_str(),
             self.nav.as_str(),
             self.show_run_button,
-            self.show_end_button
+            self.show_end_button,
+            self.freeze_list
         );
         for action in Action::ALL {
             let chord = self.bindings[action as usize]
@@ -532,6 +543,19 @@ mod tests {
         assert_eq!(s.bindings[Action::FocusSearch as usize], KeyChord::parse("ctrl+f"));
         assert_eq!(s.bindings[Action::RunNewTask as usize], None);
         assert_eq!(s.bindings[Action::Efficiency as usize], None);
+        // 5.1: Freeze list defaults to F5.
+        assert_eq!(s.bindings[Action::FreezeList as usize], KeyChord::parse("f5"));
+    }
+
+    #[test]
+    fn freeze_list_state_round_trips_and_degrades() {
+        let s = Settings::default();
+        assert!(!s.freeze_list, "default: unfrozen");
+        let frozen = Settings { freeze_list: true, ..Settings::default() };
+        assert_eq!(Settings::parse(&frozen.to_string_form()), frozen);
+        // Lenient: garbage keeps the default.
+        assert!(!Settings::parse("freeze_list=maybe\n").freeze_list);
+        assert!(Settings::parse("freeze_list=1\n").freeze_list);
     }
 
     #[test]
