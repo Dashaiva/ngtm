@@ -45,6 +45,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_System_RemoteDesktop",
     "Win32_System_LibraryLoader",
+    "Win32_System_DataExchange",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",

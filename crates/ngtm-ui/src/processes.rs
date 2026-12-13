@@ -4099,9 +4099,10 @@ impl ProcessesView {
         // 4 items + a separator; the services menu (2.c2) has 3 items, no separator.
         let est_h = match &menu.target {
             MenuTarget::Process { .. } => {
-                // 6 items + two separators: End task/tree/End process | Efficiency mode |
-                // Open file location, Create dump file (owner round 29 TM parity).
-                header_h + 6.0 * item_h + 2.0 * sep_h + pad_h
+                // 10 items + three separators: End task/tree/End process | Efficiency mode |
+                // Open file location, Create dump file | Copy path/command line/PID |
+                // Open Folder in Terminal (owner round 30: appended — earlier positions kept).
+                header_h + 10.0 * item_h + 3.0 * sep_h + pad_h
             }
             // 5 items + separator: Start/Stop/Restart | Open services, Go to details.
             MenuTarget::Service { .. } => header_h + 5.0 * item_h + sep_h + pad_h,
@@ -4251,6 +4252,75 @@ impl ProcessesView {
                     cx.notify();
                 });
                 panel = panel.child(self.menu_item("Create dump file", false, dump_l));
+                // 6.6: clipboard + terminal hooks (appended after the round-29 items so
+                // existing menu positions never shift).
+                panel = panel.child(
+                    div()
+                        .h(px(1.0))
+                        .mx(px(tokens::spacing::S8))
+                        .my(px(tokens::spacing::S4))
+                        .bg(rgb(theme.line)),
+                );
+                let cp_path_pid = pid;
+                let cp_path_l = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    match exe_path_of_pid(cp_path_pid) {
+                        Some(p) => match ngtm_platform::shell::set_clipboard_text(&p) {
+                            Ok(()) => this.status_msg = Some("copied path".to_string()),
+                            Err(e) => this.status_msg = Some(format!("copy path: {e}")),
+                        },
+                        None => {
+                            this.status_msg =
+                                Some("no executable path for this process".to_string())
+                        }
+                    }
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Copy path", false, cp_path_l));
+                let cp_cmd_pid = pid;
+                let cp_cmd_l = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    match ngtm_platform::details_of_pid(cp_cmd_pid).command_line {
+                        Some(cmd) => match ngtm_platform::shell::set_clipboard_text(&cmd) {
+                            Ok(()) => this.status_msg = Some("copied command line".to_string()),
+                            Err(e) => this.status_msg = Some(format!("copy command line: {e}")),
+                        },
+                        None => this.status_msg = Some("command line unavailable".to_string()),
+                    }
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Copy command line", false, cp_cmd_l));
+                let cp_pid_val = pid;
+                let cp_pid_l = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    match ngtm_platform::shell::set_clipboard_text(&cp_pid_val.to_string()) {
+                        Ok(()) => this.status_msg = Some("copied PID".to_string()),
+                        Err(e) => this.status_msg = Some(format!("copy PID: {e}")),
+                    }
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Copy PID", false, cp_pid_l));
+                let term_pid = pid;
+                let term_l = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    match exe_path_of_pid(term_pid) {
+                        Some(path) => {
+                            let dir = std::path::Path::new(&path)
+                                .parent()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or(path.clone());
+                            if let Err(e) = ngtm_platform::shell::open_in_terminal(&dir) {
+                                this.status_msg = Some(format!("open terminal: {e}"));
+                            }
+                        }
+                        None => {
+                            this.status_msg =
+                                Some("no executable path for this process".to_string())
+                        }
+                    }
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Open Folder in Terminal", false, term_l));
             }
             MenuTarget::Service {
                 name,

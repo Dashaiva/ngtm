@@ -76,8 +76,23 @@
   decode) + `parse_wsl_list` + tests (live probe #[ignore]) — UI hook deferred (roadmap
   marks it optional; zero overhead when absent). Tree-view tagging deferred (Grouped is
   the default surface; Details already shows the full cmdline).
-- **Next:** 6.6 --json CLI (+ context-menu hooks check). Then FULL suite + single
-  phase-end deploy.
+- **6.6 --json CLI + context-menu hooks (this round, commit pending):** core adds
+  `json_escape`/`json_str` (RFC 8259, zero-dep). `main.rs`: a `--json` flag anywhere in
+  args switches `--list`/`--tree` to JSON and adds modes `--ports [json]`, `--locks <path>
+  [json]` (deep scan, 2 s budget), `--inspect <pid> [json]` (details+PEB+threads+wait-cycle).
+  New `crates/ngtm-app/tests/cli_json.rs` — CARGO_BIN_EXE_ngtm runs the real binary, a
+  minimal structural RFC 8259 validator + 4 tests (list/tree/ports shape + validator
+  self-check on malformed input). Platform `shell.rs`: `set_clipboard_text` (Win32
+  DataExchange CF_UNICODETEXT=13/GMEM_MOVEABLE=2 GlobalAlloc→clipboard owns the HGLOBAL;
+  `Win32_System_DataExchange` feature added to the workspace) + `open_in_terminal` (wt.exe
+  -d dir, cmd /k cd fallback) + hermetic tests (clipboard round-trip, empty-path guard).
+  UI: process context menu appends Copy path / Copy command line / Copy PID / Open Folder
+  in Terminal AFTER "Create dump file" (earlier positions never shift); est_h formula for
+  the Process arm updated 6→10 items, 2→3 separators. gpui 0.3 has no entity-listener
+  clipboard, so copy goes straight to Win32. Suites: core 34/0/1, platform 97/0/13,
+  ui 227/0/1, app cli_json 4/0.
+- **Next:** FULL suite once (core+platform+ui+app), then single phase-end deploy
+  (Stop-Process ngtm, release build, schtasks /Run "NGTM"), then final phase report.
 
 ## Current state (2026-12-13) — round 30 (post-roadmap Phase 5: power-user UX)
 

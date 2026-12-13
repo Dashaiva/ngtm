@@ -29,6 +29,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_T,
 };
@@ -183,6 +187,84 @@ pub fn open_in_explorer(path: &str, select: bool) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("explorer refused (code {})", ret as isize))
+    }
+}
+
+/// 6.6: open a folder in a terminal — Windows Terminal when present, classic cmd
+/// otherwise (menu "Open Folder in Terminal"). Best-effort: Err only when the shell
+/// refuses both.
+pub fn open_in_terminal(dir: &str) -> Result<(), String> {
+    if dir.trim().is_empty() {
+        return Err("no path".to_string());
+    }
+    // SAFETY: buffers are NUL-terminated and outlive the call; NULL hwnd.
+    let wt = unsafe {
+        ShellExecuteW(
+            ptr::null_mut::<c_void>() as HWND,
+            wide("open").as_ptr(),
+            wide("wt.exe").as_ptr(),
+            wide(&format!("-d \"{dir}\"")).as_ptr(),
+            ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if (wt as isize) > 32 {
+        return Ok(());
+    }
+    let cmd = unsafe {
+        ShellExecuteW(
+            ptr::null_mut::<c_void>() as HWND,
+            wide("open").as_ptr(),
+            wide("cmd.exe").as_ptr(),
+            wide(&format!("/k cd /d \"{dir}\"")).as_ptr(),
+            ptr::null(),
+            1,
+        )
+    };
+    if (cmd as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!("terminal refused (wt={}, cmd={})", wt as isize, cmd as isize))
+    }
+}
+
+/// 6.6: copy text to the Windows clipboard (CF_UNICODETEXT). Direct Win32 because
+/// gpui 0.3's clipboard is reachable only from `App`, not from entity listeners.
+/// The HGLOBAL is handed to the clipboard on success (system-owned, never freed);
+/// on failure the small allocation is leaked rather than freed via a missing binding.
+/// Err only when the clipboard is locked by another app.
+pub fn set_clipboard_text(text: &str) -> Result<(), String> {
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 2;
+    let wstr: Vec<u16> = wide(text);
+    let bytes = wstr.len() * 2;
+    // SAFETY: GlobalAlloc/GMEM_MOVEABLE per clipboard contract; buffers NUL-terminated.
+    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
+    if hmem.is_null() {
+        return Err("GlobalAlloc failed".to_string());
+    }
+    let ptr = unsafe { GlobalLock(hmem) };
+    if ptr.is_null() {
+        return Err("GlobalLock failed".to_string());
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(wstr.as_ptr() as *const u8, ptr as *mut u8, bytes);
+        GlobalUnlock(hmem);
+    }
+    // SAFETY: NULL = open the clipboard for this operation; close before returning.
+    if unsafe { OpenClipboard(ptr::null_mut::<c_void>() as HWND) } == 0 {
+        return Err("clipboard busy".to_string());
+    }
+    let ok = unsafe {
+        EmptyClipboard();
+        let r = SetClipboardData(CF_UNICODETEXT, hmem);
+        CloseClipboard();
+        !r.is_null()
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("SetClipboardData failed".to_string())
     }
 }
 
@@ -607,6 +689,9 @@ fn build_tray_icon(size: usize) -> HICON {
 
 #[cfg(test)]
 mod tests {
+    // Test-only bindings (clipboard read-back); kept out of the non-test import list.
+    use windows_sys::Win32::System::DataExchange::GetClipboardData;
+    use windows_sys::Win32::System::Memory::GlobalSize;
     use super::*;
 
     #[test]
@@ -738,5 +823,42 @@ mod tests {
             1409, // ERROR_HOTKEY_ALREADY_REGISTERED
             "hotkey registration failed for an unexpected reason ( GetLastError()=={err} )"
         );
+    }
+
+    #[test]
+    fn set_clipboard_text_roundtrips() {
+        // 6.6: hermetic-ish — write a unique marker and read it straight back. The
+        // clipboard is shared desktop state; the marker keeps this test from colliding.
+        const CF_UNICODETEXT: u32 = 13;
+        let marker = format!("ngtm_clip_probe_{}", std::process::id());
+        assert!(set_clipboard_text(&marker).is_ok(), "set clipboard failed");
+        // SAFETY: open the clipboard, lock the CF_UNICODETEXT block, compare, close.
+        let read_back = unsafe {
+            if OpenClipboard(ptr::null_mut::<c_void>() as HWND) == 0 {
+                panic!("clipboard locked by another app during test");
+            }
+            let hmem = GetClipboardData(CF_UNICODETEXT);
+            let mut text = String::new();
+            if !hmem.is_null() {
+                let p = GlobalLock(hmem);
+                if !p.is_null() {
+                    let bytes = GlobalSize(hmem);
+                    let w = std::slice::from_raw_parts(p as *const u16, bytes / 2);
+                    let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+                    text = String::from_utf16_lossy(&w[..end]);
+                    GlobalUnlock(hmem);
+                }
+            }
+            CloseClipboard();
+            text
+        };
+        assert_eq!(read_back, marker);
+    }
+
+    #[test]
+    fn open_in_terminal_rejects_empty() {
+        // 6.6: the guard path is hermetic (no window spawned for an empty dir).
+        assert!(open_in_terminal("").is_err());
+        assert!(open_in_terminal("   ").is_err());
     }
 }

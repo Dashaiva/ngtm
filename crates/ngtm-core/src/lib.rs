@@ -82,6 +82,30 @@ pub fn chromium_role(cmdline: &str) -> Option<&'static str> {
     role
 }
 
+/// 6.6: RFC 8259 string escaper for the hand-written CLI JSON output (zero-dep: the
+/// CLI modes stay dependency-free). Escapes quote, backslash, and the control characters;
+/// everything else passes through as UTF-8.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A quoted, escaped JSON string literal.
+pub fn json_str(s: &str) -> String {
+    format!("\"{}\"", json_escape(s))
+}
+
 /// CPU percent of total system capacity between two samples of the same process.
 ///
 /// `wall_ns` is the elapsed wall time between the samples; `num_cpus` normalizes to a share of
@@ -842,5 +866,20 @@ mod tests {
         assert_eq!(chromium_role(""), None);
         // The flag must be a standalone token, not a substring of an argument value.
         assert_eq!(chromium_role("app.exe --msg=--type=renderer"), None);
+    }
+
+    #[test]
+    fn json_escape_rfc8259_basics() {
+        // 6.6: the CLI JSON escaper.
+        assert_eq!(json_escape("plain"), "plain");
+        assert_eq!(json_escape("a\"b"), "a\\\"b");
+        assert_eq!(json_escape("a\\b"), "a\\\\b");
+        assert_eq!(json_escape("a\nb"), "a\\nb");
+        assert_eq!(json_escape("a\tb"), "a\\tb");
+        assert_eq!(json_escape("a\u{1}b"), "a\\u0001b");
+        assert_eq!(json_str("hi"), "\"hi\"");
+        // UTF-8 passes through untouched.
+        assert_eq!(json_escape("café ✓"), "café ✓");
+        assert_eq!(json_escape(""), "");
     }
 }

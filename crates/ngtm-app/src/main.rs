@@ -22,6 +22,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     // No args => desktop launch => the UI. CLI modes are explicit.
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("--ui");
+    // 6.6: `--json` switches any supported headless mode to RFC 8259 output.
+    let json = args.iter().any(|a| a == "--json");
     match mode {
         "--bench" => {
             let n = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(50);
@@ -35,7 +37,11 @@ fn main() {
             let interval = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
             sys_watch(interval);
         }
-        "--tree" => tree(),
+        "--list" => list(json),
+        "--tree" => tree(json),
+        "--ports" => ports(json),
+        "--locks" => locks_cli(&args, json),
+        "--inspect" => inspect_cli(&args, json),
         "--ui" => ui(),
         "--svc" => svc_cli(&args),
         "--close-handle" => close_handle_cli(&args),
@@ -44,7 +50,7 @@ fn main() {
             let ticks = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
             hist(ticks);
         }
-        _ => list(),
+        _ => list(json),
     }
 }
 
@@ -52,9 +58,27 @@ fn num_cpus() -> usize {
     std::thread::available_parallelism().map(|x| x.get()).unwrap_or(1)
 }
 
-fn list() {
+fn list(json: bool) {
     let mut v = snapshot_processes();
     v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    if json {
+        // 6.6: RFC 8259 output (hand-written; ngtm-core stays zero-dep).
+        let items: Vec<String> = v
+            .iter()
+            .map(|p| {
+                format!(
+                    "{{\"pid\":{},\"ppid\":{},\"name\":{},\"threads\":{},\"mem_mib\":{:.1}}}",
+                    p.pid,
+                    p.ppid,
+                    ngtm_core::json_str(&p.name),
+                    p.threads,
+                    p.mem_mib()
+                )
+            })
+            .collect();
+        println!("{{\"processes\":[{}]}}", items.join(","));
+        return;
+    }
     println!(
         "{:<40} {:>8} {:>8} {:>8} {:>10}",
         "Name", "PID", "PPID", "Threads", "Mem"
@@ -341,9 +365,41 @@ fn claim_single_instance() -> bool {
 
 /// Tree view: Apps (one group per visible-window root, members nested) then Background
 /// processes (flat).
-fn tree() {
+fn tree(json: bool) {
     let snap = snapshot_processes();
     let g = group_processes(&snap);
+    if json {
+        // 6.6: flat member list with depth (the tree is implicit via ppid+depth).
+        let mut members: Vec<String> = Vec::new();
+        for group in &g.apps {
+            for row in &group.members {
+                members.push(format!(
+                    "{{\"pid\":{},\"ppid\":{},\"name\":{},\"depth\":{},\"mem_mib\":{:.1}}}",
+                    row.proc.pid,
+                    row.proc.ppid,
+                    ngtm_core::json_str(&row.proc.name),
+                    row.depth,
+                    row.proc.mem_mib()
+                ));
+            }
+        }
+        for p in &g.background {
+            members.push(format!(
+                "{{\"pid\":{},\"ppid\":{},\"name\":{},\"depth\":0,\"mem_mib\":{:.1}}}",
+                p.pid,
+                p.ppid,
+                ngtm_core::json_str(&p.name),
+                p.mem_mib()
+            ));
+        }
+        println!(
+            "{{\"apps\":{},\"background\":{},\"processes\":[{}]}}",
+            g.apps.len(),
+            g.background.len(),
+            members.join(",")
+        );
+        return;
+    }
 
     let apps_mem: f64 = g
         .apps
@@ -383,6 +439,137 @@ fn tree() {
         g.apps.len(),
         g.background.len()
     );
+}
+
+/// 6.6: ports mode — the live socket table (same source as the Ports tab), text or JSON.
+fn ports(json: bool) {
+    let rows = ngtm_platform::list_ports();
+    if json {
+        let items: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                format!(
+                    "{{\"proto\":{},\"local\":{},\"local_port\":{},\"remote\":{},\"remote_port\":{},\"state\":{},\"pid\":{}}}",
+                    ngtm_core::json_str(r.proto.label()),
+                    ngtm_core::json_str(&r.local),
+                    r.local_port,
+                    ngtm_core::json_str(&r.remote),
+                    r.remote_port,
+                    ngtm_core::json_str(&r.state),
+                    r.pid
+                )
+            })
+            .collect();
+        println!("{{\"ports\":[{}]}}", items.join(","));
+        return;
+    }
+    println!("{:<5} {:<25} {:>6} {:<25} {:>6} {:<12} {:>8}", "Proto", "Local", "LPort", "Remote", "RPort", "State", "PID");
+    for r in &rows {
+        println!(
+            "{:<5} {:<25} {:>6} {:<25} {:>6} {:<12} {:>8}",
+            r.proto.label(),
+            truncate(&r.local, 25),
+            r.local_port,
+            truncate(&r.remote, 25),
+            r.remote_port,
+            truncate(&r.state, 12),
+            r.pid
+        );
+    }
+    println!("-- {} sockets --", rows.len());
+}
+
+/// 6.6: locks mode — `ngtm --locks <path> [--json]`: who holds the file (fast RM path +
+/// 2 s-budgeted deep handle scan, same engine as the UI lock finder).
+fn locks_cli(args: &[String], json: bool) {
+    let Some(path) = args.get(2) else {
+        eprintln!("usage: ngtm --locks <path> [--json]");
+        std::process::exit(2);
+    };
+    let outcome = ngtm_platform::scan(path, true, Instant::now() + Duration::from_secs(2));
+    if json {
+        let deep: Vec<String> = outcome
+            .deep
+            .iter()
+            .map(|l| format!("{{\"pid\":{},\"handle\":{}}}", l.pid, l.handle))
+            .collect();
+        println!(
+            "{{\"path\":{},\"fast_pids\":[{}],\"deep\":[{}],\"deep_complete\":{}}}",
+            ngtm_core::json_str(path),
+            outcome.fast_pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(","),
+            deep.join(","),
+            outcome.deep_complete
+        );
+        return;
+    }
+    println!("lockers of {path}:");
+    for pid in &outcome.fast_pids {
+        println!("  pid {pid} (fast path)");
+    }
+    for l in &outcome.deep {
+        println!("  pid {} handle {}", l.pid, l.handle);
+    }
+    if !outcome.deep_complete {
+        println!("  (deep scan incomplete — budget exhausted)");
+    }
+    if outcome.fast_pids.is_empty() && outcome.deep.is_empty() {
+        println!("  (none found)");
+    }
+}
+
+/// 6.6: inspect mode — `ngtm --inspect <pid> [--json]`: on-demand details (command line,
+/// CWD, owner, handles, threads, wait-chain cycle flag).
+fn inspect_cli(args: &[String], json: bool) {
+    let Some(pid) = args.get(2).and_then(|s| s.parse::<u32>().ok()) else {
+        eprintln!("usage: ngtm --inspect <pid> [--json]");
+        std::process::exit(2);
+    };
+    let details = ngtm_platform::details_of_pid(pid);
+    let peb = ngtm_platform::peb_info(pid);
+    let threads = ngtm_platform::thread_snapshot(pid);
+    let cycle = ngtm_platform::wait_chains(pid).iter().any(|c| c.cycle);
+    if json {
+        let tids: Vec<String> = threads
+            .iter()
+            .map(|t| {
+                format!(
+                    "{{\"tid\":{},\"priority\":{},\"terminated\":{}}}",
+                    t.tid,
+                    t.priority,
+                    t.terminated
+                )
+            })
+            .collect();
+        println!(
+            "{{\"pid\":{},\"command_line\":{},\"cwd\":{},\"user\":{},\"handles\":{},\"private_bytes\":{},\"threads\":[{}],\"wait_cycle\":{}}}",
+            pid,
+            opt_str(details.command_line.as_deref()),
+            opt_str(peb.as_ref().and_then(|p| p.cwd.as_deref())),
+            opt_str(details.user.as_deref()),
+            opt_num(details.handle_count),
+            opt_num(details.private_bytes),
+            tids.join(","),
+            cycle
+        );
+        return;
+    }
+    println!("inspect {pid}:");
+    println!("  command line: {}", details.command_line.as_deref().unwrap_or("(unavailable)"));
+    println!("  cwd:          {}", peb.as_ref().and_then(|p| p.cwd.as_deref()).unwrap_or("(unavailable)"));
+    println!("  user:         {}", details.user.as_deref().unwrap_or("(unavailable)"));
+    println!("  handles:      {}", opt_num(details.handle_count));
+    println!("  threads:      {}{}", threads.len(), if cycle { "  (WAIT CHAIN CYCLE — deadlock)" } else { "" });
+}
+
+fn opt_str(s: Option<&str>) -> String {
+    match s {
+        Some(s) => ngtm_core::json_str(s),
+        None => "null".to_string(),
+    }
+}
+
+fn opt_num<T: std::fmt::Display>(n: Option<T>) -> String {
+    n.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string())
 }
 
 /// Run the background sampler for `ticks` frames and dump the ring-buffer history.
