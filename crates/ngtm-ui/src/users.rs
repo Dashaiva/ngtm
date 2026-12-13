@@ -51,6 +51,8 @@ pub const NO_USER: &str = "(no user)";
 /// unit tests.
 #[derive(Clone, PartialEq, Debug)]
 pub struct UserRow {
+    /// Session id — what the menu's Disconnect/Sign-off actions take.
+    pub session_id: u32,
     /// User name, or [`NO_USER`] when unassigned.
     pub user: String,
     /// Session name (`Console`, `RDP-Tcp#0`, …).
@@ -100,6 +102,7 @@ pub fn build_rows(
             }
             let (state_label, state_bright) = state_labels(s.state);
             UserRow {
+                session_id: s.id,
                 user: s.user.clone().unwrap_or_else(|| NO_USER.to_string()),
                 session: s.name.clone(),
                 state_label,
@@ -339,7 +342,7 @@ fn col_handle(idx: usize, cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
 /// One row per session: full-width hover wash with the fixed-width column strip inside,
 /// shifted by `scroll_x`. Same row pattern as the other pages (id-bearing rows for hover
 /// invalidation; no selection in v1 — no page actions yet).
-pub fn rows(theme: Theme, rows: &[UserRow], cols: &TabCols<6>, density: crate::settings::Density, _cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
+pub fn rows(theme: Theme, rows: &[UserRow], cols: &TabCols<6>, density: crate::settings::Density, cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
     let mut col = div().w_full().flex().flex_col();
 
     if rows.is_empty() {
@@ -435,6 +438,12 @@ pub fn rows(theme: Theme, rows: &[UserRow], cols: &TabCols<6>, density: crate::s
                 .flex()
                 .items_center()
                 .hover(|d| d.bg(rgb(theme.wash)))
+                .on_mouse_down(MouseButton::Right, cx.listener(
+                    move |this, event: &MouseDownEvent, _, cx| {
+                        this.user_menu_at(idx, event.position.x.as_f32(), event.position.y.as_f32());
+                        cx.notify();
+                    },
+                ))
                 .child(inner),
         );
     }
@@ -516,6 +525,7 @@ mod tests {
 
     fn row(user: &str, session_name: &str, state: &'static str, bright: bool, procs: usize, cpu: f64, mem: f64) -> UserRow {
         UserRow {
+            session_id: 0,
             user: user.to_string(),
             session: session_name.to_string(),
             state_label: state,

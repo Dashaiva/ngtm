@@ -10,6 +10,7 @@ use std::ptr;
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSActive, WTSConnected, WTSConnectQuery, WTSDisconnected, WTSDown, WTSIdle, WTSInit,
     WTSListen, WTSReset, WTSShadow, WTSFreeMemory, WTSEnumerateSessionsExW, WTS_SESSION_INFO_1W,
+    WTSDisconnectSession, WTSLogoffSession,
 };
 
 /// Connection state of a session (maps `WTS_CONNECTSTATE_CLASS`; states without a
@@ -116,6 +117,45 @@ pub fn list_sessions() -> Vec<SessionInfo> {
         WTSFreeMemory(info as *mut c_void);
         out
     }
+}
+
+/// Disconnect a session (owner round 29, Users-tab TM parity): the session stays logged
+/// in but releases its console/remote surface. `bWaitForDisconnect=false` — fire and
+/// forget, matching TM. Fails when the session is already disconnected or the caller
+/// lacks rights (R6: the UI surfaces the error string).
+///
+/// # Safety consideration
+/// Caller must not pass the current process's own session (the UI guards this).
+pub fn disconnect_session(session_id: u32) -> Result<(), String> {
+    // SAFETY: null server = local machine; documented bool semantics; no buffers involved.
+    let ok = unsafe { WTSDisconnectSession(ptr::null_mut(), session_id, 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(last_error("disconnect session"))
+    }
+}
+
+/// Log off a session completely (owner round 29): terminates every process in it.
+/// `bWaitForLogoff=false` — fire and forget, matching TM.
+///
+/// # Safety consideration
+/// Caller must not pass the current process's own session (the UI guards this).
+pub fn logoff_session(session_id: u32) -> Result<(), String> {
+    // SAFETY: null server = local machine; documented bool semantics; no buffers involved.
+    let ok = unsafe { WTSLogoffSession(ptr::null_mut(), session_id, 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(last_error("logoff session"))
+    }
+}
+
+/// `GetLastError` mapped to a string (the WTS calls report nothing else).
+fn last_error(what: &str) -> String {
+    // SAFETY: GetLastError reads thread-local error state right after the failed call.
+    let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    format!("{what} failed (winerror {code})")
 }
 
 #[cfg(test)]

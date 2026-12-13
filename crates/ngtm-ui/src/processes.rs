@@ -786,6 +786,15 @@ enum MenuTarget {
         can_toggle: bool,
         path: String,
     },
+    /// User session row (owner round 29): Disconnect / Sign off via the WTS API.
+    /// Gating is precomputed at open — the own-session guard and state checks stay
+    /// out of the menu arm.
+    User {
+        user: String,
+        session_id: u32,
+        can_disconnect: bool,
+        can_logoff: bool,
+    },
 }
 
 /// Context-menu state: the target + where to anchor the panel.
@@ -1660,6 +1669,55 @@ impl ProcessesView {
             Ok(()) => {}
             Err(e) => self.status_msg = Some(format!("open file location: {e}")),
         }
+        cx.notify();
+    }
+
+    /// Open the context menu for a Users row (wired from `users_page::rows`). Gating:
+    /// Disconnect needs a live surface (Active/Connected/Idle); Sign off needs an
+    /// assigned user and a non-Listen/Down session; both grey out on the process's
+    /// own session (TM never lets you kill the session you sit in).
+    pub(crate) fn user_menu_at(&mut self, idx: usize, x: f32, y: f32) {
+        let Some(row) = self.users.as_deref().and_then(|r| r.get(idx)) else {
+            return;
+        };
+        let own_sid = session_of_pid(std::process::id());
+        let own = row.session_id == own_sid;
+        let can_disconnect =
+            !own && matches!(row.state_label, "Active" | "Connected" | "Idle");
+        let can_logoff = !own
+            && row.user != crate::users::NO_USER
+            && !matches!(row.state_label, "Listen" | "Down");
+        self.menu = Some(MenuState {
+            target: MenuTarget::User {
+                user: row.user.clone(),
+                session_id: row.session_id,
+                can_disconnect,
+                can_logoff,
+            },
+            x,
+            y,
+        });
+    }
+
+    /// Users menu action: disconnect or sign off a session, then re-snapshot the page.
+    fn user_menu_action(&mut self, session_id: u32, disconnect: bool, cx: &mut gpui::Context<Self>) {
+        self.menu = None;
+        let res = if disconnect {
+            ngtm_platform::users::disconnect_session(session_id)
+        } else {
+            ngtm_platform::users::logoff_session(session_id)
+        };
+        match res {
+            Ok(()) => {
+                self.status_msg = Some(if disconnect {
+                    format!("session {session_id} disconnecting")
+                } else {
+                    format!("session {session_id} signing off")
+                });
+            }
+            Err(e) => self.status_msg = Some(e),
+        }
+        self.load_users();
         cx.notify();
     }
 
@@ -3108,6 +3166,7 @@ impl ProcessesView {
             // 5 items + separator: Start/Stop/Restart | Open services, Go to details.
             MenuTarget::Service { .. } => header_h + 5.0 * item_h + sep_h + pad_h,
             MenuTarget::Startup { .. } => header_h + 2.0 * item_h + sep_h + pad_h,
+            MenuTarget::User { .. } => header_h + 2.0 * item_h + pad_h,
         };
         let win = window.bounds().size;
         let x = menu.x.min(win.width.as_f32() - menu_w - 8.0).max(8.0);
@@ -3138,6 +3197,7 @@ impl ProcessesView {
             MenuTarget::Process { name, .. } => name.clone(),
             MenuTarget::Service { display, .. } => display.clone(),
             MenuTarget::Startup { name, .. } => name.clone(),
+            MenuTarget::User { user, .. } => user.clone(),
         };
         let mut panel = div()
             .absolute()
@@ -3300,6 +3360,32 @@ impl ProcessesView {
                     this.startup_open_location(&open_path, cx);
                 });
                 panel = panel.child(self.menu_item("Open file location", false, open_l));
+            }
+            MenuTarget::User {
+                user: _,
+                session_id,
+                can_disconnect,
+                can_logoff,
+            } => {
+                // Owner round 29 TM parity: Disconnect / Sign off, greyed when the state
+                // (or the own-session guard) forbids the action — never hidden.
+                let sid = *session_id;
+                let disc_l = cx.listener(move |this, _, _, cx| {
+                    this.user_menu_action(sid, true, cx);
+                });
+                panel = panel.child(if *can_disconnect {
+                    self.menu_item("Disconnect", false, disc_l).into_any_element()
+                } else {
+                    self.menu_item_muted("Disconnect").into_any_element()
+                });
+                let log_l = cx.listener(move |this, _, _, cx| {
+                    this.user_menu_action(sid, false, cx);
+                });
+                panel = panel.child(if *can_logoff {
+                    self.menu_item("Sign off", false, log_l).into_any_element()
+                } else {
+                    self.menu_item_muted("Sign off").into_any_element()
+                });
             }
         }
 
@@ -8745,6 +8831,7 @@ mod tab_column_tests {
     fn synthetic_users() -> Vec<UserRow> {
         vec![
             UserRow {
+                session_id: 1,
                 user: "zedo".to_string(),
                 session: "Console".to_string(),
                 state_label: "Active",
@@ -8754,6 +8841,7 @@ mod tab_column_tests {
                 mem_mib: 1024.0,
             },
             UserRow {
+                session_id: 2,
                 user: "Ada".to_string(),
                 session: "RDP-Tcp#0".to_string(),
                 state_label: "Disconnected",
