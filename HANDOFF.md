@@ -99,6 +99,23 @@
 
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
+- **7.1 suspend/resume LANDED (commit pending):** platform `suspend.rs` — dynamic ntdll
+  `NtSuspendProcess`/`NtResumeProcess` (windows-sys lacks the NT pair; locks.rs pattern),
+  `suspend_block_reason` blocklist (csrss/wininit/lsass/smss/dwm + pid<=4), self-PID refusal;
+  UI: `suspended: HashSet<u32>` (pruned to live pids in apply_frame — sampler carries no
+  wait reasons, so zero tick syscalls), `toggle_suspend`, menu item appended after "Open
+  Folder in Terminal" (batch-aware, label tracks state), muted name + "Suspended" tag in
+  proc_row, FIXED Ctrl+Shift+S chord, `BatchOp::Suspend` (reversible → never confirm-gated).
+  Tests: platform 4 (blocklist, real busy-loop CPU freeze/resume round-trip, self refusal,
+  dead-pid degrade); ui 2 (set tracking + prune + blocklist degrade; chord toggle).
+  GOTCHA: failed UI tests left orphan busy-loop cmd children (panic skips cleanup) — killed;
+  tests that spawn children must kill on ALL paths or the orphan burns a core forever.
+- **7.2 in progress:** platform `topology.rs` (GetSystemCpuSetInformation snapshot,
+  physical/SMT/NUMA/hybrid-class helpers, Physical-Cores-Only preset), core `rules.rs`
+  (declarative Rule + hand-rolled INI parse/render + glob/substring matchers), platform
+  `rule_actions.rs` (priority/io-priority/soft-cpu-sets/affinity, dynamic ntdll for IoPriority).
+  UI enforcement hook (new-pid sampler diff) next.
+
 - **Search caret (owner: "blinking cursor so the user knows they can type"):**
   `widgets::top_bar` gained `caret: bool`; the pill renders a 1.5×16 accent caret bar
   when `view_focused && caret_on`. View fields `caret_on`/`caret_deadline`/`view_focused`;

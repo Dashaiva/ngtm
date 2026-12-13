@@ -24,7 +24,8 @@ use ngtm_core::{cpu_pct, disk_mbps, group_processes, process_tree, NetRates, Pro
 use ngtm_platform::net_worker::{NetUpdate, NetWorker};
 use ngtm_platform::{
     app_icon_for_path, app_icon_for_pid, details_of_pid, encode_bmp32, exe_path_of_pid,
-    set_efficiency_mode, terminate_process, efficiency_mode, SampleFrame, Sampler, TerminateOutcome,
+    resume_process, set_efficiency_mode, suspend_process, terminate_process, efficiency_mode,
+    SampleFrame, Sampler, TerminateOutcome,
 };
 use ngtm_platform::startup::list_startup_apps;
 use ngtm_platform::users::list_sessions;
@@ -132,6 +133,8 @@ enum BatchOp {
     End { pids: Vec<u32>, trees: Vec<bool> },
     /// Toggle EcoQoS efficiency mode on each pid.
     Efficiency { pids: Vec<u32>, enable: bool },
+    /// 7.1: suspend (or resume) each pid — reversible, so no confirm modal.
+    Suspend { pids: Vec<u32>, suspend: bool },
 }
 
 pub struct ProcessesView {
@@ -229,6 +232,9 @@ pub struct ProcessesView {
     caret_on: bool,
     caret_deadline: std::time::Instant,
     view_focused: bool,
+    /// 7.1: pids this view suspended (badge + menu-label source of truth — the sampler
+    /// carries no wait-reason data). Pruned to live pids every frame.
+    suspended: HashSet<u32>,
     /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
     /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
     run_dialog: Option<RunDialog>,
@@ -1141,6 +1147,7 @@ impl ProcessesView {
             caret_on: true,
             caret_deadline: std::time::Instant::now() + std::time::Duration::from_millis(530),
             view_focused: false,
+            suspended: HashSet::new(),
             run_dialog: None,
             lock_finder: None,
             settings,
@@ -1615,6 +1622,9 @@ impl ProcessesView {
         self.net_map.retain(|pid, _| live.contains(pid));
         // 6.5: prune role tags + lazily fill them for Chromium-family group members.
         self.role_map.retain(|pid, _| live.contains(pid));
+        // 7.1: prune suspended tracking to live pids (pid reuse would otherwise badge a
+        // fresh process as suspended).
+        self.suspended.retain(|pid| live.contains(pid));
         Self::update_role_tags(&mut self.role_map, &self.row_group, &self.rows, &frame.procs);
         self.counts = (frame.procs.len(), g.apps.len(), g.background.len());
         self.tick_ms = wall / 1_000_000;
@@ -2564,6 +2574,30 @@ impl ProcessesView {
             cx.notify();
             return;
         }
+        // 7.1: Ctrl+Shift+S suspends/resumes the selection (fixed chord — same rationale
+        // as Ctrl+Shift+F: the settings dialog stays frozen). Batch semantics follow the
+        // menu: the first selected pid's state drives the whole batch.
+        if ks.key.eq_ignore_ascii_case("s")
+            && ks.modifiers.control
+            && ks.modifiers.shift
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+        {
+            let pids: Vec<u32> = if self.sel_set.len() > 1 {
+                self.selected_pids()
+            } else {
+                match self.selected {
+                    Some(p) => vec![p],
+                    None => Vec::new(),
+                }
+            };
+            if !pids.is_empty() {
+                let susp = self.suspended.contains(&pids[0]);
+                self.execute_batch(BatchOp::Suspend { pids, suspend: !susp });
+                cx.notify();
+            }
+            return;
+        }
         // 3.2: remappable shortcuts dispatch FIRST (before search typing), so a rebinding
         // always wins over the type-anywhere default. Navigation keys are fixed and are
         // handled below (keyboard-first basics, not remappable).
@@ -2825,6 +2859,30 @@ impl ProcessesView {
         self.menu = None;
     }
 
+    /// 7.1: suspend/resume one pid via ntdll. The suspended set tracks what this view
+    /// suspended (badge + menu label); failures degrade to a status line (R6). Critical
+    /// processes are refused by the platform layer, never hidden from the menu.
+    fn toggle_suspend(&mut self, pid: u32, name: &str) {
+        if self.suspended.contains(&pid) {
+            match resume_process(pid) {
+                Ok(()) => {
+                    self.suspended.remove(&pid);
+                    self.status_msg = None;
+                }
+                Err(e) => self.status_msg = Some(format!("Resume: {e}")),
+            }
+        } else {
+            match suspend_process(pid, name) {
+                Ok(()) => {
+                    self.suspended.insert(pid);
+                    self.status_msg = None;
+                }
+                Err(e) => self.status_msg = Some(format!("Suspend: {e}")),
+            }
+        }
+        self.menu = None;
+    }
+
     /// 5.3: system-critical pids always get the confirm modal, single or batch (TM guards
     /// these too). Name list is the known critical set; pid <= 4 covers System/Secure/CSRSS-adjacent.
     fn is_critical_pid(pid: u32, name: &str) -> bool {
@@ -2941,6 +2999,8 @@ impl ProcessesView {
         let needs = match &op {
             BatchOp::End { pids, .. } => pids.len() > 1,
             BatchOp::Efficiency { .. } => false,
+            // 7.1: suspend/resume is reversible — never confirm-gated.
+            BatchOp::Suspend { .. } => false,
         };
         // Critical-pid check applies to End batches.
         let critical = match &op {
@@ -2991,6 +3051,47 @@ impl ProcessesView {
                     )
                 } else {
                     format!("Efficiency mode: {ok} ok, {errs} denied")
+                });
+            }
+            BatchOp::Suspend { pids, suspend } => {
+                let mut ok = 0usize;
+                let mut errs = 0usize;
+                for &p in &pids {
+                    let name = self
+                        .rows
+                        .iter()
+                        .find(|r| r.pid == p)
+                        .map(|r| r.name.as_str())
+                        .unwrap_or("");
+                    let res = if suspend {
+                        suspend_process(p, name)
+                    } else {
+                        resume_process(p)
+                    };
+                    match res {
+                        Ok(()) => {
+                            ok += 1;
+                            if suspend {
+                                self.suspended.insert(p);
+                            } else {
+                                self.suspended.remove(&p);
+                            }
+                        }
+                        Err(_) => errs += 1,
+                    }
+                }
+                self.status_msg = Some(if errs == 0 {
+                    format!(
+                        "{} {} process{}.",
+                        if suspend { "Suspended" } else { "Resumed" },
+                        ok,
+                        if ok == 1 { "" } else { "es" }
+                    )
+                } else {
+                    format!(
+                        "{}: {ok} ok, {errs} denied",
+                        if suspend { "Suspend" } else { "Resume" }
+                    )
                 });
             }
         }
@@ -3947,7 +4048,13 @@ impl ProcessesView {
             .flex()
             .items_center()
             .text_size(px(tokens::type_scale::BODY))
-            .text_color(rgb(theme.text));
+            // 7.1: suspended processes render muted (the state is visible without reading
+            // the tag).
+            .text_color(rgb(if self.suspended.contains(&pid) {
+                theme.text_tertiary
+            } else {
+                theme.text
+            }));
         if indent_extra > 0.0 {
             name_cell = name_cell.pl(px(indent_extra));
         }
@@ -3978,7 +4085,21 @@ impl ProcessesView {
         // name ("Google Chrome", not "GoogleChrome.exe") — [`row_label`] is the shared rule.
         let has_icon = matches!(self.icons.get(&pid), Some(Some(_)));
         let label = row_label(row, has_icon);
-        inner = inner.child(name_cell.child(div().flex_1().min_w(px(0.)).truncate().child(label)));
+        // 7.1: suspended tag after the label (flex row so the label still truncates and
+        // the tag never wraps).
+        let mut label_row = div().flex_1().min_w(px(0.)).flex().items_center();
+        label_row = label_row.child(div().flex_1().min_w(px(0.)).truncate().child(label));
+        if self.suspended.contains(&pid) {
+            label_row = label_row.child(
+                div()
+                    .ml(px(tokens::spacing::S8))
+                    .flex_shrink_0()
+                    .text_size(px(tokens::type_scale::CAPTION))
+                    .text_color(rgb(theme.text_tertiary))
+                    .child("Suspended"),
+            );
+        }
+        inner = inner.child(name_cell.child(label_row));
         inner = inner.child(div().w(px(COL_GAP)).flex_shrink_0());
         inner = inner.child(
             div()
@@ -4219,10 +4340,11 @@ impl ProcessesView {
         // 4 items + a separator; the services menu (2.c2) has 3 items, no separator.
         let est_h = match &menu.target {
             MenuTarget::Process { .. } => {
-                // 10 items + three separators: End task/tree/End process | Efficiency mode |
+                // 11 items + three separators: End task/tree/End process | Efficiency mode |
                 // Open file location, Create dump file | Copy path/command line/PID |
-                // Open Folder in Terminal (owner round 30: appended — earlier positions kept).
-                header_h + 10.0 * item_h + 3.0 * sep_h + pad_h
+                // Open Folder in Terminal | Suspend/Resume (7.1 — appended, earlier
+                // positions kept).
+                header_h + 11.0 * item_h + 3.0 * sep_h + pad_h
             }
             // 5 items + separator: Start/Stop/Restart | Open services, Go to details.
             MenuTarget::Service { .. } => header_h + 5.0 * item_h + sep_h + pad_h,
@@ -4288,7 +4410,7 @@ impl ProcessesView {
             );
 
         match &menu.target {
-            MenuTarget::Process { pid, is_app, eco, .. } => {
+            MenuTarget::Process { pid, name, is_app, eco, .. } => {
                 let (pid, is_app, eco) = (*pid, *is_app, eco.clone());
                 let multi = self.sel_set.len() > 1 && self.sel_set.contains(&pid);
                 let sel_n = self.sel_set.len();
@@ -4445,6 +4567,31 @@ impl ProcessesView {
                     cx.notify();
                 });
                 panel = panel.child(self.menu_item("Open Folder in Terminal", false, term_l, cx));
+                // 7.1: suspend/resume the target (batch-aware). The label reflects the
+                // tracked state; the platform layer refuses critical processes with a
+                // status line rather than hiding the item.
+                let susp = self.suspended.contains(&pid);
+                let susp_lbl = if multi {
+                    format!(
+                        "{} {sel_n} processes",
+                        if susp { "Resume" } else { "Suspend" }
+                    )
+                } else if susp {
+                    "Resume".to_string()
+                } else {
+                    "Suspend".to_string()
+                };
+                let susp_name = name.clone();
+                let susp_l = cx.listener(move |this, _, _, cx| {
+                    if this.sel_set.len() > 1 && this.sel_set.contains(&pid) {
+                        let pids = this.selected_pids();
+                        this.execute_batch(BatchOp::Suspend { pids, suspend: !susp });
+                    } else {
+                        this.toggle_suspend(pid, &susp_name);
+                    }
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item(&susp_lbl, susp, susp_l, cx));
             }
             MenuTarget::Service {
                 name,
@@ -5775,6 +5922,9 @@ impl ProcessesView {
             BatchOp::End { .. } => "End".to_string(),
             BatchOp::Efficiency { enable, .. } => {
                 if *enable { "Turn on" } else { "Turn off" }.to_string()
+            }
+            BatchOp::Suspend { suspend, .. } => {
+                if *suspend { "Suspend" } else { "Resume" }.to_string()
             }
         };
         let ok_l = cx.listener(move |this, _, _, cx| {
@@ -8234,6 +8384,77 @@ mod keyboard_tests {
             v.settings_open = true;
         });
         assert!(!win.update(|v, _, _| v.pump_caret_blink()));
+    }
+
+    /// 7.1: spawn a real busy-loop child (single-process cmd for-loop) so the suspend
+    /// round-trip exercises the platform layer, not just bookkeeping.
+    fn spawn_busy_child() -> std::process::Child {
+        std::process::Command::new("cmd.exe")
+            .args(["/c", "for /l %i in (1,1,4000000000) do @rem"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn busy-loop child")
+    }
+
+    #[test]
+    fn suspend_toggle_tracks_state_prunes_dead_and_degrades_on_blocklist() {
+        let (_app, mut win) = open_view();
+        let mut child = spawn_busy_child();
+        let pid = child.id();
+        // Suspend round-trip: the set tracks the pid both ways.
+        win.update(|v, _, _| v.toggle_suspend(pid, "cmd.exe"));
+        assert!(
+            win.read(|v, _| v.suspended.contains(&pid)),
+            "suspend tracks the pid"
+        );
+        win.update(|v, _, _| v.toggle_suspend(pid, "cmd.exe"));
+        assert!(
+            !win.read(|v, _| v.suspended.contains(&pid)),
+            "resume clears the pid"
+        );
+        // Blocklist refusal degrades to a status line; the pid is never tracked.
+        win.update(|v, _, _| v.toggle_suspend(500, "lsass.exe"));
+        assert!(!win.read(|v, _| v.suspended.contains(&500)));
+        assert!(win.read(|v, _| v.status_msg.is_some()));
+        // Dead pids prune on the next frame; live pids stay.
+        win.update(|v, _, _| {
+            v.suspended.insert(pid);
+            v.suspended.insert(424_242);
+            v.apply_frame(synthetic_frame(vec![sproc(pid, 0, "cmd.exe", true)]));
+        });
+        assert!(
+            !win.read(|v, _| v.suspended.contains(&424_242)),
+            "dead pid pruned"
+        );
+        assert!(win.read(|v, _| v.suspended.contains(&pid)), "live pid kept");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn ctrl_shift_s_chord_suspends_the_selection() {
+        let (_app, mut win) = open_view();
+        let mut child = spawn_busy_child();
+        let pid = child.id();
+        // Focus FIRST (the focus click can re-select rows), then build the frame + selection.
+        focus(&mut win);
+        win.update(|v, _, _| {
+            v.apply_frame(synthetic_frame(vec![sproc(pid, 0, "cmd.exe", true)]));
+            v.select_only(pid);
+        });
+        win.simulate_keystroke("ctrl-shift-s");
+        assert!(
+            win.read(|v, _| v.suspended.contains(&pid)),
+            "chord suspends the selected row"
+        );
+        win.simulate_keystroke("ctrl-shift-s");
+        assert!(
+            !win.read(|v, _| v.suspended.contains(&pid)),
+            "chord toggles back to resume"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

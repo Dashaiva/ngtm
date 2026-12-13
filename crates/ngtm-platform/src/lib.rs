@@ -62,6 +62,23 @@ pub mod actions;
 pub use actions::{efficiency_mode, set_efficiency_mode, terminate_process, TerminateOutcome};
 
 #[cfg(windows)]
+pub mod suspend;
+#[cfg(windows)]
+pub use suspend::{resume_process, suspend_block_reason, suspend_process};
+
+#[cfg(windows)]
+pub mod topology;
+#[cfg(windows)]
+pub use topology::{cpu_topology, node_core_counts, physical_core_count, physical_cores_only, smt_sibling_map, CpuSetInfo};
+
+#[cfg(windows)]
+pub mod rule_actions;
+#[cfg(windows)]
+pub use rule_actions::{
+    priority_class_of, set_affinity, set_io_priority, set_priority_class, set_soft_cpu_sets,
+};
+
+#[cfg(windows)]
 pub mod launch;
 pub mod net_worker;
 #[cfg(windows)]
