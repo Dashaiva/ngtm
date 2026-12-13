@@ -1,6 +1,26 @@
 # NGTM — Handoff
 
-## Current state (2026-12-13) — round 21 (branding)
+## Current state (2026-12-13) — round 22 (logo alignment + tray fix)
+
+- **Round 22 (owner 01:27):** two round-21 follow-up defects.
+  (1) **Logo alignment:** owner drew a red vertical line at x=70 on a top-bar
+  screenshot (toggle right edge ~52) — the logo's left ink must sit 18px right of
+  the 36px nav toggle. Root cause: gpui's `Img` paints from the box edge and
+  IGNORES padding, so round 21's `.pl(S8)` never shifted the ink (gap stayed ~1px).
+  Fix: `.pl(S8)` → `.ml(px(18.0))` on the logo img in `nav_brand` (margin shifts the
+  box; the ink follows). Verified via PrintWindow capture: toggle 23..76 (54px @150%
+  DPI = 36 logical), logo ink box ~103 → gap 27px = 18 logical. On the owner's 100%
+  monitor: toggle_right(52)+18 = 70 = the red line.
+  (2) **Tray icon:** `shell.rs load_resource_icon` passed the resource id as a
+  wide-string BUFFER (`[102,0]` → "f"), so `LoadImageW` searched for a resource named
+  "f" → null → code-drawn fallback. MAKEINTRESOURCEW requires the id AS the pointer
+  value: `(id as usize) as PCWSTR`. Verified: LoadImageW(id-as-pointer,102) → valid
+  icon (fIcon=1); old "f" buffer → null. rc ids 101 desktop / 102 tray unchanged.
+- Suite platform **63/0**, UI **187/0**; commit **773ecb6**, pid **18184** (WS 79 MB,
+  responding). New instance opened on the primary (150% DPI) monitor; the fix is in
+  logical px (DPI-independent).
+
+## Previous state — round 21 (branding)
 
 - **Round 21 (owner 01:17):** branding assets wired. (1) Top-bar wordmark: "NGTM" text
   replaced by `ngtm_app_logo.png` (106x35) via `include_bytes!` +
