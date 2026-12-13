@@ -38,6 +38,7 @@ fn main() {
         "--tree" => tree(),
         "--ui" => ui(),
         "--svc" => svc_cli(&args),
+        "--close-handle" => close_handle_cli(&args),
         "--net-worker" => net_worker_cli(&args),
         "--hist" => {
             let ticks = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
@@ -234,6 +235,48 @@ fn svc_action(args: &[String]) -> (i32, Option<String>) {
     match result {
         Ok(()) => (0, None),
         Err(e) => (1, Some(e)),
+    }
+}
+
+/// Headless handle-close mode (6.2 lock finder): `ngtm --close-handle <pid> <handle-value>`.
+/// The elevated child that closes one remote handle (DUPLICATE_CLOSE_SOURCE) and exits —
+/// 0 on success, 1 on failure, 2 on a usage error. Same contract as [`svc_cli`]: never a
+/// window, never the single-instance mutex.
+fn close_handle_cli(args: &[String]) {
+    let (code, msg) = close_handle_action(args);
+    if let Some(m) = msg {
+        eprintln!("{m}");
+    }
+    std::process::exit(code);
+}
+
+/// The pure half of [`close_handle_cli`]: parse + close, returning `(exit_code, stderr)`.
+/// The handle value is decimal (what the UI sends) or `0x`-prefixed hex.
+fn close_handle_action(args: &[String]) -> (i32, Option<String>) {
+    let (pid_s, hv_s) = match (args.get(2), args.get(3)) {
+        (Some(p), Some(h)) => (p.as_str(), h.as_str()),
+        _ => {
+            return (
+                2,
+                Some("usage: ngtm --close-handle <pid> <handle-value>".to_string()),
+            )
+        }
+    };
+    let pid: u32 = match pid_s.parse() {
+        Ok(v) => v,
+        Err(_) => return (2, Some(format!("invalid pid: {pid_s}"))),
+    };
+    let handle: usize = match if hv_s.len() > 2 && (hv_s.starts_with("0x") || hv_s.starts_with("0X")) {
+        usize::from_str_radix(&hv_s[2..], 16)
+    } else {
+        hv_s.parse()
+    } {
+        Ok(v) => v,
+        Err(_) => return (2, Some(format!("invalid handle value: {hv_s}"))),
+    };
+    match ngtm_platform::close_handle(pid, handle) {
+        true => (0, None),
+        false => (1, Some(format!("failed to close handle {handle:#x} in pid {pid}"))),
     }
 }
 

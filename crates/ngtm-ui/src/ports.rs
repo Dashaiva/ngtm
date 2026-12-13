@@ -172,10 +172,10 @@ pub fn chrome() -> f32 {
 /// Initial column state: designed widths, Local address flexible.
 pub fn initial_cols() -> TabCols<8> {
     TabCols::new(
-        [0.0, PROTO_W, LPORT_W, REMOTE_W, RPORT_W, STATE_W, PROC_W, PID_W],
+        [PROTO_W, 0.0, LPORT_W, REMOTE_W, RPORT_W, STATE_W, PROC_W, PID_W],
         [
-            MIN_LOCAL,
             MIN_PROTO,
+            MIN_LOCAL,
             MIN_LPORT,
             MIN_REMOTE,
             MIN_RPORT,
@@ -183,7 +183,7 @@ pub fn initial_cols() -> TabCols<8> {
             MIN_PROC,
             MIN_PID,
         ],
-        0,
+        1,
     )
 }
 
@@ -214,8 +214,8 @@ pub fn resort(rows: &mut [PortRowDisplay], spec: Option<(SortCol, bool)>) {
 /// + [`cols::AUTOFIT_BUFFER`], floored at the column minimum).
 pub fn auto_fit_width<F: Fn(&str, f32) -> f32>(rows: &[PortRowDisplay], idx: usize, measure: F) -> f32 {
     let mins = [
-        MIN_LOCAL,
         MIN_PROTO,
+        MIN_LOCAL,
         MIN_LPORT,
         MIN_REMOTE,
         MIN_RPORT,
@@ -502,7 +502,7 @@ mod tests {
     fn auto_fit_tracks_widest() {
         let rows = vec![
             row("TCP", 8080, 443, "ESTABLISHED", "Code.exe"),
-            row("TCP", 443, 0, "LISTEN", "a-very-long-process-name.exe"),
+            row("TCP", 443, 0, "LISTEN", "a-very-long-process-name-xyz.exe"),
         ];
         let measure = |text: &str, _size: f32| -> f32 { text.chars().count() as f32 * 10.0 };
         // Process column: 32 chars = 320 > MIN_PROC (80).
@@ -516,8 +516,8 @@ mod tests {
     #[test]
     fn initial_cols_and_chrome() {
         let cols = initial_cols();
-        assert_eq!(cols.flex, 0, "Local address is the flexible column");
-        assert_eq!(cols.w[0], 0.0, "flex sentinel until the first refit");
+        assert_eq!(cols.flex, 1, "Local address is the flexible column");
+        assert_eq!(cols.w[1], 0.0, "flex sentinel until the first refit");
         // chrome = 16 + 16 + 8*7 = 88
         assert_eq!(chrome(), 88.0);
     }

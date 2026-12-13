@@ -1,5 +1,31 @@
 # NGTM — Handoff
 
+## Phase 6 (in progress, 2026-12-13) — diagnostics & lock tools
+
+- **6.1 Ports tab (commits 7d19d68 data, 7a63e64 UI):** GetExtendedTcpTable/UdpTable
+  owner-PID join (v4+v6), 7-entry nav, ports page w/ query + listening-only filters,
+  context menu, live 2s refresh while open, hermetic live-listener test.
+  **Column-alignment fix (this round):** display order is Proto,Local,LocalPort,… (Proto=idx0,
+  Local=idx1) per `cell_text`+header CELLS, but `initial_cols` widths/mins and `auto_fit_width`
+  mins were written Local-first and `flex` pointed at idx0 — so the flexible column was the
+  wrong one (Proto got flex, Local got PROTO_W). Fixed: widths `[PROTO_W,0.0,…]`, mins
+  `[MIN_PROTO,MIN_LOCAL,…]`, `flex=1`. Tests updated (`initial_cols_and_chrome` w[1]/flex1,
+  `ports_tab_renders_filters_and_sorts` reads `w[flex]`). `auto_fit_tracks_widest` string
+  corrected to a true 32-char name. All 7 ports tests green.
+- **6.2a lock-finder platform layer (commit f84b5b5):** `locks.rs` deep scan walks
+  SystemExtendedHandleInformation (class 64), matches by (volume serial, file index) via
+  GetFileInformationByHandle. Empirical entry layout for build 26100: entries at abs offset
+  16, stride 40, UniqueProcessId at +8, HandleValue at +16 (documented windows-sys order does
+  NOT match — do not "fix" offsets back). RM fast path degrades to empty (RmStartSession
+  rc=160 here). 417 insertions, 5 hermetic tests.
+- **6.2b lock-finder UI (this round):** `lock_finder.rs` modal (path input + Scan + scrollable
+  locker list w/ Jump/End/Close), opened by a FIXED Ctrl+Shift+F chord in `on_key` — deliberately
+  NOT a `settings::Action` (adding one shifts the settings-dialog rebind rows and breaks the
+  hardcoded-coordinate settings tests). Worker thread `ngtm-locks` + `pump_lock_finder` drain;
+  deep-scan deadline 2s, elevated `--close-handle <pid> <handle>` child (20s). `main.rs`
+  `--close-handle` CLI mode. Suite: ngtm-ui 219/0, platform 83/0, core 32/0, app 2/0.
+- **Next:** 6.3 Details sub-tabs (Overview/Environment/Modules; PEB env+CWD on demand).
+
 ## Current state (2026-12-13) — round 30 (post-roadmap Phase 5: power-user UX)
 
 - **5.1 Freeze List (commit 74ca31f):** toolbar Freeze/Unfreeze toggle (always on the

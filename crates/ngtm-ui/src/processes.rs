@@ -60,6 +60,7 @@ use crate::details::{self as details_page, DetailsData};
 use crate::icons::{self, IconName};
 use crate::performance;
 use crate::ports as ports_page;
+use crate::lock_finder::LockFinder;
 use crate::run_dialog::RunDialog;
 use crate::services as services_page;
 use crate::startup::{self as startup_page, StartupRow};
@@ -224,6 +225,9 @@ pub struct ProcessesView {
     /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
     /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
     run_dialog: Option<RunDialog>,
+    /// 6.2: open "Find file locks" modal (Ctrl+Shift+F), if any. While open it owns the
+    /// keyboard and floats above everything (dialog z-layer).
+    lock_finder: Option<LockFinder>,
     /// App settings (3.1): theme mode + accent. Persisted best-effort to `settings_path`.
     settings: Settings,
     /// Where settings persist; `None` (APPDATA unavailable) = session-only, still functional.
@@ -282,6 +286,11 @@ pub struct ProcessesView {
     /// for seconds on slow services — they never run on the UI thread.
     svc_req_tx: Sender<SvcAction>,
     svc_rx: Receiver<(SvcAction, SvcOutcome)>,
+    /// 6.2 lock-finder worker: a handle-table deep scan enumerates ~10^5 handles and can
+    /// take ~1-2 s — it never runs on the UI thread. Requests go out on `lock_req_tx`,
+    /// resolved scans / elevated close-handle outcomes come back on `lock_res_rx`.
+    lock_req_tx: Sender<LockJob>,
+    lock_res_rx: Receiver<LockReply>,
     /// Services page (2.6b): snapshot (re-fetched on activation + after every action reply)
     /// and the selection (SCM key name).
     services: Option<Vec<services_page::ServiceRow>>,
@@ -478,6 +487,23 @@ impl SvcAction {
 enum SvcOutcome {
     Direct(Result<(), String>),
     Elevated(Result<(), String>),
+}
+
+/// 6.2 lock-finder worker job: scan a path for open handles, or close one remote handle
+/// (elevated child). Sent on `lock_req_tx`, resolved on `lock_res_rx`.
+enum LockJob {
+    /// Deep-scan `path` (Restart Manager + handle table).
+    Scan(String),
+    /// Close the handle `handle` in process `pid` via an elevated `--close-handle` child.
+    Close { pid: u32, handle: usize },
+}
+
+/// A resolved lock-finder job, routed back to the modal by path / pid+handle.
+enum LockReply {
+    /// Scan finished: the path scanned + its outcome.
+    Scan(String, ngtm_platform::ScanOutcome),
+    /// Elevated close-handle finished: pid + handle + result.
+    Close(u32, usize, Result<(), String>),
 }
 
 /// Group services by the pid that hosts them (2.c3), display names in SCM enumeration
@@ -937,6 +963,48 @@ impl ProcessesView {
                 }
             })
             .expect("spawn service action worker");
+        // 6.2 lock-finder worker: handle-table deep scans and elevated close-handle retries
+        // run off the UI thread. Panics are contained (R6) — the reply still goes out.
+        let (lock_req_tx, lock_req_rx) = mpsc::channel::<LockJob>();
+        let (lock_res_tx, lock_res_rx) = mpsc::channel::<LockReply>();
+        thread::Builder::new()
+            .name("ngtm-locks".into())
+            .spawn(move || {
+                while let Ok(job) = lock_req_rx.recv() {
+                    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+                        LockJob::Scan(path) => {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(2);
+                            let outcome = ngtm_platform::locks::scan(&path, true, deadline);
+                            LockReply::Scan(path, outcome)
+                        }
+                        LockJob::Close { pid, handle } => {
+                            let result = match std::env::current_exe() {
+                                Ok(exe) => ngtm_platform::run_elevated_wait(
+                                    &format!("\"{}\" --close-handle {pid} {handle}", exe.display()),
+                                    std::time::Duration::from_secs(20),
+                                ),
+                                Err(_) => Err(
+                                    "Elevation unavailable: the app path cannot be resolved.".to_string(),
+                                ),
+                            };
+                            LockReply::Close(pid, handle, result)
+                        }
+                    }))
+                    .unwrap_or_else(|_| LockReply::Scan(
+                        String::new(),
+                        ngtm_platform::ScanOutcome {
+                            fast_pids: Vec::new(),
+                            deep: Vec::new(),
+                            deep_complete: false,
+                        },
+                    ));
+                    if lock_res_tx.send(reply).is_err() {
+                        break; // view gone
+                    }
+                }
+            })
+            .expect("spawn lock-finder worker");
         // 3.1: load persisted settings (missing/corrupt file -> defaults, R6). The theme
         // resolves from the mode + accent; System mode reads the Windows app mode here.
         let settings_path = settings::default_path();
@@ -1001,6 +1069,7 @@ impl ProcessesView {
             scroll_x: 0.0,
             menu: None,
             run_dialog: None,
+            lock_finder: None,
             settings,
             settings_path,
             settings_open: false,
@@ -1025,6 +1094,8 @@ impl ProcessesView {
             path_pending: HashSet::new(),
             svc_req_tx,
             svc_rx,
+            lock_req_tx,
+            lock_res_rx,
             services: None,
             services_natural: Vec::new(),
             services_cols: services_page::initial_cols(),
@@ -2066,6 +2137,47 @@ impl ProcessesView {
         changed
     }
 
+    /// Drain lock-finder worker replies (6.2): resolve scan results and elevated
+    /// close-handle outcomes. A successful close re-scans the current path so the list
+    /// reflects the released lock. Returns true when something arrived (caller repaints).
+    fn pump_lock_finder(&mut self) -> bool {
+        let mut changed = false;
+        let mut rescan: Option<String> = None;
+        while let Ok(reply) = self.lock_res_rx.try_recv() {
+            match reply {
+                LockReply::Scan(path, outcome) => {
+                    // Apply only if the modal still shows the same path (user may have
+                    // re-targeted mid-scan; a stale result is dropped).
+                    if let Some(lf) = self.lock_finder.as_mut() {
+                        if lf.text.trim() == path.as_str() {
+                            lf.scanning = false;
+                            lf.outcome = Some(outcome);
+                        }
+                    }
+                }
+                LockReply::Close(pid, handle, result) => {
+                    self.status_msg = Some(match result {
+                        Ok(()) => format!("Closed handle {handle:#x} in pid {pid}."),
+                        Err(e) => format!("Close handle failed: {e}"),
+                    });
+                    if let Some(lf) = self.lock_finder.as_ref() {
+                        if !lf.is_blank() && !lf.scanning {
+                            rescan = Some(lf.text.trim().to_string());
+                        }
+                    }
+                }
+            }
+            changed = true;
+        }
+        if let Some(path) = rescan {
+            if let Some(lf) = self.lock_finder.as_mut() {
+                lf.scanning = true;
+            }
+            let _ = self.lock_req_tx.send(LockJob::Scan(path));
+        }
+        changed
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut gpui::Context<Self>) {
         let ks = &event.keystroke;
         // 5.5: the window picker owns Escape while armed.
@@ -2183,6 +2295,59 @@ impl ProcessesView {
             }
             return;
         }
+        // 6.2: while the lock finder is open it owns the keyboard — Escape closes, Enter
+        // scans, the path edits (same gating as the run dialog: typing never leaks into
+        // the query while the modal is up).
+        if self.lock_finder.is_some() {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.lock_finder = None;
+                    cx.notify();
+                }
+                "enter" => self.submit_lock_scan(cx),
+                "backspace" => {
+                    if let Some(lf) = self.lock_finder.as_mut() {
+                        lf.backspace();
+                    }
+                    cx.notify();
+                }
+                "left" => {
+                    if let Some(lf) = self.lock_finder.as_mut() {
+                        lf.move_left();
+                    }
+                    cx.notify();
+                }
+                "right" => {
+                    if let Some(lf) = self.lock_finder.as_mut() {
+                        lf.move_right();
+                    }
+                    cx.notify();
+                }
+                "home" => {
+                    if let Some(lf) = self.lock_finder.as_mut() {
+                        lf.move_home();
+                    }
+                    cx.notify();
+                }
+                "end" => {
+                    if let Some(lf) = self.lock_finder.as_mut() {
+                        lf.move_end();
+                    }
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(ch) = &ks.key_char {
+                        if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                            if let Some(lf) = self.lock_finder.as_mut() {
+                                lf.insert_str(ch);
+                            }
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // While the context menu is open it owns the keyboard: Escape closes it, everything
         // else is ignored (search typing is gated off so keys don't leak into the query).
         if self.menu.is_some() {
@@ -2190,6 +2355,20 @@ impl ProcessesView {
                 self.menu = None;
                 cx.notify();
             }
+            return;
+        }
+        // 6.2: Ctrl+Shift+F opens the lock finder. This is a FIXED chord — not a remappable
+        // settings action — so the settings dialog layout (one row per action, tests use
+        // hardcoded coordinates) stays untouched.
+        if ks.key.eq_ignore_ascii_case("f")
+            && ks.modifiers.control
+            && ks.modifiers.shift
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+        {
+            self.menu = None;
+            self.lock_finder = Some(LockFinder::default());
+            cx.notify();
             return;
         }
         // 3.2: remappable shortcuts dispatch FIRST (before search typing), so a rebinding
@@ -2644,6 +2823,36 @@ impl ProcessesView {
             }
         }
         cx.notify();
+    }
+
+    /// 6.2: kick off a lock scan for the modal's path. Validates the file first (so a typo
+    /// surfaces as an error line, not an empty result), then hands the path to the worker.
+    fn submit_lock_scan(&mut self, cx: &mut gpui::Context<Self>) {
+        let path = match self.lock_finder.as_ref() {
+            Some(lf) if !lf.is_blank() => lf.text.trim().to_string(),
+            _ => return,
+        };
+        if ngtm_platform::file_identity(&path).is_none() {
+            if let Some(lf) = self.lock_finder.as_mut() {
+                lf.error = Some("File not found or inaccessible.".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(lf) = self.lock_finder.as_mut() {
+            lf.scanning = true;
+            lf.outcome = None;
+            lf.error = None;
+        }
+        let _ = self.lock_req_tx.send(LockJob::Scan(path));
+        cx.notify();
+    }
+
+    /// 6.2: close one locker's handle through an elevated `--close-handle` child (the UAC
+    /// prompt is the consent gate). The outcome resolves on the pump, which re-scans after.
+    fn request_close_handle(&mut self, pid: u32, handle: usize) {
+        self.status_msg = Some(format!("Closing handle {handle:#x} in pid {pid}…"));
+        let _ = self.lock_req_tx.send(LockJob::Close { pid, handle });
     }
 
     /// Rows to display: group headers always stay; app roots show when they (or any member)
@@ -4103,6 +4312,317 @@ impl ProcessesView {
     /// the estimated panel height matches the laid-out one: the estimate drives both the
     /// centered placement and the dismiss-layer rect, and no text metrics can drift it.
     /// While open, the dialog owns the keyboard (see `on_key`).
+    /// 6.2 lock-finder modal: path input + Scan + a scrollable list of lockers with
+    /// Jump / End / Close-handle actions. Mirrors the run-dialog floating-panel pattern.
+    fn lock_finder_layer(
+        &self,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::Div {
+        let theme = self.theme;
+        let Some(lf) = self.lock_finder.as_ref() else {
+            return div();
+        };
+        let win = window.bounds().size;
+        let win_w = win.width.as_f32();
+        let win_h = win.height.as_f32();
+        const W: f32 = 480.0;
+        const RESULTS_H: f32 = 168.0;
+        let err_h = if lf.error.is_some() { DLG_ERR_H + tokens::spacing::S8 } else { 0.0 };
+        let est_h = DLG_PAD * 2.0 + DLG_TITLE_H + tokens::spacing::S8 + tokens::heights::CTRL_LG
+            + tokens::spacing::S8 + RESULTS_H + tokens::spacing::S8 + DLG_BTN_H + err_h;
+        let x = ((win_w - W) / 2.0).max(8.0);
+        let y = ((win_h - est_h) / 2.0).max(8.0);
+
+        // Dismiss layer: clicks outside the panel close it.
+        let (dx, dy, dw, dh) = (x, y, W, est_h);
+        let dismiss = || {
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                let ex = event.position.x.as_f32();
+                let ey = event.position.y.as_f32();
+                if !(ex >= dx && ex <= dx + dw && ey >= dy && ey <= dy + dh) {
+                    this.lock_finder = None;
+                    cx.notify();
+                }
+            })
+        };
+        let mut layer = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(MouseButton::Left, dismiss())
+            .on_mouse_down(MouseButton::Right, dismiss());
+
+        let mut panel = div()
+            .absolute()
+            .top(px(y))
+            .left(px(x))
+            .w(px(W))
+            .flex()
+            .flex_col()
+            .p(px(DLG_PAD))
+            .bg(rgb(theme.overlay))
+            .rounded(px(tokens::radii::R12))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .shadow_lg();
+
+        // Title.
+        panel = panel.child(
+            div()
+                .h(px(DLG_TITLE_H))
+                .mb(px(tokens::spacing::S8))
+                .text_size(px(tokens::type_scale::BODY))
+                .text_color(rgb(theme.text))
+                .child("Find file locks"),
+        );
+
+        // Path input (card surface, focused look, caret, placeholder).
+        let input_inner_w = W - 2.0 * DLG_PAD - 2.0;
+        let text_w = if lf.text.is_empty() {
+            0.0
+        } else {
+            measure_text(window, &lf.text, tokens::type_scale::BODY)
+        };
+        let caret_x = (tokens::spacing::S12 + text_w).min(input_inner_w - tokens::spacing::S12 - 2.0);
+        let display = if lf.text.is_empty() { "File path…".to_string() } else { lf.text.clone() };
+        panel = panel.child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(tokens::heights::CTRL_LG))
+                .mb(px(tokens::spacing::S8))
+                .px(px(tokens::spacing::S12))
+                .rounded(px(tokens::radii::R8))
+                .bg(rgb(theme.card))
+                .border_1()
+                .border_color(rgb(theme.accent))
+                .flex()
+                .items_center()
+                .truncate()
+                .text_size(px(tokens::type_scale::BODY))
+                .text_color(rgb(if lf.text.is_empty() { theme.text_tertiary } else { theme.text }))
+                .child(display)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(caret_x))
+                        .top(px((tokens::heights::CTRL_LG - 16.0) / 2.0))
+                        .w(px(1.5))
+                        .h(px(16.0))
+                        .bg(rgb(theme.accent)),
+                ),
+        );
+
+        // Error line.
+        if let Some(err) = lf.error.clone() {
+            panel = panel.child(
+                div()
+                    .h(px(DLG_ERR_H))
+                    .mb(px(tokens::spacing::S8))
+                    .text_size(px(tokens::type_scale::CAPTION))
+                    .text_color(rgb(theme.danger))
+                    .child(err),
+            );
+        }
+
+        // Lockers: deep hits (pid + handle) first, then fast-path pids without a handle.
+        let lockers: Vec<(u32, Option<usize>)> = {
+            let mut v: Vec<(u32, Option<usize>)> = Vec::new();
+            if let Some(o) = &lf.outcome {
+                for l in &o.deep {
+                    v.push((l.pid, Some(l.handle)));
+                }
+                for &p in &o.fast_pids {
+                    if !v.iter().any(|(lp, _)| *lp == p) {
+                        v.push((p, None));
+                    }
+                }
+            }
+            v
+        };
+        let status = if lf.scanning {
+            "Scanning…".to_string()
+        } else if lf.outcome.is_none() {
+            String::new()
+        } else if lockers.is_empty() {
+            "No open handles found.".to_string()
+        } else {
+            const SHOW: usize = 6;
+            let shown = lockers.len().min(SHOW);
+            let mut s = format!("{shown} locker(s)");
+            if lockers.len() > shown {
+                s.push_str(&format!(" (showing {shown} of {})", lockers.len()));
+            }
+            if let Some(o) = &lf.outcome {
+                if !o.deep_complete {
+                    s.push_str(" (partial — budget reached)");
+                }
+            }
+            s
+        };
+        let mut results = div()
+            .w_full()
+            .h(px(RESULTS_H))
+            .mb(px(tokens::spacing::S8))
+            .flex()
+            .flex_col()
+            .gap_1();
+        if !status.is_empty() {
+            results = results.child(
+                div()
+                    .text_size(px(tokens::type_scale::CAPTION))
+                    .text_color(rgb(theme.text_secondary))
+                    .child(status),
+            );
+        }
+        for (pid, handle) in lockers.iter().take(6) {
+            let pid = *pid;
+            let handle = *handle;
+            let name = self
+                .rows
+                .iter()
+                .find(|r| r.pid == pid)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| "(unknown)".to_string());
+            let mut row = div().flex().items_center().gap_2().h(px(24.0));
+            row = row.child(
+                div()
+                    .w(px(180.0))
+                    .truncate()
+                    .text_size(px(tokens::type_scale::SECONDARY))
+                    .text_color(rgb(theme.text))
+                    .child(format!("{name} ({pid})")),
+            );
+            if let Some(hv) = handle {
+                row = row.child(
+                    div()
+                        .w(px(84.0))
+                        .text_size(px(tokens::type_scale::CAPTION))
+                        .text_color(rgb(theme.text_tertiary))
+                        .child(format!("handle {hv:#x}")),
+                );
+            }
+            let mut jump = div()
+                .id(format!("lf-jump-{pid}"))
+                .px(px(tokens::spacing::S8))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .rounded(px(tokens::radii::R4))
+                .border_1()
+                .border_color(rgb(theme.line_strong))
+                .cursor_pointer()
+                .text_size(px(tokens::type_scale::CAPTION))
+                .text_color(rgb(theme.text))
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child("Jump");
+            jump = jump.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.lock_finder = None;
+                this.active_page = "Processes".to_string();
+                this.select_only(pid);
+                cx.notify();
+            }));
+            row = row.child(jump);
+            let mut end = div()
+                .id(format!("lf-end-{pid}"))
+                .px(px(tokens::spacing::S8))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .rounded(px(tokens::radii::R4))
+                .border_1()
+                .border_color(rgb(theme.line_strong))
+                .cursor_pointer()
+                .text_size(px(tokens::type_scale::CAPTION))
+                .text_color(rgb(theme.text))
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child("End");
+            end = end.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.lock_finder = None;
+                this.menu = None;
+                let is_app = this.rows.iter().any(|r| r.pid == pid && r.kind.is_app());
+                this.run_confirm_or_run(BatchOp::End { pids: vec![pid], trees: vec![is_app] });
+                cx.notify();
+            }));
+            row = row.child(end);
+            if let Some(hv) = handle {
+                let mut close = div()
+                    .id(format!("lf-close-{pid}-{hv:x}"))
+                    .px(px(tokens::spacing::S8))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(tokens::radii::R4))
+                    .border_1()
+                    .border_color(rgb(theme.line_strong))
+                    .cursor_pointer()
+                    .text_size(px(tokens::type_scale::CAPTION))
+                    .text_color(rgb(theme.text))
+                    .hover(|d| d.bg(rgb(theme.wash)))
+                    .child("Close");
+                close = close.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    this.request_close_handle(pid, hv);
+                    cx.notify();
+                }));
+                row = row.child(close);
+            }
+            results = results.child(row);
+        }
+        panel = panel.child(results);
+
+        // Buttons: Close (outline) + Scan (primary; disabled while blank or scanning).
+        let mut close_btn = div()
+            .id("lf-close-btn")
+            .h(px(DLG_BTN_H))
+            .px(px(tokens::spacing::S16))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(theme.line_strong))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(theme.text))
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child("Close");
+        close_btn = close_btn.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            this.lock_finder = None;
+            cx.notify();
+        }));
+
+        let disabled = lf.is_blank() || lf.scanning;
+        let mut scan = div()
+            .id("lf-scan-btn")
+            .w(px(88.0))
+            .h(px(DLG_BTN_H))
+            .rounded(px(tokens::radii::R8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .bg(rgb(if disabled { theme.card } else { theme.accent }))
+            .text_color(rgb(if disabled { theme.text_disabled } else { theme.on_accent }));
+        if !disabled {
+            scan = scan.cursor_pointer().hover(|d| d.bg(rgb(theme.accent_hover)));
+            scan = scan.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.submit_lock_scan(cx);
+            }));
+        }
+        let btns = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(close_btn)
+            .child(scan);
+        panel = panel.child(btns);
+
+        layer = layer.child(panel);
+        layer
+    }
+
     fn run_dialog_layer(
         &self,
         window: &mut Window,
@@ -6391,6 +6911,10 @@ impl Render for ProcessesView {
         if self.run_dialog.is_some() {
             root = root.child(self.run_dialog_layer(window, cx));
         }
+        // 6.2 lock finder: same z-layer family as the run dialog.
+        if self.lock_finder.is_some() {
+            root = root.child(self.lock_finder_layer(window, cx));
+        }
         // 5.3 confirm modal: same z-layer family as the run dialog.
         if self.pending_confirm.is_some() {
             root = root.child(self.confirm_layer(window, cx));
@@ -6436,6 +6960,10 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
                 }
                 // Service actions (2.6b): resolve queued Start/Stop replies.
                 if v.pump_svc_actions() {
+                    changed = true;
+                }
+                // Lock finder (6.2): resolve scan / elevated close-handle replies.
+                if v.pump_lock_finder() {
                     changed = true;
                 }
                 // Ports page (6.1): live refresh while the page is open — every 2nd pump
@@ -10088,7 +10616,7 @@ mod tab_column_tests {
             cx.notify();
         });
         win.draw();
-        let (local_w, last_vp) = win.read(|v, _| (v.ports_cols.w[0], v.ports_cols.last_viewport));
+        let (local_w, last_vp) = win.read(|v, _| (v.ports_cols.w[v.ports_cols.flex], v.ports_cols.last_viewport));
         assert!(local_w > 0.0, "Local address (flex) refits on the first frame");
         assert!((last_vp - viewport()).abs() < 0.5);
         // Listening only: the ESTABLISHED row is hidden (UDP counts as a listener).
