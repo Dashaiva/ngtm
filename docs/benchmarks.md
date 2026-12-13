@@ -52,3 +52,7 @@
 | 2.1 | 2026-12-11 | footprint gate: idle GUI process | WS 59–66 MB, private commit ~130 MB, 66 threads, ~620 handles; bare gpui spike identical → framework baseline | ✗ vs ≤40 MB internal target (R9) |
 | 2.1 | 2026-12-11 | single-instance gate | 2nd launch exits 0 with message; 1st stays alive | ✅ |
 | 2.3 | 2026-12-11 | runtime verify: Processes page live | window alive; single-instance both paths; idle WS 74.6 MB / private 138.6 MB / 67 threads / 630 handles; exe 9.8 MB | ✅ (framework baseline + ~13 MB list) |
+| r28 | 2026-12-13 | tick cost p50 / p99 (197 procs, post speed-sweep) | 0.97 ms / 1.24 ms | PASS (target 3 ms) |
+| r28 | 2026-12-13 | release exe size | 13.4 MB | PASS (target <= ~20 MB) |
+| r28 | 2026-12-13 | idle GUI footprint | WS 77 MB / private 148 MB / 71 threads / ~900 handles | beats TM baseline 94.8 MB; <=40 MB internal target still unmet (gpui framework floor) |
+| r28 | 2026-12-13 | steady-state idle CPU | 0.9% of one core (30 s window, 1 Hz sampler) | PASS-ish vs ~0% goal; event-driven repaint confirmed |
