@@ -1,6 +1,18 @@
 # NGTM — Handoff
 
-## Current state (2026-12-13) — round 22 (logo alignment + tray fix)
+## Current state (2026-12-13) — round 23 (tray icon full-bleed)
+
+- **Round 23 (owner 01:49):** owner confirmed logo alignment good; tray icon now
+  renders but is tiny — the .ico artwork only filled ~50% of each canvas (16x16
+  entry had ink x 4..11). Regenerated `ngtm_tray.ico` from the logo's orange icon
+  region (0,0..34,34), resized full-bleed into every entry (16/20/24/32/48,
+  PNG entries, same structure LoadImageW already proved). Verified live: overflow
+  flyout capture shows the glyph filling its cell (~15-16px vs old 8px); rebuilt
+  exe still loads id 102 (fIcon=1). Commit **ca8dd07**, pid **1004**.
+- Desktop .ico left as-is (logo-with-padding look is normal for shortcuts; owner
+  flagged tray only).
+
+## Previous state — round 22 (logo alignment + tray fix)
 
 - **Round 22 (owner 01:27):** two round-21 follow-up defects.
   (1) **Logo alignment:** owner drew a red vertical line at x=70 on a top-bar
