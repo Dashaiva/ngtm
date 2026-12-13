@@ -212,6 +212,26 @@ temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metr
 - **Phase 8 remaining:** 8.5 trust/privacy/Autoruns-lite → close (ONE full suite + single
   deploy + RAM ≤80 MB + final report).
 
+## Round 41 (2026-12-13) — Phase 8.5a Details Security sub-tab
+
+- **8.5a LANDED (this round):** platform `process_security.rs` — `ProcessSecurity` pure
+  struct (user/integrity/elevated/dep/aslr/cfg, all Option = R6 em-dash), `security_of_pid`
+  (OpenProcess QUERY_LIMITED → OpenProcessToken → TokenUser [reuses process_details
+  read_token_user, now pub(crate)] + TokenIntegrityLevel(25) SID last-sub-authority RID →
+  `integrity_label` pure (0x1000/2000/3000/4000 → Low/Medium/High/System) + TokenElevation(20)
+  → bool; mitigation queries via GetProcessMitigationPolicy with LOCAL repr(C) flag mirrors
+  (Win32_System_SystemServices feature NOT enabled — DEP {u32 flags, bool permanent},
+  ASLR {u32}, CFG {u32}; bits DEP/CFG=1, ASLR=1|2). UI: DetailsTab::Security (5th tab,
+  after Threads) + `security_page` (field rows; `on_off_label` tristate pure helper + test);
+  `details_security` pid-gated fetch in details_ensure_fetch; init + clear + render arm.
+  Tests: platform 3 (label map, invalid pid, self-process readable) + ui
+  `security_tab_fetches_and_degrades`. GOTCHA: windows-sys 0.61 field is `TokenIsElevated`
+  (not TokenElevation); OpenProcessToken lives in System::Threading; mitigation structs in
+  SystemServices (feature off → local mirrors). Suites: core 61/0/1, platform 136/0/16,
+  ui 251/0/1.
+- **Phase 8 remaining:** 8.5b Authenticode cache → 8.5c privacy + startup expansion →
+  close (ONE full suite + single deploy + RAM ≤80 MB + final report).
+
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
 - **7.1 suspend/resume LANDED (69e6863):** platform `suspend.rs` — dynamic ntdll

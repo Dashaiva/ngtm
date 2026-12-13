@@ -142,7 +142,7 @@ fn user_of_process(h: HANDLE) -> Option<String> {
 ///
 /// # Safety
 /// `token` must be a valid process token handle with TOKEN_QUERY access.
-unsafe fn read_token_user(token: HANDLE) -> Option<String> {
+pub(crate) unsafe fn read_token_user(token: HANDLE) -> Option<String> {
     unsafe {
         // Size probe: a zero-length buffer fails with ERROR_INSUFFICIENT_BUFFER and fills
         // the needed size.

@@ -390,6 +390,8 @@ pub struct ProcessesView {
     details_thread_base: HashMap<u32, u64>,
     details_chains: Option<(u32, Vec<ngtm_platform::WaitChain>)>,
     details_refresh_ctr: u32,
+    /// 8.5a: Security sub-tab — on-demand token/mitigation snapshot (keyed by pid).
+    details_security: Option<(u32, ngtm_platform::ProcessSecurity)>,
     /// 6.4b: per-row stack capture — the tid whose frames are shown (toggle) + frames.
     details_stack_tid: Option<u32>,
     details_stack_frames: Option<(u32, Vec<ngtm_platform::stacks::StackFrame>)>,
@@ -1266,6 +1268,7 @@ impl ProcessesView {
             details_refresh_ctr: 0,
             details_stack_tid: None,
             details_stack_frames: None,
+            details_security: None,
             last_cpu_map: HashMap::new(),
         net_map: HashMap::new(),
         net_worker: None,
@@ -2458,6 +2461,7 @@ impl ProcessesView {
             self.details_chains = None;
             self.details_stack_tid = None;
             self.details_stack_frames = None;
+            self.details_security = None;
             return;
         };
         if self.details_env.as_ref().map(|e| e.pid) != Some(pid) {
@@ -2474,6 +2478,13 @@ impl ProcessesView {
             && self.details_modules.as_ref().map(|(p, _)| *p) != Some(pid)
         {
             self.details_modules = Some((pid, ngtm_platform::modules(pid)));
+        }
+        // 8.5a: Security tab fetch — pid-gated like the others (R6: unreadable degrades to
+        // all-None, the page renders em-dashes).
+        if self.details_tab == DetailsTab::Security
+            && self.details_security.as_ref().map(|(p, _)| *p) != Some(pid)
+        {
+            self.details_security = Some((pid, ngtm_platform::security_of_pid(pid)));
         }
         // 6.4a: Threads tab fetch — pid-gated like the others; the baseline resets with
         // the pid so the CPU-delta column always measures from tab-open-on-this-pid.
@@ -7666,6 +7677,13 @@ impl Render for ProcessesView {
                         theme,
                         self.details.as_ref(),
                         self.details_modules.as_ref(),
+                    ))
+                }
+                DetailsTab::Security => {
+                    sheet = sheet.child(details_page::security_page(
+                        theme,
+                        self.details.as_ref(),
+                        self.details_security.as_ref().map(|(_, s)| s),
                     ))
                 }
                 DetailsTab::Threads => {
@@ -12920,6 +12938,44 @@ mod details_page_tests {
                 .unwrap_or(false)
         });
         assert!(gone, "bogus pid must degrade to empty");
+        win.draw();
+    }
+
+    /// 8.5a Security sub-tab: tab switch fetches token + mitigation info for the selected
+    /// pid (own process always readable); a vanished pid degrades to all-None (R6).
+    #[test]
+    fn security_tab_fetches_and_degrades() {
+        let (_app, mut win) = open_view();
+        let me = std::process::id();
+        win.update(|v, _, cx| {
+            v.selected = Some(me);
+            v.active_page = "Details".to_string();
+            v.details_tab = super::details_page::DetailsTab::Security;
+            v.load_details();
+            cx.notify();
+        });
+        let sp = win.read(|v, _| v.details_security.as_ref().map(|(p, _)| *p));
+        assert_eq!(sp, Some(me), "security fetched for the selected pid");
+        let user_ok = win.read(|v, _| {
+            v.details_security
+                .as_ref()
+                .map(|(_, s)| s.user.is_some())
+                .unwrap_or(false)
+        });
+        assert!(user_ok, "own token user must be readable");
+        win.draw(); // Security sheet renders
+        // Vanished pid: degrade to all-None, never panic.
+        win.update(|v, _, _| {
+            v.selected = Some(u32::MAX);
+            v.details_ensure_fetch();
+        });
+        let degraded = win.read(|v, _| {
+            v.details_security
+                .as_ref()
+                .map(|(_, s)| s.user.is_none() && s.integrity.is_none())
+                .unwrap_or(false)
+        });
+        assert!(degraded, "bogus pid must degrade to None everywhere");
         win.draw();
     }
 

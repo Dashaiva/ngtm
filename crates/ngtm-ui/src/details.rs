@@ -191,21 +191,24 @@ pub fn page(theme: Theme, data: Option<&DetailsData>) -> impl IntoElement {
 }
 
 /// 6.3 Details sub-tabs. Overview = the live sheet; Environment = PEB env block (+CWD);
-/// Modules = loaded DLLs. Session state (not persisted).
+/// Modules = loaded DLLs. Session state (not persisted). 8.5a: Security = token security
+/// info + mitigation policies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetailsTab {
     Overview,
     Environment,
     Modules,
     Threads,
+    Security,
 }
 
 impl DetailsTab {
-    pub const ALL: [DetailsTab; 4] = [
+    pub const ALL: [DetailsTab; 5] = [
         DetailsTab::Overview,
         DetailsTab::Environment,
         DetailsTab::Modules,
         DetailsTab::Threads,
+        DetailsTab::Security,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -213,6 +216,7 @@ impl DetailsTab {
             DetailsTab::Environment => "Environment",
             DetailsTab::Modules => "Modules",
             DetailsTab::Threads => "Threads",
+            DetailsTab::Security => "Security",
         }
     }
 }
@@ -454,6 +458,77 @@ pub fn priority_label(p: i32) -> String {
     }
 }
 
+/// 8.5a: `Some(true)`/`Some(false)` → "On"/"Off"; `None` (R6: unreadable) → em-dash.
+pub fn on_off_label(b: Option<bool>) -> &'static str {
+    match b {
+        Some(true) => "On",
+        Some(false) => "Off",
+        None => "—",
+    }
+}
+
+/// Security sub-tab (8.5a): token security info + mitigation policies, one field row each.
+/// Every unreadable piece renders as an em-dash (R6).
+pub fn security_page(
+    theme: Theme,
+    data: Option<&DetailsData>,
+    fetch: Option<&ngtm_platform::ProcessSecurity>,
+) -> impl IntoElement {
+    let mut col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .px(px(tokens::spacing::S16))
+        .py(px(tokens::spacing::S12));
+    let Some(d) = data else {
+        return col.child(caption(
+            theme,
+            "Select a process on the Processes page, then open Details.".to_string(),
+        ));
+    };
+    if d.vanished() {
+        col = col.child(caption(
+            theme,
+            "This process is no longer in the process table.".to_string(),
+        ));
+    }
+    let Some(sec) = fetch else {
+        return col.child(caption(theme, "Security info unreadable.".to_string()));
+    };
+    col = col
+        .child(field(theme, "User name", sec.user.clone()))
+        .child(field(
+            theme,
+            "Integrity level",
+            sec.integrity.map(|s| s.to_string()),
+        ))
+        .child(field(
+            theme,
+            "Elevated",
+            match sec.elevated {
+                Some(true) => Some("Yes".to_string()),
+                Some(false) => Some("No".to_string()),
+                None => None,
+            },
+        ))
+        .child(field(
+            theme,
+            "DEP (data execution prevention)",
+            Some(on_off_label(sec.dep_enabled).to_string()),
+        ))
+        .child(field(
+            theme,
+            "ASLR",
+            Some(on_off_label(sec.aslr_enabled).to_string()),
+        ))
+        .child(field(
+            theme,
+            "CFG (control flow guard)",
+            Some(on_off_label(sec.cfg_enabled).to_string()),
+        ));
+    col
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,6 +539,13 @@ mod tests {
         assert_eq!(priority_label(2), "Highest");
         assert_eq!(priority_label(-2), "Lowest");
         assert_eq!(priority_label(7), "7");
+    }
+
+    #[test]
+    fn on_off_label_tristate() {
+        assert_eq!(on_off_label(Some(true)), "On");
+        assert_eq!(on_off_label(Some(false)), "Off");
+        assert_eq!(on_off_label(None), "—");
     }
 
     #[test]

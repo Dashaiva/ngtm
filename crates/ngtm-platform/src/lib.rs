@@ -107,6 +107,11 @@ pub mod process_details;
 pub use process_details::{details_of_pid, ProcessDetails};
 
 #[cfg(windows)]
+pub mod process_security;
+#[cfg(windows)]
+pub use process_security::{integrity_label, security_of_pid, ProcessSecurity};
+
+#[cfg(windows)]
 pub mod perf_data;
 #[cfg(windows)]
 pub use perf_data::PerfData;
