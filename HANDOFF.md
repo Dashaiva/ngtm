@@ -1,6 +1,35 @@
 # NGTM — Handoff
 
-## Current state (2026-12-13) — round 29 (tab feature parity: Startup/Services/Users/Details/Process menus)
+## Current state (2026-12-13) — round 30 (post-roadmap Phase 5: power-user UX)
+
+- **5.1 Freeze List (commit 74ca31f):** toolbar Freeze/Unfreeze toggle (always on the
+  Processes page, accent tint when active) + `Action::FreezeList` default F5 + auto-freeze
+  while a context menu is open + persisted `freeze_list` ini key.
+  `Self::freeze_merge(&self.rows, rows)`: locks pid order, refreshes numbers in place,
+  drops vanished rows, appends new pids at the end; headers refresh counts. Geometry-test
+  constants moved with the toolbar (run 674→574 etc.). Suite 192/0 (+5).
+- **5.2 View modes (this commit):** Grouped (default, TM structure) / Flat (Details-style
+  PID list) / Tree (full parent-child nesting, depth indent). Toolbar 3-segment switcher
+  (Grouped 64px / Flat 44 / Tree 44, accent tint on the active segment) at the head of the
+  trailing slot; persisted `view_mode=` ini key. Row build extracted to
+  `build_rows_for_mode(procs, cpu_map, disk_map, svchost_map, g)`; the switcher listener
+  rebuilds instantly from `prev` + `last_cpu_map` (no one-frame wait), selection/query
+  survive. ngtm-core `tree_over_subset` gained a recycled-PID guard: a parent→child link
+  is dropped when parent.create_time > child.create_time (both non-zero; 0 = lenient).
+- **Toolbar geometry fact (probe-measured):** the trailing slot is RIGHT-anchored — adding
+  the switcher extends page_actions LEFT; run/end/freeze keep their x (run stays [504,628],
+  center 574). Segment spans: Grouped [328,392], Flat [400,444], Tree [452,496]. Probe
+  technique: scan clicks at 2px steps recording state transitions, panic-print the events.
+- **Gotcha found:** the switcher listener passes an EMPTY disk map — every `disk_map[..]`
+  index inside `build_rows_for_mode` must be `.get(..).copied().unwrap_or(0.0)` (three
+  panics caught by the probe before the fix).
+- **Deferred (flagged):** power-user columns (PID/Priority/Handles/Threads/CommandLine via
+  header right-click) — needs the fixed TabCols machinery reworked; Ctrl-hold auto-freeze
+  (gpui 0.3 has no clean modifier-state hook; menu-open freeze covers the main case).
+- **Next:** 5.3 multi-select + batch ops; 5.4 filter tokens; 5.5 window-picker.
+  5.6 IFEO takeover SKIPPED (needs owner explicit go — mutates system registry).
+
+## Previous state — round 29 (tab feature parity: Startup/Services/Users/Details/Process menus)
 
 - **Owner: "both tiers, do it all" after the gap analysis. Five chunks shipped:**
   1. **Startup context menu** (r29a, commit 06e625f): right-click row → Enable/Disable

@@ -324,9 +324,23 @@ fn tree_over_subset(procs: &[ProcCounters], subset: &[usize]) -> Vec<(usize, usi
         return Vec::new();
     }
     let subset_pids: HashSet<u32> = subset.iter().map(|&i| procs[i].pid).collect();
+    // 5.2 recycled-PID guard: a parent→child link is only accepted when the parent's
+    // creation time is not AFTER the child's (a child cannot predate its parent). A stale
+    // ppid pointing at a recycled, younger pid drops here and the process becomes a root.
+    // Unknown create times (0) keep the link — degradation stays lenient (R6).
+    let create_of: HashMap<u32, u64> =
+        subset.iter().map(|&i| (procs[i].pid, procs[i].create_time)).collect();
     let mut children: HashMap<u32, Vec<usize>> = HashMap::with_capacity(subset.len());
     for &i in subset {
-        children.entry(procs[i].ppid).or_default().push(i);
+        let ppid = procs[i].ppid;
+        if subset_pids.contains(&ppid) {
+            if let (Some(&pc), Some(&cc)) = (create_of.get(&ppid), create_of.get(&procs[i].pid)) {
+                if pc != 0 && cc != 0 && pc > cc {
+                    continue;
+                }
+            }
+        }
+        children.entry(ppid).or_default().push(i);
     }
     for v in children.values_mut() {
         // Cached key: one lowercase alloc per element instead of per comparator call
@@ -493,7 +507,38 @@ mod tests {
         let procs = vec![proc(10, 99, "orphan.exe", false), proc(11, 0, "root.exe", false)];
         let tree = process_tree(&procs);
         assert_eq!(tree.len(), 2);
+        assert!(tree.iter().any(|r| r.proc.pid == 10 && r.depth == 0));
         assert!(tree.iter().all(|r| r.depth == 0), "orphans/roots must be depth 0");
+    }
+
+    /// 5.2 recycled-PID guard: a child whose create_time predates its (in-table) parent's
+    /// is an impossible link — the ppid must point at a recycled pid. The child becomes a
+    /// root instead of nesting under a process born after it. Equal/unknown times stay lenient.
+    #[test]
+    fn tree_drops_false_parent_links_from_pid_recycling() {
+        let mut parent = proc(10, 1, "parent.exe", false);
+        parent.create_time = 100;
+        let mut child = proc(20, 10, "child.exe", false);
+        child.create_time = 50; // predates the parent -> impossible link
+        let procs = [parent, child];
+        let tree = process_tree(&procs);
+        assert!(
+            tree.iter().all(|r| r.depth == 0),
+            "false parent link must drop: {:?}",
+            tree.iter().map(|r| (r.proc.pid, r.depth)).collect::<Vec<_>>()
+        );
+        // Valid chronology keeps the nesting.
+        let mut parent2 = proc(10, 1, "parent.exe", false);
+        parent2.create_time = 50;
+        let mut child2 = proc(20, 10, "child.exe", false);
+        child2.create_time = 100;
+        let procs2 = [parent2, child2];
+        let tree2 = process_tree(&procs2);
+        assert_eq!(tree2[1].depth, 1, "valid parent-child stays nested");
+        // Unknown create times (0) stay lenient.
+        let procs3 = [proc(10, 1, "p.exe", false), proc(20, 10, "c.exe", false)];
+        let tree3 = process_tree(&procs3);
+        assert_eq!(tree3[1].depth, 1, "unknown times keep the link");
     }
 
     #[test]

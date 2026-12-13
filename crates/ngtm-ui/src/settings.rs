@@ -122,6 +122,51 @@ impl NavStyle {
     }
 }
 
+/// Processes-page view mode (5.2: owner roadmap). Grouped is the TM-style app grouping
+/// (default); Flat is a Details-style PID list; Tree is the full parent-child nesting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    /// TM-style: Apps groups + Background (the default).
+    #[default]
+    Grouped,
+    /// Flat process list, no grouping, no headers.
+    Flat,
+    /// Full process tree (parent-child nesting, depth indent).
+    Tree,
+}
+
+impl ViewMode {
+    /// Parse from the persisted token (case-insensitive); unknown → default.
+    pub fn parse(s: &str) -> ViewMode {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "flat" => ViewMode::Flat,
+            "tree" => ViewMode::Tree,
+            _ => ViewMode::Grouped,
+        }
+    }
+
+    /// The persisted token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewMode::Grouped => "grouped",
+            ViewMode::Flat => "flat",
+            ViewMode::Tree => "tree",
+        }
+    }
+
+    /// The three modes, toolbar order.
+    pub const ALL: [ViewMode; 3] = [ViewMode::Grouped, ViewMode::Flat, ViewMode::Tree];
+
+    /// Settings/toolbar label.
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::Grouped => "Grouped",
+            ViewMode::Flat => "Flat",
+            ViewMode::Tree => "Tree",
+        }
+    }
+}
+
 /// A remappable action in the main window (3.2). The set is fixed so bindings,
 /// dispatch, and the settings UI stay in sync. Dialog/menu editing keys are fixed
 /// and never remapped.
@@ -265,6 +310,8 @@ pub struct Settings {
     pub show_end_button: bool,
     /// Freeze-list state (5.1): row order locked; numbers still update in place.
     pub freeze_list: bool,
+    /// Processes-page view mode (5.2).
+    pub view_mode: ViewMode,
     /// Remappable shortcuts (3.2), indexed by [`Action`] as usize; `None` = unassigned.
     pub bindings: [Option<KeyChord>; Action::COUNT],
 }
@@ -283,6 +330,7 @@ impl Default for Settings {
             show_run_button: true,
             show_end_button: true,
             freeze_list: false,
+            view_mode: ViewMode::Grouped,
             bindings,
         }
     }
@@ -325,6 +373,7 @@ impl Settings {
                 "show_run_task" => s.show_run_button = parse_bool(value, true),
                 "show_end_task" => s.show_end_button = parse_bool(value, true),
                 "freeze_list" => s.freeze_list = parse_bool(value, false),
+                "view_mode" => s.view_mode = ViewMode::parse(value),
                 "accent" => {
                     if let Some(color) = parse_hex(value) {
                         if tokens::accents::ALL.contains(&color) {
@@ -341,14 +390,15 @@ impl Settings {
     /// The serialized form (round-trips through [`Settings::parse`]).
     pub fn to_string_form(&self) -> String {
         let mut out = format!(
-            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\nshow_run_task={}\nshow_end_task={}\nfreeze_list={}\n",
+            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\nshow_run_task={}\nshow_end_task={}\nfreeze_list={}\nview_mode={}\n",
             self.theme_mode.as_str(),
             self.accent,
             self.density.as_str(),
             self.nav.as_str(),
             self.show_run_button,
             self.show_end_button,
-            self.freeze_list
+            self.freeze_list,
+            self.view_mode.as_str()
         );
         for action in Action::ALL {
             let chord = self.bindings[action as usize]

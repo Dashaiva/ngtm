@@ -20,7 +20,7 @@ use gpui::{
     InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle,
     TextRun, Window, px, rgb,
 };
-use ngtm_core::{cpu_pct, disk_mbps, group_processes, NetRates, ProcCounters};
+use ngtm_core::{cpu_pct, disk_mbps, group_processes, process_tree, NetRates, ProcCounters};
 use ngtm_platform::net_worker::{NetUpdate, NetWorker};
 use ngtm_platform::{
     app_icon_for_path, app_icon_for_pid, details_of_pid, encode_bmp32, exe_path_of_pid,
@@ -64,7 +64,7 @@ use crate::services as services_page;
 use crate::startup::{self as startup_page, StartupRow};
 use crate::users::{self as users_page, UserRow};
 use crate::cols::{self, ColDrag};
-use crate::settings::{self, Density, NavStyle, Settings, ThemeMode};
+use crate::settings::{self, Density, NavStyle, Settings, ThemeMode, ViewMode};
 use crate::tokens::{self, Theme};
 use crate::widgets;
 
@@ -1012,6 +1012,163 @@ impl ProcessesView {
     }
 
     /// Fold one sampler frame into display rows.
+    /// 5.2 view modes: build the row list for the active mode. Flat = Details-style
+    /// PID list; Tree = full parent-child nesting (depth indent); Grouped keeps the
+    /// TM Apps/Background structure. Pure w.r.t. frame data (net cells read self).
+    fn build_rows_for_mode(
+        &self,
+        procs: &[ProcCounters],
+        cpu_map: &HashMap<u32, f64>,
+        disk_map: &HashMap<u32, f64>,
+        svchost_map: &HashMap<u32, Vec<String>>,
+        g: &ngtm_core::ProcessGroups,
+    ) -> Vec<Row> {
+        let mut rows = Vec::with_capacity(procs.len() + 2);
+        // 5.2 view modes: Flat = Details-style PID list, Tree = full nesting (depth indent
+        // rides the same renderer rule as app members); Grouped keeps the TM structure.
+        if self.settings.view_mode == ViewMode::Flat {
+            for p in procs {
+                rows.push(Row {
+                    kind: RowKind::Proc,
+                    pid: p.pid,
+                    depth: 0,
+                    name: p.name.clone(),
+                    friendly: row_friendly(p, svchost_map),
+                    cpu: cpu_map[&p.pid],
+                    mem_mib: p.mem_mib(),
+                    disk: disk_map.get(&p.pid).copied().unwrap_or(0.0),
+                    net: self.net_cell(p.pid),
+                    count: 0,
+                });
+            }
+        } else if self.settings.view_mode == ViewMode::Tree {
+            for tr in process_tree(&procs) {
+                let p = tr.proc;
+                rows.push(Row {
+                    kind: RowKind::Proc,
+                    pid: p.pid,
+                    depth: tr.depth,
+                    name: p.name.clone(),
+                    friendly: row_friendly(p, svchost_map),
+                    cpu: cpu_map[&p.pid],
+                    mem_mib: p.mem_mib(),
+                    disk: disk_map.get(&p.pid).copied().unwrap_or(0.0),
+                    net: self.net_cell(p.pid),
+                    count: 0,
+                });
+            }
+        }
+        if self.settings.view_mode == ViewMode::Grouped {
+        rows.push(Row {
+            kind: RowKind::AppsHeader,
+            pid: 0,
+            depth: 0,
+            name: String::new(),
+            friendly: None,
+            cpu: 0.0,
+            mem_mib: 0.0,
+            disk: 0.0,
+            net: None,
+            count: g.apps.len(),
+        });
+        for group in &g.apps {
+            let root = group.root;
+            // Aggregated group values (TM shows per-app totals, not per-process).
+            let agg_cpu: f64 = group.members.iter().map(|m| cpu_map[&m.proc.pid]).sum();
+            let agg_mem: f64 = group.members.iter().map(|m| m.proc.mem_mib()).sum();
+            let agg_disk: f64 = group
+                .members
+                .iter()
+                .map(|m| disk_map.get(&m.proc.pid).copied().unwrap_or(0.0))
+                .sum();
+            // Phase 4.1: aggregate the members' net readings for the root row. Worker off:
+            // None when no member has a reading (the root shows "—"). Worker on: every
+            // member contributes (missing = observed idle), so the root total always exists.
+            let agg_net = if self.net_worker.is_some() {
+                let mut acc = NetRates::default();
+                for m in &group.members {
+                    if let Some(n) = self.net_map.get(&m.proc.pid) {
+                        acc.sent_mbps += n.sent_mbps;
+                        acc.recv_mbps += n.recv_mbps;
+                    }
+                }
+                Some(acc)
+            } else {
+                group
+                    .members
+                    .iter()
+                    .filter_map(|m| self.net_map.get(&m.proc.pid).copied())
+                    .fold(None, |acc: Option<NetRates>, n| {
+                        Some(match acc {
+                            Some(a) => NetRates {
+                                sent_mbps: a.sent_mbps + n.sent_mbps,
+                                recv_mbps: a.recv_mbps + n.recv_mbps,
+                            },
+                            None => n,
+                        })
+                    })
+            };
+            rows.push(Row {
+                kind: RowKind::AppRoot,
+                pid: root.pid,
+                depth: 0,
+                name: root.name.clone(),
+                friendly: row_friendly(root, svchost_map),
+                cpu: agg_cpu,
+                mem_mib: agg_mem,
+                disk: agg_disk,
+                net: agg_net,
+                count: group.members.len(),
+            });
+            for m in &group.members {
+                if m.proc.pid == root.pid {
+                    continue; // root already emitted
+                }
+                rows.push(Row {
+                    kind: RowKind::AppMember,
+                    pid: m.proc.pid,
+                    depth: m.depth,
+                    name: m.proc.name.clone(),
+                    friendly: row_friendly(&m.proc, svchost_map),
+                    cpu: cpu_map[&m.proc.pid],
+                    mem_mib: m.proc.mem_mib(),
+                    disk: disk_map.get(&m.proc.pid).copied().unwrap_or(0.0),
+                    net: self.net_cell(m.proc.pid),
+                    count: 0,
+                });
+            }
+        }
+        rows.push(Row {
+            kind: RowKind::BackgroundHeader,
+            pid: 0,
+            depth: 0,
+            name: String::new(),
+            friendly: None,
+            cpu: 0.0,
+            mem_mib: 0.0,
+            disk: 0.0,
+            net: None,
+            count: g.background.len(),
+        });
+        for p in &g.background {
+            rows.push(Row {
+                kind: RowKind::Proc,
+                pid: p.pid,
+                depth: 0,
+                name: p.name.clone(),
+                friendly: row_friendly(p, svchost_map),
+                cpu: cpu_map[&p.pid],
+                mem_mib: p.mem_mib(),
+                disk: disk_map.get(&p.pid).copied().unwrap_or(0.0),
+                net: self.net_cell(p.pid),
+                count: 0,
+            });
+        }
+        } // end Grouped branch (5.2)
+
+        rows
+    }
+
     fn apply_frame(&mut self, frame: SampleFrame) {
         // Performance tab parity: sample the PDH data layer once per frame while the tab is
         // active (lazy-init on first visit; a counter this machine lacks degrades to zeros,
@@ -1110,11 +1267,13 @@ impl ProcessesView {
         // 3.5 grouping parity (owner spec 2026-12-11): pid → group-root map for the
         // whole-group hover wash, plus the system totals behind the heat gradient.
         self.row_group.clear();
-        for group in &g.apps {
-            let root_pid = group.root.pid;
-            self.row_group.insert(root_pid, root_pid);
-            for m in &group.members {
-                self.row_group.insert(m.proc.pid, root_pid);
+        if self.settings.view_mode == ViewMode::Grouped {
+            for group in &g.apps {
+                let root_pid = group.root.pid;
+                self.row_group.insert(root_pid, root_pid);
+                for m in &group.members {
+                    self.row_group.insert(m.proc.pid, root_pid);
+                }
             }
         }
         self.mem_total_mib = if frame.sys.mem_total_bytes > 0 {
@@ -1189,111 +1348,11 @@ impl ProcessesView {
             }
         }
 
-        let mut rows = Vec::with_capacity(frame.procs.len() + 2);
         // 2.c3 display map (read-only for the row builders below).
         let empty_svchost: HashMap<u32, Vec<String>> = HashMap::new();
         let svchost_map = self.svchost_map.as_ref().unwrap_or(&empty_svchost);
-        rows.push(Row {
-            kind: RowKind::AppsHeader,
-            pid: 0,
-            depth: 0,
-            name: String::new(),
-            friendly: None,
-            cpu: 0.0,
-            mem_mib: 0.0,
-            disk: 0.0,
-            net: None,
-            count: g.apps.len(),
-        });
-        for group in &g.apps {
-            let root = group.root;
-            // Aggregated group values (TM shows per-app totals, not per-process).
-            let agg_cpu: f64 = group.members.iter().map(|m| cpu_map[&m.proc.pid]).sum();
-            let agg_mem: f64 = group.members.iter().map(|m| m.proc.mem_mib()).sum();
-            let agg_disk: f64 = group.members.iter().map(|m| disk_map[&m.proc.pid]).sum();
-            // Phase 4.1: aggregate the members' net readings for the root row. Worker off:
-            // None when no member has a reading (the root shows "—"). Worker on: every
-            // member contributes (missing = observed idle), so the root total always exists.
-            let agg_net = if self.net_worker.is_some() {
-                let mut acc = NetRates::default();
-                for m in &group.members {
-                    if let Some(n) = self.net_map.get(&m.proc.pid) {
-                        acc.sent_mbps += n.sent_mbps;
-                        acc.recv_mbps += n.recv_mbps;
-                    }
-                }
-                Some(acc)
-            } else {
-                group
-                    .members
-                    .iter()
-                    .filter_map(|m| self.net_map.get(&m.proc.pid).copied())
-                    .fold(None, |acc: Option<NetRates>, n| {
-                        Some(match acc {
-                            Some(a) => NetRates {
-                                sent_mbps: a.sent_mbps + n.sent_mbps,
-                                recv_mbps: a.recv_mbps + n.recv_mbps,
-                            },
-                            None => n,
-                        })
-                    })
-            };
-            rows.push(Row {
-                kind: RowKind::AppRoot,
-                pid: root.pid,
-                depth: 0,
-                name: root.name.clone(),
-                friendly: row_friendly(root, svchost_map),
-                cpu: agg_cpu,
-                mem_mib: agg_mem,
-                disk: agg_disk,
-                net: agg_net,
-                count: group.members.len(),
-            });
-            for m in &group.members {
-                if m.proc.pid == root.pid {
-                    continue; // root already emitted
-                }
-                rows.push(Row {
-                    kind: RowKind::AppMember,
-                    pid: m.proc.pid,
-                    depth: m.depth,
-                    name: m.proc.name.clone(),
-                    friendly: row_friendly(&m.proc, svchost_map),
-                    cpu: cpu_map[&m.proc.pid],
-                    mem_mib: m.proc.mem_mib(),
-                    disk: disk_map[&m.proc.pid],
-                    net: self.net_cell(m.proc.pid),
-                    count: 0,
-                });
-            }
-        }
-        rows.push(Row {
-            kind: RowKind::BackgroundHeader,
-            pid: 0,
-            depth: 0,
-            name: String::new(),
-            friendly: None,
-            cpu: 0.0,
-            mem_mib: 0.0,
-            disk: 0.0,
-            net: None,
-            count: g.background.len(),
-        });
-        for p in &g.background {
-            rows.push(Row {
-                kind: RowKind::Proc,
-                pid: p.pid,
-                depth: 0,
-                name: p.name.clone(),
-                friendly: row_friendly(p, svchost_map),
-                cpu: cpu_map[&p.pid],
-                mem_mib: p.mem_mib(),
-                disk: disk_map[&p.pid],
-                net: self.net_cell(p.pid),
-                count: 0,
-            });
-        }
+        // 5.2 view modes: Flat / Tree / Grouped row sets (extracted, 5.2).
+        let rows = self.build_rows_for_mode(&frame.procs, &cpu_map, &disk_map, svchost_map, &g);
 
         // 5.1 Freeze list: while frozen (the setting, or a context menu is open — the
         // menu-open auto-freeze keeps rows under the cursor from sliding away), the row
@@ -5255,6 +5314,64 @@ impl Render for ProcessesView {
             // Layout editor (3.2b): each primary action can be hidden in Settings > Toolbar;
             // the gear keeps its right-edge slot either way.
             let mut page_actions = div().flex().items_center().gap_2();
+            // 5.2 view-mode switcher: compact 3-segment control (Grouped | Flat | Tree),
+            // persisted; the active segment tints.
+            for mode in ViewMode::ALL {
+                let active = self.settings.view_mode == mode;
+                let seg_w = match mode {
+                    ViewMode::Grouped => 64.0,
+                    ViewMode::Flat => 44.0,
+                    ViewMode::Tree => 44.0,
+                };
+                let mut seg = div()
+                    .id(("view-mode", mode as usize))
+                    .w(px(seg_w))
+                    .h(px(tokens::heights::CTRL_MD))
+                    .rounded(px(tokens::radii::R8))
+                    .border_1()
+                    .border_color(rgb(if active { theme.accent } else { theme.line_strong }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(tokens::type_scale::SECONDARY))
+                    .text_color(rgb(if active { theme.accent } else { theme.text }))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(theme.wash)))
+                    .child(mode.label());
+                if active {
+                    seg = seg.bg(rgb(theme.accent_wash));
+                }
+                seg = seg.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    this.settings.view_mode = mode;
+                    this.apply_settings(cx);
+                    // Re-derive the row set immediately from the last snapshot so the
+                    // switch feels instant (the next frame would do it too, at sampler
+                    // rate). Numbers come from the retained CPU map; disk/net cells show
+                    // empty until the next frame fills them (one tick, no flash of wrong
+                    // values).
+                    if let Some(procs) = this.prev.clone() {
+                        let cpu_map = this.last_cpu_map.clone();
+                        let empty_disk: HashMap<u32, f64> = HashMap::new();
+                        let svchost = this.svchost_map.clone().unwrap_or_default();
+                        let g = group_processes(&procs);
+                        this.row_group.clear();
+                        for group in &g.apps {
+                            let root_pid = group.root.pid;
+                            this.row_group.insert(root_pid, root_pid);
+                            for m in &group.members {
+                                this.row_group.insert(m.proc.pid, root_pid);
+                            }
+                        }
+                        let rows =
+                            this.build_rows_for_mode(&procs, &cpu_map, &empty_disk, &svchost, &g);
+                        this.natural = rows.clone();
+                        this.rows = rows;
+                        this.resort_rows();
+                    }
+                    cx.notify();
+                }));
+                page_actions = page_actions.child(seg);
+            }
             if self.settings.show_run_button {
                 page_actions = page_actions.child(run_btn);
             }
@@ -9659,5 +9776,106 @@ mod latency_tests {
         );
         assert!(pct(&t_search, 0.99) < 16.0, "search p99 must fit one frame");
         assert!(pct(&t_tree, 0.99) < 16.0, "tree toggle p99 must fit one frame");
+    }
+}
+
+#[cfg(test)]
+mod view_mode_tests {
+    use super::test_harness::{open_view, sproc, synthetic_frame};
+    use super::*;
+
+    const TB_Y: f32 = 24.0;
+    // 5.2 toolbar segment centers. The trailing slot is right-anchored: the 152px switcher
+    // extends page_actions LEFT, so run/end/freeze do not move (run stays [504,628]).
+    // Probed spans: Grouped [328,392], Flat [400,444], Tree [452,496].
+    const GROUPED_X: f32 = 360.0;
+    const FLAT_X: f32 = 422.0;
+    const TREE_X: f32 = 474.0;
+
+    fn fixture() -> Vec<ProcCounters> {
+        vec![
+            sproc(10, 1, "parent.exe", true),
+            sproc(20, 10, "child.exe", false),
+            sproc(30, 1, "other.exe", false),
+        ]
+    }
+
+    #[test]
+    fn grouped_mode_has_headers_flat_and_tree_do_not() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.settings.view_mode = ViewMode::Grouped;
+            v.apply_frame(synthetic_frame(fixture()));
+            assert!(v.rows.iter().any(|r| r.kind == RowKind::AppsHeader), "grouped shows Apps header");
+            assert!(v.rows.iter().any(|r| r.kind == RowKind::BackgroundHeader), "grouped shows Background header");
+            v.settings.view_mode = ViewMode::Flat;
+            v.apply_frame(synthetic_frame(fixture()));
+            assert_eq!(v.rows.len(), 3, "flat lists every process once");
+            assert!(v.rows.iter().all(|r| r.kind == RowKind::Proc), "flat has no headers");
+            v.settings.view_mode = ViewMode::Tree;
+            v.apply_frame(synthetic_frame(fixture()));
+            assert_eq!(v.rows.len(), 3, "tree lists every process once");
+            assert!(v.rows.iter().all(|r| r.kind == RowKind::Proc), "tree has no headers");
+            cx.notify();
+        });
+    }
+
+    #[test]
+    fn tree_mode_nests_by_parent() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.settings.view_mode = ViewMode::Tree;
+            v.apply_frame(synthetic_frame(fixture()));
+            let depth_of = |pid: u32| v.rows.iter().find(|r| r.pid == pid).map(|r| r.depth);
+            assert_eq!(depth_of(10), Some(0), "root at depth 0");
+            assert_eq!(depth_of(20), Some(1), "child nests under its parent");
+            assert_eq!(depth_of(30), Some(0), "second root at depth 0");
+            cx.notify();
+        });
+    }
+
+    #[test]
+    fn toolbar_switcher_switches_modes_and_keeps_selection_and_query() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.selected = Some(10);
+            v.query = "child".to_string();
+            cx.notify();
+        });
+        win.draw();
+        win.simulate_mouse_down(point(px(FLAT_X), px(TB_Y)), MouseButton::Left);
+        win.draw();
+        win.read(|v, _| {
+            assert_eq!(v.settings.view_mode, ViewMode::Flat, "Flat segment click switches");
+            assert_eq!(v.selected, Some(10), "selection survives the switch");
+            assert_eq!(v.query, "child", "query survives the switch");
+            assert!(v.rows.iter().all(|r| r.kind == RowKind::Proc), "rebuilt flat rows have no headers");
+        });
+        win.simulate_mouse_down(point(px(TREE_X), px(TB_Y)), MouseButton::Left);
+        win.draw();
+        win.read(|v, _| {
+            assert_eq!(v.settings.view_mode, ViewMode::Tree, "Tree segment click switches");
+            assert_eq!(v.selected, Some(10), "selection survives again");
+        });
+        win.simulate_mouse_down(point(px(GROUPED_X), px(TB_Y)), MouseButton::Left);
+        win.draw();
+        win.read(|v, _| {
+            assert_eq!(v.settings.view_mode, ViewMode::Grouped, "Grouped segment click switches back");
+            assert!(v.rows.iter().any(|r| r.kind == RowKind::AppsHeader), "headers return");
+        });
+    }
+
+    #[test]
+    fn view_mode_round_trips_through_the_ini() {
+        let (_app, mut win) = open_view();
+        let path = win.read(|v, _| v.settings_path.clone().unwrap());
+        win.update(|v, _, _| v.settings.view_mode = ViewMode::Tree);
+        let s = win.read(|v, _| v.settings.clone());
+        settings::save(&path, &s).expect("save");
+        let back = settings::load(&path);
+        assert_eq!(back.view_mode, ViewMode::Tree, "view_mode round-trips");
+        let missing = settings::load(&std::env::temp_dir().join("ngtm-missing-52.ini"));
+        assert_eq!(missing.view_mode, ViewMode::Grouped, "missing file defaults to Grouped");
+        let _ = std::fs::remove_file(&path);
     }
 }
