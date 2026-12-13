@@ -38,20 +38,23 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, ShellExecuteW, NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE,
+    NIM_DELETE, NIM_MODIFY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetMessageW, GetCursorPos, GetWindowLongPtrW,
     IsIconic, IsWindow, IsWindowVisible, LoadImageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW,
+    RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
-    HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MF_STRING, MSG, SW_HIDE,
+    HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MF_CHECKED, MF_POPUP, MF_STRING, MSG, SW_HIDE,
     SW_RESTORE, SW_SHOW, TPM_RIGHTBUTTON, WM_APP,
     WM_COMMAND,
     WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP,
 };
+
+use crate::tray_metrics;
+use crate::tray_metrics::{metric_icon_mask, metric_icon_rgba, metric_uid, MetricKind, TrayMetricValues};
 
 /// Hotkey id (arbitrary; process-unique). "NG" in ASCII.
 const HOTKEY_ID: i32 = 0x4E47;
@@ -59,9 +62,15 @@ const HOTKEY_ID: i32 = 0x4E47;
 const WM_TRAY: u32 = WM_APP + 1;
 /// Private shutdown message: UI → shell thread ("retire cleanly").
 const WM_SHELL_SHUTDOWN: u32 = WM_APP + 2;
+/// 8.4a: metric snapshot message: UI → shell thread. wParam = packed low 32 bits,
+/// lParam = packed net Mbps (see [`tray_metrics::pack`]).
+const WM_METRICS: u32 = WM_APP + 3;
 /// Tray menu item ids.
 const MENU_SHOW: usize = 101;
 const MENU_EXIT: usize = 102;
+/// 8.4a: "Tray metrics" submenu parent + the five toggle items (base + slot index).
+const MENU_TRAY_METRICS: usize = 103;
+const MENU_METRIC_BASE: usize = 110;
 /// Tray icon size (px). The notification area scales it; 32 is the safe standard.
 const ICON_SIZE: usize = 32;
 
@@ -84,6 +93,9 @@ pub enum ShellEvent {
     TrayActivate,
     /// The user chose Exit in the tray menu — the UI must quit the app.
     Quit,
+    /// 8.4a: the user toggled a tray-metric icon; carries the new enabled mask so the
+    /// UI can persist it to settings.ini.
+    TrayMetrics(u8),
 }
 
 /// Handle to the running shell. Stored in the view; polled by the frame pump.
@@ -294,13 +306,14 @@ pub fn open_services_msc() -> Result<(), String> {
 
 /// Spawn the shell thread: hidden message window + global hotkey + tray icon, watching
 /// `main_hwnd` (the gpui window, as a raw HWND value) for show/raise targets.
+/// 8.4a: `tray_mask` enables secondary metric tray icons (bit i = [`MetricKind::ALL`][i]).
 /// Returns None when anything fails (R6 — the app runs fine without a shell).
-pub fn spawn_shell(main_hwnd: isize) -> Option<ShellHandle> {
+pub fn spawn_shell(main_hwnd: isize, tray_mask: u8) -> Option<ShellHandle> {
     let (tx, rx) = mpsc::channel::<ShellEvent>();
     let (hwnd_tx, hwnd_rx) = mpsc::channel::<isize>();
     let thread = thread::Builder::new()
         .name("ngtm-shell".to_string())
-        .spawn(move || shell_thread(main_hwnd as HWND, tx, hwnd_tx))
+        .spawn(move || shell_thread(main_hwnd as HWND, tx, hwnd_tx, tray_mask))
         .ok()?;
     // The thread creates its window synchronously before handing the HWND back, so this
     // blocking recv is bounded by window creation (~ms). R6: any failure = no shell.
@@ -320,6 +333,21 @@ pub fn spawn_shell(main_hwnd: isize) -> Option<ShellHandle> {
 struct ShellState {
     tx: Sender<ShellEvent>,
     main_hwnd: HWND,
+    /// 8.4a: enabled metric mask (bit i = MetricKind::ALL[i]); 0 = no metric icons.
+    tray_mask: u8,
+    /// 8.4a: latest packed metric values (all n/a until the first WM_METRICS).
+    values: TrayMetricValues,
+    /// 8.4a: last tooltip painted per slot (skip tray ops when nothing changed).
+    last_tips: [String; tray_metrics::METRIC_COUNT],
+    /// 8.4a: per-slot icon handles (null = not built/failed) + tray-added flags.
+    metric_icons: [HICON; tray_metrics::METRIC_COUNT],
+    metric_added: [bool; tray_metrics::METRIC_COUNT],
+    /// 8.4a: the brand icon handle (owned by the thread body's cleanup; read here for the
+    /// TaskbarCreated re-add) + whether it made it into the tray.
+    brand_icon: HICON,
+    tray_added: bool,
+    /// 8.4a: the registered "TaskbarCreated" atom message (0 = registration failed).
+    taskbar_msg: u32,
 }
 
 unsafe extern "system" fn wndproc(
@@ -333,6 +361,22 @@ unsafe extern "system" fn wndproc(
         if raw != 0 {
             // SAFETY: the pointer came from our own Box::into_raw in the thread body and is
             // written exactly once; WM_DESTROY fires exactly once per window.
+            // 8.4a: metric icons must leave the tray BEFORE the state (and its icon
+            // handles) die — NIM_DELETE here, while the handles are still live.
+            let st = &mut *(raw as *mut ShellState);
+            for slot in 0..tray_metrics::METRIC_COUNT {
+                if st.metric_added[slot] {
+                    let mut nid: NOTIFYICONDATAW = zeroed();
+                    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+                    nid.hWnd = hwnd;
+                    nid.uID = metric_uid(MetricKind::ALL[slot]);
+                    unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+                }
+                if !st.metric_icons[slot].is_null() {
+                    unsafe { DestroyIcon(st.metric_icons[slot]) };
+                    st.metric_icons[slot] = ptr::null_mut();
+                }
+            }
             drop(unsafe { Box::from_raw(raw as *mut ShellState) });
         }
         PostQuitMessage(0);
@@ -345,7 +389,33 @@ unsafe extern "system" fn wndproc(
     }
     // SAFETY: the pointer is a live ShellState for the window's working life (freed only on
     // WM_DESTROY, handled above before any other message can observe a stale pointer).
-    let state = &*(raw as *const ShellState);
+    // &mut is safe: only this (shell) thread dispatches this window's messages.
+    let state = &mut *(raw as *mut ShellState);
+    // 8.4a: explorer restarted the notification area — re-add brand + metric icons.
+    // (Checked before the match: atom messages are process-unique and can't collide
+    // with the WM_APP-range constants.)
+    if state.taskbar_msg != 0 && msg == state.taskbar_msg {
+        if !state.brand_icon.is_null() && state.tray_added {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAY;
+            nid.hIcon = state.brand_icon;
+            let tip = wide("NGTM \u{2014} press Ctrl+Alt+T to open");
+            for (i, &ch) in tip.iter().enumerate().take(128) {
+                nid.szTip[i] = ch;
+            }
+            Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+        for slot in 0..tray_metrics::METRIC_COUNT {
+            if state.tray_mask & (1 << slot) != 0 && !state.metric_added[slot] {
+                add_metric_icon(state, hwnd, slot);
+            }
+        }
+        return 0;
+    }
     match msg {
         WM_HOTKEY => {
             if (wp as u32) == HOTKEY_ID as u32 {
@@ -361,13 +431,20 @@ unsafe extern "system" fn wndproc(
                     show_and_raise(state.main_hwnd);
                     let _ = state.tx.send(ShellEvent::TrayActivate);
                 }
-                WM_RBUTTONUP => show_tray_menu(hwnd),
+                WM_RBUTTONUP => show_tray_menu(hwnd, state),
                 _ => {}
             }
             0
         }
+        WM_METRICS => {
+            // 8.4a: packed snapshot from the UI thread (wParam = low 32 bits, lParam = net).
+            state.values = tray_metrics::unpack(wp as u32, lp as u16);
+            refresh_metric_icons(state, hwnd);
+            0
+        }
         WM_COMMAND => {
-            match (wp as u32 & 0xFFFF) as usize {
+            let id = (wp as u32 & 0xFFFF) as usize;
+            match id {
                 MENU_SHOW => show_and_raise(state.main_hwnd),
                 MENU_EXIT => {
                     // X now hides to tray instead of quitting, so the main window may be
@@ -379,6 +456,18 @@ unsafe extern "system" fn wndproc(
                         show_and_raise(main);
                     }
                     let _ = state.tx.send(ShellEvent::Quit);
+                }
+                // 8.4a: metric toggle items (base + slot index).
+                id if (MENU_METRIC_BASE..MENU_METRIC_BASE + tray_metrics::METRIC_COUNT).contains(&id) => {
+                    let slot = id - MENU_METRIC_BASE;
+                    let bit = 1u8 << slot;
+                    state.tray_mask ^= bit;
+                    if state.tray_mask & bit != 0 {
+                        add_metric_icon(state, hwnd, slot);
+                    } else {
+                        remove_metric_icon(state, hwnd, slot);
+                    }
+                    let _ = state.tx.send(ShellEvent::TrayMetrics(state.tray_mask));
                 }
                 _ => {}
             }
@@ -422,8 +511,10 @@ pub fn hide_main_window(hwnd: isize) {
     }
 }
 
-/// Right-click menu at the cursor: Show NGTM / Exit.
-fn show_tray_menu(shell_hwnd: HWND) {
+/// Right-click menu at the cursor: Show NGTM / Tray metrics ▸ / Exit.
+/// 8.4a: the submenu lists the five metric slots with checkmarks from the live mask;
+/// clicking one toggles it (WM_COMMAND handles the flip + persistence event).
+fn show_tray_menu(shell_hwnd: HWND, state: &mut ShellState) {
     // SAFETY: all calls documented; failures (null menu, etc.) degrade to "no menu".
     unsafe {
         let menu = CreatePopupMenu();
@@ -433,6 +524,22 @@ fn show_tray_menu(shell_hwnd: HWND) {
         let show_text = wide("Show NGTM");
         let exit_text = wide("Exit");
         AppendMenuW(menu, MF_STRING, MENU_SHOW, show_text.as_ptr());
+        // 8.4a: metric toggles in a submenu (popup parent = the submenu's HMENU).
+        let sub = CreatePopupMenu();
+        if !sub.is_null() {
+            for (slot, kind) in MetricKind::ALL.iter().enumerate() {
+                let checked = state.tray_mask & (1 << slot) != 0;
+                let label = wide(kind.label());
+                AppendMenuW(
+                    sub,
+                    MF_STRING | u32::from(checked) * MF_CHECKED,
+                    MENU_METRIC_BASE + slot,
+                    label.as_ptr(),
+                );
+            }
+            let metrics_text = wide("Tray metrics");
+            AppendMenuW(menu, MF_POPUP, sub as usize, metrics_text.as_ptr());
+        }
         AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_text.as_ptr());
         let mut pt = zeroed::<POINT>();
         GetCursorPos(&mut pt);
@@ -440,10 +547,13 @@ fn show_tray_menu(shell_hwnd: HWND) {
         SetForegroundWindow(shell_hwnd);
         TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, shell_hwnd, ptr::null());
         DestroyMenu(menu);
+        if !sub.is_null() {
+            DestroyMenu(sub);
+        }
     }
 }
 
-fn shell_thread(main_hwnd: HWND, tx: Sender<ShellEvent>, hwnd_tx: Sender<isize>) {
+fn shell_thread(main_hwnd: HWND, tx: Sender<ShellEvent>, hwnd_tx: Sender<isize>, tray_mask: u8) {
     // SAFETY: every call below is documented Win32; each failure path degrades (R6) and
     // the thread simply retires without a shell. Pointers handed to the API are live
     // locals (wide-string buffers, zeroed structs) or thread-owned state.
@@ -481,6 +591,16 @@ fn shell_thread(main_hwnd: HWND, tx: Sender<ShellEvent>, hwnd_tx: Sender<isize>)
         let state = Box::new(ShellState {
             tx,
             main_hwnd,
+            tray_mask: tray_mask & 0x1F,
+            values: TrayMetricValues::default(),
+            last_tips: Default::default(),
+            metric_icons: [ptr::null_mut(); tray_metrics::METRIC_COUNT],
+            metric_added: [false; tray_metrics::METRIC_COUNT],
+            brand_icon: ptr::null_mut(),
+            tray_added: false,
+            // 8.4a: explorer posts this atom message when the notification area restarts;
+            // we re-add every tray icon on receipt. Registration failure = no re-add (R6).
+            taskbar_msg: RegisterWindowMessageW("TaskbarCreated\0".encode_utf16().collect::<Vec<u16>>().as_ptr()),
         });
         SetWindowLongPtrW(shell_hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         // Hand the HWND back so spawn_shell can build the handle.
@@ -512,6 +632,19 @@ fn shell_thread(main_hwnd: HWND, tx: Sender<ShellEvent>, hwnd_tx: Sender<isize>)
             }
             tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
         }
+        // 8.4a: record the brand icon in the state (TaskbarCreated re-add reads it) and
+        // add the enabled metric icons (R6: any failure just skips that slot).
+        let raw0 = GetWindowLongPtrW(shell_hwnd, GWLP_USERDATA);
+        if raw0 != 0 {
+            let st = &mut *(raw0 as *mut ShellState);
+            st.brand_icon = hicon;
+            st.tray_added = tray_added;
+            for slot in 0..tray_metrics::METRIC_COUNT {
+                if st.tray_mask & (1 << slot) != 0 {
+                    add_metric_icon(st, shell_hwnd, slot);
+                }
+            }
+        }
 
         // Message loop (0 = WM_QUIT, -1 = error: retire quietly either way).
         let mut msg = zeroed::<MSG>();
@@ -532,6 +665,7 @@ fn shell_thread(main_hwnd: HWND, tx: Sender<ShellEvent>, hwnd_tx: Sender<isize>)
             nid.uID = 1;
             Shell_NotifyIconW(NIM_DELETE, &nid);
         }
+        // 8.4a: metric icons are removed in WM_DESTROY (while the state is still live).
         if hotkey_registered {
             UnregisterHotKey(shell_hwnd, HOTKEY_ID);
         }
@@ -647,11 +781,20 @@ fn load_resource_icon(id: u16) -> Option<HICON> {
 /// → CreateIconIndirect. Source bitmaps are deleted (the icon owns copies). None on any
 /// GDI failure (R6 — the shell just runs without a tray icon).
 fn build_tray_icon(size: usize) -> HICON {
+    build_icon(size, &tray_icon_rgba(size), &tray_icon_mask(size))
+}
+
+/// 8.4a: metric-slot icon from the pure pixel functions (same GDI assembly as the brand).
+fn build_metric_icon(slot: usize, frac: Option<f64>) -> HICON {
+    build_icon(ICON_SIZE, &metric_icon_rgba(ICON_SIZE, frac), &metric_icon_mask(ICON_SIZE))
+}
+
+/// Shared GDI assembly: 32bpp top-down DIB (pixels) + 1bpp mask → CreateIconIndirect.
+/// Source bitmaps are deleted (the icon owns copies). Null on any GDI failure (R6).
+fn build_icon(size: usize, rgba: &[u8], mask_bits: &[u8]) -> HICON {
     // SAFETY: GDI calls documented; every handle checked before use; the DIB bits pointer
     // is written exactly `rgba.len()` bytes into an allocation of that exact size.
     unsafe {
-        let rgba = tray_icon_rgba(size);
-        let mask_bits = tray_icon_mask(size);
         let mut bmi: BITMAPINFO = zeroed();
         bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = size as i32;
@@ -685,6 +828,132 @@ fn build_tray_icon(size: usize) -> HICON {
         }
         hicon
     }
+}
+
+// ---------------------------------------------------------------------------
+// 8.4a: metric icon lifecycle (shell thread only)
+// ---------------------------------------------------------------------------
+
+/// Add the tray icon for one metric slot (no-op when already added). Builds the icon
+/// from the current values; R6: GDI/tray failure just leaves the slot absent.
+fn add_metric_icon(st: &mut ShellState, shell_hwnd: HWND, slot: usize) {
+    if st.metric_added[slot] {
+        return;
+    }
+    let kind = MetricKind::ALL[slot];
+    let frac = tray_metrics::fraction(kind, &st.values);
+    let hicon = build_metric_icon(slot, frac);
+    if hicon.is_null() {
+        return;
+    }
+    let tip = kind.tip(&st.values);
+    // SAFETY: documented tray call; nid is fully initialized; buffers outlive the call.
+    let ok = unsafe {
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = shell_hwnd;
+        nid.uID = metric_uid(kind);
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = hicon;
+        let tipw = wide(&tip);
+        for (i, &ch) in tipw.iter().enumerate().take(128) {
+            nid.szTip[i] = ch;
+        }
+        Shell_NotifyIconW(NIM_ADD, &nid) != 0
+    };
+    if ok {
+        st.metric_icons[slot] = hicon;
+        st.metric_added[slot] = true;
+        st.last_tips[slot] = tip;
+    } else {
+        // SAFETY: hicon came from our own build_metric_icon; the tray refused it.
+        unsafe { DestroyIcon(hicon) };
+    }
+}
+
+/// Remove one metric slot's tray icon + icon handle (idempotent).
+fn remove_metric_icon(st: &mut ShellState, shell_hwnd: HWND, slot: usize) {
+    if st.metric_added[slot] {
+        // SAFETY: documented tray call; stale uIDs are ignored by the shell.
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = shell_hwnd;
+            nid.uID = metric_uid(MetricKind::ALL[slot]);
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        st.metric_added[slot] = false;
+    }
+    if !st.metric_icons[slot].is_null() {
+        unsafe { DestroyIcon(st.metric_icons[slot]) };
+        st.metric_icons[slot] = ptr::null_mut();
+    }
+    st.last_tips[slot].clear();
+}
+
+/// Repaint enabled metric slots whose tooltip (hence value) changed since last paint.
+/// Called on WM_METRICS; tray ops are skipped when nothing moved (1 Hz cadence).
+fn refresh_metric_icons(st: &mut ShellState, shell_hwnd: HWND) {
+    for slot in 0..tray_metrics::METRIC_COUNT {
+        if st.tray_mask & (1 << slot) == 0 {
+            continue;
+        }
+        let kind = MetricKind::ALL[slot];
+        let tip = kind.tip(&st.values);
+        if tip == st.last_tips[slot] {
+            continue;
+        }
+        if !st.metric_added[slot] {
+            add_metric_icon(st, shell_hwnd, slot);
+            continue;
+        }
+        let frac = tray_metrics::fraction(kind, &st.values);
+        let hicon = build_metric_icon(slot, frac);
+        if hicon.is_null() {
+            st.last_tips[slot] = tip;
+            continue;
+        }
+        // SAFETY: documented tray call (NIM_MODIFY swaps icon + tip in place).
+        let ok = unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = shell_hwnd;
+            nid.uID = metric_uid(kind);
+            nid.uFlags = NIF_ICON | NIF_TIP;
+            nid.hIcon = hicon;
+            let tipw = wide(&tip);
+            for (i, &ch) in tipw.iter().enumerate().take(128) {
+                nid.szTip[i] = ch;
+            }
+            Shell_NotifyIconW(NIM_MODIFY, &nid) != 0
+        };
+        if ok {
+            // SAFETY: the old slot icon is replaced; hicon came from our own builder.
+            unsafe {
+                if !st.metric_icons[slot].is_null() {
+                    DestroyIcon(st.metric_icons[slot]);
+                }
+            }
+            st.metric_icons[slot] = hicon;
+            st.last_tips[slot] = tip;
+        } else {
+            // SAFETY: hicon came from our own build_metric_icon; the tray refused the swap.
+            unsafe { DestroyIcon(hicon) };
+        }
+    }
+}
+
+/// 8.4a: post a metric snapshot to the shell thread (UI thread, 1 Hz). `wParam` carries
+/// the packed low 32 bits, `lParam` the net Mbps (see [`tray_metrics::pack`]). False when
+/// the shell is gone (harmless no-op, R6).
+pub fn post_tray_metrics(shell_hwnd: isize, v: &TrayMetricValues) -> bool {
+    if shell_hwnd == 0 {
+        return false;
+    }
+    let (low, high) = tray_metrics::pack(v);
+    // SAFETY: PostMessageW to the shell thread's window; a dead window just fails the post.
+    unsafe { PostMessageW(shell_hwnd as HWND, WM_METRICS, low as usize, high as isize) != 0 }
 }
 
 /// Round 35 (owner ask 6.2): native "Open file" picker for the lock finder — makes
@@ -807,7 +1076,7 @@ mod tests {
     #[test]
     #[ignore = "live probe: spawns a real tray/hotkey shell; verified once manually at 2.7b"]
     fn shell_live_spawns_and_shuts_down() {
-        let handle = spawn_shell(0).expect("shell thread should spawn");
+        let handle = spawn_shell(0, 0).expect("shell thread should spawn");
         // Give the thread a moment to finish tray/hotkey registration (it happens right
         // after the HWND handoff that spawn_shell blocks on).
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -822,6 +1091,30 @@ mod tests {
             "second shutdown should not wait on a destroyed shell window"
         );
         handle.wait(); // must return: the thread retires on WM_DESTROY
+    }
+
+    /// 8.4a live probe: the full shell lifecycle WITH all five metric icons enabled —
+    /// icons build, post a metric snapshot (no visible change required; the point is the
+    /// code path runs), then retire cleanly (NIM_DELETE per slot + DestroyIcon).
+    #[test]
+    #[ignore = "live probe: spawns real tray icons; verified once manually at 8.4a"]
+    fn shell_live_spawns_with_metric_icons_and_shuts_down() {
+        let handle = spawn_shell(0, 0b10101).expect("shell thread should spawn");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let hwnd = handle.shell_hwnd();
+        assert_ne!(hwnd, 0);
+        // Drive the metric path: post a snapshot (shell hwnd is live; post succeeds).
+        let v = crate::tray_metrics::TrayMetricValues {
+            cpu_pct: 42,
+            ram_pct: 61,
+            gpu_temp: 45,
+            cpu_temp: crate::tray_metrics::N_A_U8,
+            net_mbps: 12,
+        };
+        assert!(post_tray_metrics(hwnd, &v));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        handle.shutdown();
+        handle.wait();
     }
 
     /// Live probe (ignored, run once manually against the RUNNING app, from this foreign

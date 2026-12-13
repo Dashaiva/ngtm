@@ -1493,12 +1493,6 @@ impl ProcessesView {
             if self.perf_data.is_none() {
                 self.perf_data = Some(ngtm_platform::PerfData::new());
             }
-            // 8.3: refresh the user-mode sensor bridge every 2nd frame (P5 cadence).
-            // NVML/HWiNFO probes are cheap reads; absent providers degrade to empty.
-            self.sensors_tick = self.sensors_tick.wrapping_add(1);
-            if self.sensors_tick % 2 == 0 {
-                self.sensors_snap = ngtm_platform::sensors::sample_sensors();
-            }
             let threads: u32 = frame.procs.iter().map(|p| p.threads).sum();
             if let Some(pd) = self.perf_data.as_mut() {
                 let snap = pd.sample(frame.procs.len(), threads);
@@ -1510,6 +1504,56 @@ impl ProcessesView {
                     self.perf_hist.push_attr(frame.attr.clone());
                 }
                 self.perf_snap = Some(snap);
+            }
+        }
+        // 8.3 + 8.4a: refresh the user-mode sensor bridge every 2nd frame (P5 cadence)
+        // while the Performance tab is open (CPU/GPU rows) OR a temp tray icon is enabled.
+        // NVML/HWiNFO probes are cheap reads; absent providers degrade to empty.
+        let need_sensors =
+            self.active_page == "Performance" || self.settings.tray_metrics & (4 | 8) != 0;
+        if need_sensors {
+            self.sensors_tick = self.sensors_tick.wrapping_add(1);
+            if self.sensors_tick % 2 == 0 {
+                self.sensors_snap = ngtm_platform::sensors::sample_sensors();
+            }
+        }
+        // 8.4a: post the tray metric snapshot (1 Hz) when any metric icon is enabled.
+        // Unavailable components stay n/a sentinels — the icon bars show empty, tips say n/a.
+        if self.settings.tray_metrics != 0 {
+            if let Some(shell) = self.shell.as_ref() {
+                let mask = self.settings.tray_metrics;
+                let mut mv = ngtm_platform::tray_metrics::TrayMetricValues::default();
+                if let Some(d) = frame.delta.as_ref() {
+                    if mask & 1 != 0 {
+                        mv.cpu_pct = d.cpu_pct.round().clamp(0.0, 100.0) as u8;
+                    }
+                    if mask & 2 != 0 && d.mem_total_bytes > 0 {
+                        mv.ram_pct = ((d.mem_used_bytes as f64 / d.mem_total_bytes as f64) * 100.0)
+                            .round()
+                            .clamp(0.0, 100.0) as u8;
+                    }
+                    if mask & 16 != 0 {
+                        let mbps = d.net_phys_rx_mbps + d.net_phys_tx_mbps;
+                        mv.net_mbps = mbps.round().clamp(0.0, 65_534.0) as u16;
+                    }
+                }
+                if mask & 4 != 0 {
+                    if let Some(r) = self
+                        .sensors_snap
+                        .get(ngtm_core::sensors::SensorKind::GpuCoreTemp)
+                    {
+                        mv.gpu_temp = r.value.round().clamp(0.0, 254.0) as u8;
+                    }
+                }
+                if mask & 8 != 0 {
+                    if let Some(r) = self
+                        .sensors_snap
+                        .get(ngtm_core::sensors::SensorKind::CpuPackageTemp)
+                    {
+                        mv.cpu_temp = r.value.round().clamp(0.0, 254.0) as u8;
+                    }
+                }
+                ngtm_platform::shell::post_tray_metrics(shell.shell_hwnd(), &mv);
             }
         }
         // Phase 4.1b: drain the net worker's tail-thread updates; an unexpectedly dead
@@ -2485,6 +2529,12 @@ impl ProcessesView {
     /// method (same convention as `select_service`).
     pub(crate) fn install_shell(&mut self, shell: ShellHandle) {
         self.shell = Some(shell);
+    }
+
+    /// 8.4a: the persisted tray-metric mask (read by the window init before spawning the
+    /// shell so secondary icons come up with the saved configuration).
+    pub(crate) fn tray_metrics_mask(&self) -> u8 {
+        self.settings.tray_metrics & 0x1F
     }
 
     /// UI visibility drives the sampler tick rate (2.9 hide-to-tray): visible → fast tick
@@ -8910,6 +8960,24 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
                                 v.sampler.set_visible(true);
                                 v.status_msg = Some("Summoned from the tray".to_string());
                             }
+                            ShellEvent::TrayMetrics(mask) => {
+                                // 8.4a: the shell toggled a metric icon; persist the mask.
+                                v.settings.tray_metrics = mask;
+                                if let Some(path) = &v.settings_path {
+                                    let _ = settings::save(path, &v.settings);
+                                }
+                                let names: Vec<&str> = ngtm_platform::tray_metrics::MetricKind::ALL
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i, _)| mask & (1 << i) != 0)
+                                    .map(|(_, k)| k.label())
+                                    .collect();
+                                v.status_msg = Some(if names.is_empty() {
+                                    "Tray metrics: off".to_string()
+                                } else {
+                                    format!("Tray metrics: {}", names.join(", "))
+                                });
+                            }
                             ShellEvent::Quit => {
                                 shell.shutdown();
                                 quit = true;
@@ -9200,14 +9268,22 @@ mod menu_tests {
         let (_app, mut win) = open_view();
         win.simulate_mouse_down(point(px(400.0), px(150.0)), MouseButton::Left);
         assert!(right_click_a_row(&mut win).is_some(), "menu never opened");
-        let (mx, my) = win.read(|v, _| {
+        let (mx, my_raw) = win.read(|v, _| {
             let m = v.menu.as_ref().unwrap();
             (m.x, m.y)
         });
+        // The panel renders at the CLAMPED y (menu.y limited by est_h; the 8.2 menu
+        // growth to 15 items pushes the clamp up). Replicate the clamp before hovering
+        // the first item — same pattern as the gov-log test.
         let item_h = tokens::heights::CTRL_MD as f32;
+        let sep_h = tokens::spacing::S4 as f32 * 2.0 + 1.0;
+        let header_h = 26.0;
+        let pad_h = tokens::spacing::S4 as f32 * 2.0;
+        let est_h = header_h + 15.0 * item_h + 4.0 * sep_h + pad_h;
+        let my = my_raw.min(WIN_H - est_h - 8.0).max(8.0);
         win.simulate_mouse_move(point(
             px(mx + 60.0),
-            px(my + 26.0 + item_h / 2.0),
+            px(my + tokens::spacing::S4 as f32 + header_h + item_h / 2.0),
         ));
         let hov = win.read(|v, _| v.menu_hover.clone());
         assert_eq!(

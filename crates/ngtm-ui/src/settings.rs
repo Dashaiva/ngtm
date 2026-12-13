@@ -325,6 +325,9 @@ pub struct Settings {
     pub symbols_enabled: bool,
     /// 6.4b: symbol cache dir; empty = the platform default (%LOCALAPPDATA%\NGTM\symbols).
     pub symbol_cache_dir: String,
+    /// 8.4a: enabled secondary tray-metric icons (bitmask; bit i = tray_metrics::MetricKind
+    /// in slot order: CPU%, RAM%, GPU temp, CPU temp, Net). 0 = brand icon only.
+    pub tray_metrics: u8,
     /// Remappable shortcuts (3.2), indexed by [`Action`] as usize; `None` = unassigned.
     pub bindings: [Option<KeyChord>; Action::COUNT],
 }
@@ -346,6 +349,7 @@ impl Default for Settings {
             view_mode: ViewMode::Grouped,
             symbols_enabled: false,
             symbol_cache_dir: String::new(),
+            tray_metrics: 0,
             bindings,
         }
     }
@@ -391,6 +395,12 @@ impl Settings {
                 "view_mode" => s.view_mode = ViewMode::parse(value),
                 "symbols" => s.symbols_enabled = parse_bool(value, false),
                 "symbol_cache_dir" => s.symbol_cache_dir = value.trim().to_string(),
+                "tray_metrics" => {
+                    // Lenient: a non-numeric value keeps the default (0 = off).
+                    if let Ok(m) = value.trim().parse::<u8>() {
+                        s.tray_metrics = m & 0x1F;
+                    }
+                }
                 "accent" => {
                     if let Some(color) = parse_hex(value) {
                         if tokens::accents::ALL.contains(&color) {
@@ -407,7 +417,7 @@ impl Settings {
     /// The serialized form (round-trips through [`Settings::parse`]).
     pub fn to_string_form(&self) -> String {
         let mut out = format!(
-            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\nshow_run_task={}\nshow_end_task={}\nfreeze_list={}\nview_mode={}\nsymbols={}\nsymbol_cache_dir={}\n",
+            "# NGTM settings — hand-edited is fine; unknown values fall back to defaults.\ntheme_mode={}\naccent={:06x}\ndensity={}\nnav={}\nshow_run_task={}\nshow_end_task={}\nfreeze_list={}\nview_mode={}\nsymbols={}\nsymbol_cache_dir={}\ntray_metrics={}\n",
             self.theme_mode.as_str(),
             self.accent,
             self.density.as_str(),
@@ -417,7 +427,8 @@ impl Settings {
             self.freeze_list,
             self.view_mode.as_str(),
             self.symbols_enabled,
-            self.symbol_cache_dir
+            self.symbol_cache_dir,
+            self.tray_metrics
         );
         for action in Action::ALL {
             let chord = self.bindings[action as usize]
@@ -644,6 +655,19 @@ mod tests {
         assert!(!Settings::parse("symbols=maybe\n").symbols_enabled);
         assert!(Settings::parse("symbols=1\n").symbols_enabled);
         assert_eq!(Settings::parse("symbol_cache_dir=\n").symbol_cache_dir, "");
+    }
+
+    #[test]
+    fn tray_metrics_round_trips_and_degrades() {
+        // Default: no metric icons.
+        assert_eq!(Settings::default().tray_metrics, 0);
+        // A mask round-trips.
+        let on = Settings { tray_metrics: 0b10101, ..Settings::default() };
+        assert_eq!(Settings::parse(&on.to_string_form()), on);
+        // Bits above the five slots are masked off; garbage keeps the default.
+        assert_eq!(Settings::parse("tray_metrics=255\n").tray_metrics, 31); // 255 & 0x1F
+        assert_eq!(Settings::parse("tray_metrics=abc\n").tray_metrics, 0);
+        assert_eq!(Settings::parse("tray_metrics=\n").tray_metrics, 0);
     }
 
     #[test]

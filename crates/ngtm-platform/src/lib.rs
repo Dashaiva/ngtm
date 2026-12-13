@@ -114,7 +114,9 @@ pub use perf_data::PerfData;
 #[cfg(windows)]
 pub mod shell;
 #[cfg(windows)]
-pub use shell::{pick_file, spawn_shell, ShellEvent, ShellHandle};
+pub mod tray_metrics;
+#[cfg(windows)]
+pub use shell::{pick_file, post_tray_metrics, spawn_shell, ShellEvent, ShellHandle};
 
 #[cfg(test)]
 mod etw_net_probe;

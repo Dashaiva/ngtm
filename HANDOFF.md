@@ -168,6 +168,28 @@
   8.5 trust/privacy/Autoruns-lite → close (ONE full suite + single deploy + RAM ≤80 MB +
   final report).
 
+## Round 39 (2026-12-13) — Phase 8.4a multi-tray metric icons
+
+- **8.4a LANDED (this round):** platform `tray_metrics.rs` — pure model (5 slots CPU%/RAM%/GPU
+temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metric_icon_rgba`/
+  `metric_icon_mask` charcoal tile + vertical fill bar — no fonts, legible at 16 px; tips carry
+  exact values). shell.rs: `spawn_shell(hwnd, tray_mask)`; ShellState + tray_mask/values/
+  last_tips/metric_icons/metric_added/brand_icon/tray_added/taskbar_msg; WM_METRICS (WM_APP+3,
+  wParam=low32, lParam=net) → refresh (skip when tip unchanged); "Tray metrics" tray submenu
+  (5 checkable toggles, MENU_METRIC_BASE=110) → flip mask + NIM add/remove +
+  ShellEvent::TrayMetrics(mask) → UI persists ini; **TaskbarCreated** atom → re-add brand +
+  enabled icons (explorer restart survival); metric cleanup in WM_DESTROY (state still live —
+  post-loop would be use-after-free); `post_tray_metrics(hwnd, &v)` public. settings.ini:
+  `tray_metrics=<mask>` (lenient, &0x1F). UI: lib.rs spawn passes `tray_metrics_mask()`;
+  apply_frame posts 1 Hz snapshot (delta cpu/mem/net + sensors_snap temps when temp bits set;
+  sensor refresh now also gated on temp-icon bits, tab-independent). Tests: tray_metrics 6,
+  shell live probe 5-icon spawn+post+retire (#[ignore], verified), settings round-trip, hover
+  test clamp fix. **GOTCHA (latent 8.2):** `menu_items_track_hover_state` broke silently when
+  est_h went 14→15 — panel renders at CLAMPED y, raw menu.y hover lands one item low; tests
+  must replicate the clamp (gov-log pattern). Suite: ui 248/0/1, platform 129/0/15, core 61/0/1.
+- **Phase 8 remaining:** 8.4b detached click-through mini-window → 8.5 trust/privacy/
+  Autoruns-lite → close (ONE full suite + single deploy + RAM ≤80 MB + final report).
+
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
 - **7.1 suspend/resume LANDED (69e6863):** platform `suspend.rs` — dynamic ntdll
