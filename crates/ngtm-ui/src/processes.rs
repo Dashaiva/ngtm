@@ -222,6 +222,8 @@ pub struct ProcessesView {
     scroll_x: f32,
     /// Open context menu (right-click on a row), if any.
     pub(crate) menu: Option<MenuState>,
+    /// Round 34: hovered menu-item label (deterministic hover wash for menu items).
+    menu_hover: Option<String>,
     /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
     /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
     run_dialog: Option<RunDialog>,
@@ -1130,6 +1132,7 @@ impl ProcessesView {
             perf_graph_geoms: Default::default(),
             scroll_x: 0.0,
             menu: None,
+            menu_hover: None,
             run_dialog: None,
             lock_finder: None,
             settings,
@@ -3008,6 +3011,13 @@ impl ProcessesView {
             Some(lf) if !lf.is_blank() => lf.text.trim().to_string(),
             _ => return,
         };
+        if std::path::Path::new(&path).is_dir() {
+            if let Some(lf) = self.lock_finder.as_mut() {
+                lf.error = Some("That's a folder — pick a file inside it.".to_string());
+            }
+            cx.notify();
+            return;
+        }
         if ngtm_platform::file_identity(&path).is_none() {
             if let Some(lf) = self.lock_finder.as_mut() {
                 lf.error = Some("File not found or inaccessible.".to_string());
@@ -3433,7 +3443,10 @@ impl ProcessesView {
             .cursor_pointer()
             .text_size(px(tokens::type_scale::CAPTION))
             .text_color(rgb(label_color));
-        if self.menu.is_none() {
+        if self.menu.is_none()
+            && self.lock_finder.is_none()
+            && self.run_dialog.is_none()
+        {
             cell = cell.hover(|d| d.bg(rgb(theme.wash)));
         }
         if let Some((vtext, vcolor)) = value {
@@ -3808,9 +3821,12 @@ impl ProcessesView {
         let density_row = self.settings.density.row_h();
         let pid = row.pid;
         let selected = self.sel_set.contains(&pid);
-        // Round 33 (owner visual pass): with a context menu open, background rows must not
-        // take the hover wash — only menu items highlight.
-        let menu_open = self.menu.is_some();
+        // Round 33/34 (owner visual pass): with any overlay open (context menu, lock
+        // finder, run dialog) background rows must not take the hover wash — only the
+        // overlay's own elements highlight.
+        let menu_open = self.menu.is_some()
+            || self.lock_finder.is_some()
+            || self.run_dialog.is_some();
         let is_app = row.kind.is_app();
         let caret = row.kind == RowKind::AppRoot && row.count > 1;
         let expanded = self.expanded.contains(&pid);
@@ -3847,7 +3863,10 @@ impl ProcessesView {
         // Moving along rows re-targets the group (None for background rows / headers clears
         // it). Notify only on change — the listener fires on every pixel of movement.
         outer = outer.on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
-            if this.menu.is_some() {
+            if this.menu.is_some()
+                || this.lock_finder.is_some()
+                || this.run_dialog.is_some()
+            {
                 // Stale group wash clears the moment a menu opens; nothing tracks under it.
                 if this.hover_group.take().is_some() {
                     cx.notify();
@@ -4268,17 +4287,17 @@ impl ProcessesView {
                 } else {
                     "End task".to_string()
                 };
-                panel = panel.child(self.menu_item(&end_lbl, false, term));
+                panel = panel.child(self.menu_item(&end_lbl, false, term, cx));
                 let term_tree = cx.listener(move |this, _, _, cx| {
                     this.end_target(pid, Some(true));
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("End process tree", false, term_tree));
+                panel = panel.child(self.menu_item("End process tree", false, term_tree, cx));
                 let term_one = cx.listener(move |this, _, _, cx| {
                     this.end_target(pid, Some(false));
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("End process", false, term_one));
+                panel = panel.child(self.menu_item("End process", false, term_one, cx));
                 panel = panel.child(
                     div()
                         .h(px(1.0))
@@ -4306,7 +4325,7 @@ impl ProcessesView {
                     }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item(&eco_lbl, eco == Some(true), eco_l));
+                panel = panel.child(self.menu_item(&eco_lbl, eco == Some(true), eco_l, cx));
                 panel = panel.child(
                     div()
                         .h(px(1.0))
@@ -4332,7 +4351,7 @@ impl ProcessesView {
                     }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("Open file location", false, open_l));
+                panel = panel.child(self.menu_item("Open file location", false, open_l, cx));
                 let dump_pid = pid;
                 let dump_l = cx.listener(move |this, _, _, cx| {
                     this.menu = None;
@@ -4342,7 +4361,7 @@ impl ProcessesView {
                     }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("Create dump file", false, dump_l));
+                panel = panel.child(self.menu_item("Create dump file", false, dump_l, cx));
                 // 6.6: clipboard + terminal hooks (appended after the round-29 items so
                 // existing menu positions never shift).
                 panel = panel.child(
@@ -4367,7 +4386,7 @@ impl ProcessesView {
                     }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("Copy path", false, cp_path_l));
+                panel = panel.child(self.menu_item("Copy path", false, cp_path_l, cx));
                 let cp_cmd_pid = pid;
                 let cp_cmd_l = cx.listener(move |this, _, _, cx| {
                     this.menu = None;
@@ -4380,7 +4399,7 @@ impl ProcessesView {
                     }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("Copy command line", false, cp_cmd_l));
+                panel = panel.child(self.menu_item("Copy command line", false, cp_cmd_l, cx));
                 let cp_pid_val = pid;
                 let cp_pid_l = cx.listener(move |this, _, _, cx| {
                     this.menu = None;
@@ -4390,7 +4409,7 @@ impl ProcessesView {
                     }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("Copy PID", false, cp_pid_l));
+                panel = panel.child(self.menu_item("Copy PID", false, cp_pid_l, cx));
                 let term_pid = pid;
                 let term_l = cx.listener(move |this, _, _, cx| {
                     this.menu = None;
@@ -4411,7 +4430,7 @@ impl ProcessesView {
                     }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("Open Folder in Terminal", false, term_l));
+                panel = panel.child(self.menu_item("Open Folder in Terminal", false, term_l, cx));
             }
             MenuTarget::Service {
                 name,
@@ -4429,7 +4448,7 @@ impl ProcessesView {
                     this.svc_menu_action(SvcAction::Start(k_start.clone()), cx);
                 });
                 panel = panel.child(if *startable {
-                    self.menu_item("Start", false, start_l).into_any_element()
+                    self.menu_item("Start", false, start_l, cx).into_any_element()
                 } else {
                     self.menu_item_muted("Start").into_any_element()
                 });
@@ -4438,7 +4457,7 @@ impl ProcessesView {
                     this.svc_menu_action(SvcAction::Stop(k_stop.clone()), cx);
                 });
                 panel = panel.child(if *stoppable {
-                    self.menu_item("Stop", false, stop_l).into_any_element()
+                    self.menu_item("Stop", false, stop_l, cx).into_any_element()
                 } else {
                     self.menu_item_muted("Stop").into_any_element()
                 });
@@ -4447,7 +4466,7 @@ impl ProcessesView {
                     this.svc_menu_action(SvcAction::Restart(k_restart.clone()), cx);
                 });
                 panel = panel.child(if *restartable {
-                    self.menu_item("Restart", false, restart_l).into_any_element()
+                    self.menu_item("Restart", false, restart_l, cx).into_any_element()
                 } else {
                     self.menu_item_muted("Restart").into_any_element()
                 });
@@ -4467,7 +4486,7 @@ impl ProcessesView {
                     }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("Open services", false, open_l));
+                panel = panel.child(self.menu_item("Open services", false, open_l, cx));
                 let details_pid = *pid;
                 let details_l = cx.listener(move |this, _, _, cx| {
                     this.menu = None;
@@ -4479,7 +4498,7 @@ impl ProcessesView {
                 panel = panel.child(if *pid == 0 {
                     self.menu_item_muted("Go to details").into_any_element()
                 } else {
-                    self.menu_item("Go to details", false, details_l).into_any_element()
+                    self.menu_item("Go to details", false, details_l, cx).into_any_element()
                 });
             }
             MenuTarget::Startup {
@@ -4498,7 +4517,7 @@ impl ProcessesView {
                     this.startup_toggle(&toggle_target.0, toggle_target.1, toggle_target.2, cx);
                 });
                 panel = panel.child(if *can_toggle {
-                    self.menu_item(toggle_lbl, false, toggle_l).into_any_element()
+                    self.menu_item(toggle_lbl, false, toggle_l, cx).into_any_element()
                 } else {
                     self.menu_item_muted(toggle_lbl).into_any_element()
                 });
@@ -4513,7 +4532,7 @@ impl ProcessesView {
                 let open_l = cx.listener(move |this, _, _, cx| {
                     this.startup_open_location(&open_path, cx);
                 });
-                panel = panel.child(self.menu_item("Open file location", false, open_l));
+                panel = panel.child(self.menu_item("Open file location", false, open_l, cx));
             }
             MenuTarget::User {
                 user: _,
@@ -4528,7 +4547,7 @@ impl ProcessesView {
                     this.user_menu_action(sid, true, cx);
                 });
                 panel = panel.child(if *can_disconnect {
-                    self.menu_item("Disconnect", false, disc_l).into_any_element()
+                    self.menu_item("Disconnect", false, disc_l, cx).into_any_element()
                 } else {
                     self.menu_item_muted("Disconnect").into_any_element()
                 });
@@ -4536,7 +4555,7 @@ impl ProcessesView {
                     this.user_menu_action(sid, false, cx);
                 });
                 panel = panel.child(if *can_logoff {
-                    self.menu_item("Sign off", false, log_l).into_any_element()
+                    self.menu_item("Sign off", false, log_l, cx).into_any_element()
                 } else {
                     self.menu_item_muted("Sign off").into_any_element()
                 });
@@ -4569,7 +4588,7 @@ impl ProcessesView {
                     }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("Copy local address", false, cl));
+                panel = panel.child(self.menu_item("Copy local address", false, cl, cx));
                 let cr = cx.listener(move |this, _, _, cx| {
                     this.menu = None;
                     match &cp_remote {
@@ -4581,7 +4600,7 @@ impl ProcessesView {
                     }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("Copy remote address", false, cr));
+                panel = panel.child(self.menu_item("Copy remote address", false, cr, cx));
                 let cp = cx.listener(move |this, _, _, cx| {
                     this.menu = None;
                     match ngtm_platform::shell::set_clipboard_text(&cp_pid) {
@@ -4590,14 +4609,14 @@ impl ProcessesView {
                     }
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("Copy PID", false, cp));
+                panel = panel.child(self.menu_item("Copy PID", false, cp, cx));
                 let gp = cx.listener(move |this, _, _, cx| {
                     this.menu = None;
                     this.active_page = "Processes".to_string();
                     this.select_only(jump_pid);
                     cx.notify();
                 });
-                panel = panel.child(self.menu_item("Go to process", false, gp));
+                panel = panel.child(self.menu_item("Go to process", false, gp, cx));
             }
         }
 
@@ -4611,6 +4630,7 @@ impl ProcessesView {
         label: &str,
         check: bool,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+        cx: &mut gpui::Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = self.theme;
         let mut item = div()
@@ -4621,9 +4641,21 @@ impl ProcessesView {
             .px(px(tokens::spacing::S12))
             .cursor_pointer()
             .text_size(px(tokens::type_scale::BODY))
-            .text_color(rgb(theme.text))
-            .hover(|d| d.bg(rgb(theme.wash)))
-            .child(div().flex_1().child(label.to_string()));
+            .text_color(rgb(theme.text));
+        // Round 34 (owner: items must highlight on hover): deterministic hover state
+        // through an explicit move listener — the implicit wash was not visibly
+        // lighting menu items.
+        if self.menu_hover.as_deref() == Some(label) {
+            item = item.bg(rgb(theme.wash));
+        }
+        let hov_label = label.to_string();
+        item = item.on_mouse_move(cx.listener(move |this, _, _, cx| {
+            if this.menu_hover.as_deref() != Some(hov_label.as_str()) {
+                this.menu_hover = Some(hov_label.clone());
+                cx.notify();
+            }
+        }));
+        item = item.child(div().flex_1().child(label.to_string()));
         if check {
             item = item.child(
                 div()
@@ -4731,7 +4763,7 @@ impl ProcessesView {
         };
         let mut layer = div()
             .absolute()
-            .top(px(0.0))
+            .top(px(widgets::TOPBAR_H))
             .left(px(0.0))
             .size_full()
             .on_mouse_down(MouseButton::Left, dismiss())
@@ -4986,7 +5018,8 @@ impl ProcessesView {
             .justify_center()
             .text_size(px(tokens::type_scale::SECONDARY))
             .bg(rgb(if disabled { theme.card } else { theme.accent }))
-            .text_color(rgb(if disabled { theme.text_disabled } else { theme.on_accent }));
+            .text_color(rgb(if disabled { theme.text_disabled } else { theme.on_accent }))
+            .child("Scan");
         if !disabled {
             scan = scan.cursor_pointer().hover(|d| d.bg(rgb(theme.accent_hover)));
             scan = scan.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -6816,7 +6849,9 @@ impl Render for ProcessesView {
                                         self.selected_port.as_deref(),
                                         &self.ports_cols,
                                         density,
-                                        self.menu.is_some(),
+                                        self.menu.is_some()
+                                            || self.lock_finder.is_some()
+                                            || self.run_dialog.is_some(),
                                         cx,
                                     )
                                     .flex_shrink_0(),
@@ -7997,6 +8032,30 @@ mod menu_tests {
         );
     }
 
+    /// Round 34 (owner: menu items must highlight on hover): the move listener sets
+    /// `menu_hover`, which drives the item wash.
+    #[test]
+    fn menu_items_track_hover_state() {
+        let (_app, mut win) = open_view();
+        win.simulate_mouse_down(point(px(400.0), px(150.0)), MouseButton::Left);
+        assert!(right_click_a_row(&mut win).is_some(), "menu never opened");
+        let (mx, my) = win.read(|v, _| {
+            let m = v.menu.as_ref().unwrap();
+            (m.x, m.y)
+        });
+        let item_h = tokens::heights::CTRL_MD as f32;
+        win.simulate_mouse_move(point(
+            px(mx + 60.0),
+            px(my + 26.0 + item_h / 2.0),
+        ));
+        let hov = win.read(|v, _| v.menu_hover.clone());
+        assert_eq!(
+            hov.as_deref(),
+            Some("End task"),
+            "first item must highlight on hover"
+        );
+    }
+
     #[test]
     fn escape_and_outside_click_dismiss_the_menu() {
         let (_app, mut win) = open_view();
@@ -8189,6 +8248,50 @@ mod run_dialog_tests {
     fn toolbar_button_opens_the_dialog() {
         let (_app, mut win) = open_view();
         open_dialog(&mut win);
+    }
+
+    /// Round 34 (owner: "freeze button not working"): the toolbar Freeze click must
+    /// flip the persisted state in BOTH directions (the report said unfreeze never
+    /// worked while a modal was open — the dismiss layer used to eat toolbar clicks).
+    #[test]
+    fn freeze_toolbar_button_toggles_both_ways() {
+        let (_app, mut win) = open_view();
+        let mut fx = None;
+        for x in (730..800).step_by(10) {
+            let before = win.read(|v, _| v.settings.freeze_list);
+            win.simulate_mouse_down(point(px(x as f32), px(TB_Y)), MouseButton::Left);
+            let after = win.read(|v, _| v.settings.freeze_list);
+            if after != before {
+                fx = Some(x);
+                break;
+            }
+        }
+        let fx = fx.expect("no toolbar x toggled freeze");
+        win.simulate_mouse_down(point(px(fx as f32), px(TB_Y)), MouseButton::Left);
+        assert!(
+            !win.read(|v, _| v.settings.freeze_list),
+            "second click must unfreeze"
+        );
+    }
+
+    /// Round 34 (owner typed `f:\` into the lock finder): a folder path must get a
+    /// clear "that's a folder" error, not the generic not-found line.
+    #[test]
+    fn lock_scan_rejects_folders() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.lock_finder = Some(crate::lock_finder::LockFinder::default());
+            v.lock_finder
+                .as_mut()
+                .unwrap()
+                .insert_str(&std::env::temp_dir().to_string_lossy());
+            v.submit_lock_scan(cx);
+        });
+        let err = win.read(|v, _| v.lock_finder.as_ref().unwrap().error.clone());
+        assert!(
+            err.as_deref().unwrap_or("").contains("folder"),
+            "folder path must get the folder error, got {err:?}"
+        );
     }
 
     #[test]

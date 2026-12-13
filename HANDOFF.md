@@ -97,6 +97,24 @@
   delivered to owner. Owner visual pass still open: 5.2 switcher / 5.3 confirm modal /
   6.x Details surfaces (Threads tab, Stacks buttons, symbol chip, new menu items).
 
+## Round 34 (2026-12-13) — owner retest fixes
+
+- **Freeze button (owner: "clicking it doesn't freeze"):** the lock-finder modal's
+  full-window dismiss layer ate toolbar clicks while the modal was open (both the
+  "freezes" and "never unfreezes" reports). The dismiss layer now starts below
+  `widgets::TOPBAR_H` so the toolbar stays live. Harness test clicks the real
+  toolbar button both directions. The button path itself was always correct.
+- **Lock finder (owner screenshot):** the Scan button rendered with NO label — added
+  `.child("Scan")`. Folder path (`f:\`) now errors "That's a folder — pick a file
+  inside it." instead of the generic not-found line (+ test).
+- **Hover:** background-row/header suppression extended to lock-finder + run-dialog
+  overlays (owner red box: row wash followed the cursor under the modal). Menu items
+  now highlight deterministically (`menu_hover` state + per-item move listener —
+  owner: "items do not highlight, they should") + harness test.
+- Net column: owner reports fine now (transient from the hard kill at deploy).
+- Suite: ui 233/0/1 (perf_disk_page_tm_statics_render flaky under load, green
+  isolated — same known flake as rounds 30/33).
+
 ## Round 33 (2026-12-13) — owner visual-pass fixes
 
 - **Flat/Tree sorting (owner: "sorting doesn't work"):** root cause — `resort_rows_impl`
