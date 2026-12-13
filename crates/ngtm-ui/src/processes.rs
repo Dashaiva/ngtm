@@ -148,6 +148,10 @@ pub struct ProcessesView {
     anchor: Option<u32>,
     /// 5.3: destructive batch op awaiting the confirm modal.
     pending_confirm: Option<ConfirmState>,
+    /// 5.5 window picker: drag-from-toolbar state. `picking` arms the drag catcher;
+    /// `pick_pid` is the last resolved hover target.
+    picking: bool,
+    pick_pid: Option<u32>,
     rows: Vec<Row>,
     /// Display order before sorting, rebuilt by every sampler frame.
     natural: Vec<Row>,
@@ -939,6 +943,8 @@ impl ProcessesView {
             sel_set: HashSet::new(),
             anchor: None,
             pending_confirm: None,
+            picking: false,
+            pick_pid: None,
             rows: Vec::new(),
             natural: Vec::new(),
             prev: None,
@@ -2004,6 +2010,13 @@ impl ProcessesView {
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut gpui::Context<Self>) {
         let ks = &event.keystroke;
+        // 5.5: the window picker owns Escape while armed.
+        if self.picking {
+            if ks.key == "escape" {
+                self.cancel_pick(cx);
+            }
+            return;
+        }
         // While the settings dialog is open it owns the keyboard: Escape closes it, the
         // controls are click-driven (3.1).
         if self.settings_open {
@@ -2283,6 +2296,38 @@ impl ProcessesView {
         let mut v: Vec<u32> = self.sel_set.iter().copied().collect();
         v.sort_unstable();
         v
+    }
+
+    /// 5.5: complete the picker gesture — clear the conflicting filter, expand the target's
+    /// app group, select + scroll the row into view. A pid that died mid-gesture selects
+    /// nothing (graceful).
+    fn finish_pick(&mut self, cx: &mut gpui::Context<Self>) {
+        self.picking = false;
+        ngtm_platform::destroy_highlight();
+        if let Some(pid) = self.pick_pid.take() {
+            if !self.query.is_empty() {
+                // A query would filter the target out of view — clear it (roadmap 5.5).
+                self.query.clear();
+            }
+            if let Some(root) = self.row_group.get(&pid).copied() {
+                self.expanded.insert(root);
+            }
+            if self.rows.iter().any(|r| r.pid == pid) {
+                self.select_only(pid);
+                if let Some(ix) = self.display_rows().iter().position(|r| r.pid == pid) {
+                    self.scroll_handle.scroll_to_item(ix);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 5.5: abandon the picker gesture (Esc / button re-press).
+    fn cancel_pick(&mut self, cx: &mut gpui::Context<Self>) {
+        self.picking = false;
+        self.pick_pid = None;
+        ngtm_platform::destroy_highlight();
+        cx.notify();
     }
 
     /// 3.2 keyboard-first navigation: move the selection by `delta` rows through the process
@@ -5867,6 +5912,39 @@ impl Render for ProcessesView {
                 },
             ));
             page_actions = page_actions.child(freeze_btn);
+            // 5.5 window picker: press to arm the crosshair, drag over any desktop window,
+            // release to jump to its process (Esc or re-press cancels).
+            let picking = self.picking;
+            let mut pick_btn = div()
+                .id("btn-window-picker")
+                .w(px(TB_BTN_FREEZE_W))
+                .h(px(tokens::heights::CTRL_MD))
+                .rounded(px(tokens::radii::R8))
+                .border_1()
+                .border_color(rgb(if picking { theme.accent } else { theme.line_strong }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(tokens::type_scale::SECONDARY))
+                .text_color(rgb(if picking { theme.accent } else { theme.text }))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child(if picking { "Cancel" } else { "Pick window" });
+            if picking {
+                pick_btn = pick_btn.bg(rgb(theme.accent_wash));
+            }
+            pick_btn = pick_btn.on_mouse_down(MouseButton::Left, cx.listener(
+                |this, _, _, cx| {
+                    this.menu = None;
+                    if this.picking {
+                        this.cancel_pick(cx);
+                    } else {
+                        this.picking = true;
+                        cx.notify();
+                    }
+                },
+            ));
+            page_actions = page_actions.child(pick_btn);
             page_actions
         } else {
             // Performance/Startup/…: no primary page actions yet — empty trailing slot (the
@@ -5950,7 +6028,7 @@ impl Render for ProcessesView {
         // drag listeners instead; its hitbox is hovered everywhere, so listeners fire
         // window-wide.)
         if self.col_drag.is_some() || self.thumb_drag.is_some() || self.h_thumb_drag.is_some()
-            || self.perf_sidebar_drag.is_some()
+            || self.perf_sidebar_drag.is_some() || self.picking
         {
             let catcher = div()
                 .absolute()
@@ -5958,6 +6036,24 @@ impl Render for ProcessesView {
                 .left(px(0.0))
                 .size_full()
                 .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    if this.picking {
+                        // Released outside the window (gpui never sees the up): finish here.
+                        if !ngtm_platform::left_button_down() {
+                            this.finish_pick(cx);
+                            return;
+                        }
+                        let pid = ngtm_platform::pid_at_cursor();
+                        // Never highlight NGTM itself — keep the last real target.
+                        if pid != Some(std::process::id()) {
+                            if let Some(pid) = pid {
+                                this.pick_pid = Some(pid);
+                                if let Some(rect) = ngtm_platform::window_rect_for_pid(pid) {
+                                    ngtm_platform::show_highlight(rect);
+                                }
+                            }
+                        }
+                        return;
+                    }
                     if let Some((grab_x, start_w)) = this.perf_sidebar_drag {
                         this.perf_sidebar_w =
                             (start_w + (event.position.x.as_f32() - grab_x)).clamp(150.0, 340.0);
@@ -6081,6 +6177,9 @@ impl Render for ProcessesView {
                     }
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    if this.picking {
+                        this.finish_pick(cx);
+                    }
                     this.col_drag = None;
                     this.thumb_drag = None;
                     this.h_thumb_drag = None;
@@ -6585,8 +6684,8 @@ mod run_dialog_tests {
     use super::test_harness::{open_view, WIN_H};
     use super::*;
 
-    const RUN_BTN_X: f32 = 574.0;
-    const END_BTN_X: f32 = 694.0;
+    const RUN_BTN_X: f32 = 474.0;
+    const END_BTN_X: f32 = 594.0;
     const TB_Y: f32 = 24.0;
     const CHK_X: f32 = 255.0;
     const CHK_Y: f32 = 314.0;
@@ -8041,6 +8140,42 @@ mod grouping_tests {
             win.read(|v, _| !v.display_rows().is_empty()),
             "negated unknown-data token must pass rows"
         );
+    }
+
+    /// 5.5: the picker state machine — arm, Esc-cancel, and finish-select with filter clear.
+    /// (The Win32 highlight/point resolution is owner-visual-pass territory; this covers the
+    /// gpui-side contract.)
+    #[test]
+    fn window_picker_state_machine() {
+        let (_app, mut win) = open_view();
+        apply_fixture(&mut win);
+        win.update(|v, _, cx| {
+            v.picking = true;
+            cx.notify();
+        });
+        assert!(win.read(|v, _| v.picking));
+        // A row click focuses the root, then Esc cancels the armed picker.
+        win.simulate_mouse_down(point(px(400.0), px(150.0)), MouseButton::Left);
+        win.simulate_keystroke("escape");
+        assert!(!win.read(|v, _| v.picking), "escape must cancel the picker");
+        // Finish with no target: state cleanup only.
+        win.update(|v, _, cx| {
+            v.picking = true;
+            v.pick_pid = None;
+            v.finish_pick(cx);
+        });
+        assert!(!win.read(|v, _| v.picking));
+        // A real target: selected, conflicting query cleared, group expanded.
+        win.update(|v, _, cx| {
+            v.picking = true;
+            v.pick_pid = Some(101);
+            v.query = "zzz-no-match".to_string();
+            v.finish_pick(cx);
+        });
+        let (sel, q, expanded) = win.read(|v, _| (v.selected, v.query.clone(), v.expanded.contains(&100)));
+        assert_eq!(sel, Some(101), "picker must select the target pid");
+        assert!(q.is_empty(), "picker must clear the conflicting filter");
+        assert!(expanded, "the target's app group must be expanded");
     }
 }
 
@@ -10314,9 +10449,9 @@ mod view_mode_tests {
     // 5.2 toolbar segment centers. The trailing slot is right-anchored: the 152px switcher
     // extends page_actions LEFT, so run/end/freeze do not move (run stays [504,628]).
     // Probed spans: Grouped [328,392], Flat [400,444], Tree [452,496].
-    const GROUPED_X: f32 = 360.0;
-    const FLAT_X: f32 = 422.0;
-    const TREE_X: f32 = 474.0;
+    const GROUPED_X: f32 = 260.0;
+    const FLAT_X: f32 = 322.0;
+    const TREE_X: f32 = 374.0;
 
     fn fixture() -> Vec<ProcCounters> {
         vec![

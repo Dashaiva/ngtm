@@ -16,7 +16,7 @@
   rebuilds instantly from `prev` + `last_cpu_map` (no one-frame wait), selection/query
   survive. ngtm-core `tree_over_subset` gained a recycled-PID guard: a parent→child link
   is dropped when parent.create_time > child.create_time (both non-zero; 0 = lenient).
-- **Toolbar geometry fact (probe-measured):** the trailing slot is RIGHT-anchored — adding
+- **Toolbar geometry fact (probe-measured; superseded by 5.5 shift below):** the trailing slot is RIGHT-anchored — adding
   the switcher extends page_actions LEFT; run/end/freeze keep their x (run stays [504,628],
   center 574). Segment spans: Grouped [328,392], Flat [400,444], Tree [452,496]. Probe
   technique: scan clicks at 2px steps recording state transitions, panic-print the events.
@@ -51,10 +51,25 @@
   8 core parser tests + ignored bench (500 rows, median <1 ms — passes) + 1 UI test.
   Suites 32 + 69/0/10 + 204/0/1 + 3/0; deployed pid 5660 (79.6 MB — near the 80 MB ceiling,
   watch steady state).
+- **5.5 Window-picker crosshair (this commit):** toolbar "Pick window" button on Processes —
+  press arms the crosshair (button tints accent, label flips to Cancel), drag over any desktop
+  window, release jumps to the owning process. Platform `window_picker`: `WindowFromPoint` +
+  `GetWindowThreadProcessId`, UWP `ApplicationFrameHost` unwrap (EnumChildWindows → first
+  visible child with a distinct pid), `GetAsyncKeyState` finish-on-release-outside-window
+  (gpui never sees that mouse-up), layered click-through overlay (`WS_EX_LAYERED|TRANSPARENT|
+  NOACTIVATE|TOPMOST` + `UpdateLayeredWindow` accent border, DIB recreated on size change).
+  Finish clears a conflicting query, expands the target's app group, `select_only` +
+  `scroll_handle.scroll_to_item`. Esc / re-press cancels. Tests: 3 platform (pure unwrap
+  decisions) + 1 UI state-machine. Overlay render + multi-monitor DPI = owner visual pass.
+- **Toolbar geometry after 5.5 (right-anchored slot):** the Pick button (92px + 8 gap) joins
+  page_actions, shifting run/end/freeze/switcher LEFT by 100px: RUN 574→474, END 694→594,
+  Grouped 360→260, Flat 422→322, Tree 474→374; gear stays 870. Suites 32 + 72/0/11 +
+  205/0/1 + 3/0; deployed pid 4400 (79.3 MB at launch — verify steady state under 80).
 - **Deferred (flagged):** power-user columns (PID/Priority/Handles/Threads/CommandLine via
   header right-click) — needs the fixed TabCols machinery reworked; Ctrl-hold auto-freeze
   (gpui 0.3 has no clean modifier-state hook; menu-open freeze covers the main case).
-- **Next:** 5.5 window-picker.
+- **Next:** Phase 6 (6.1 Ports, 6.2 lock finder, 6.3 Details CWD/env/modules, 6.4 threads/
+  wait chains, 6.5 Chromium/WSL attribution, 6.6 --json CLI).
   5.6 IFEO takeover SKIPPED (needs owner explicit go — mutates system registry).
   Batch Suspend/Resume waits on 7.1 platform NtSuspendProcess (not wired).
 

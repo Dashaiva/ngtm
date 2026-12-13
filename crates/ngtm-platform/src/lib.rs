@@ -7,6 +7,14 @@
 pub mod windows;
 
 #[cfg(windows)]
+pub mod window_picker;
+#[cfg(windows)]
+pub use window_picker::{
+    destroy_highlight, left_button_down, pid_at_cursor, pid_at_screen_point, show_highlight,
+    window_rect_for_pid,
+};
+
+#[cfg(windows)]
 pub use windows::{
     friendly_name_for_path, sample_net, sample_net_split, sample_system, sample_system_core,
     session_of_pid, snapshot_processes, visible_pids,
