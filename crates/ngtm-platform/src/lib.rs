@@ -15,6 +15,11 @@ pub use window_picker::{
 };
 
 #[cfg(windows)]
+pub mod ports;
+#[cfg(windows)]
+pub use ports::{list_ports, PortRow, Proto};
+
+#[cfg(windows)]
 pub use windows::{
     friendly_name_for_path, sample_net, sample_net_split, sample_system, sample_system_core,
     session_of_pid, snapshot_processes, visible_pids,
