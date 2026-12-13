@@ -648,12 +648,16 @@ fn caption_row(theme: Theme, left: &str, right: &str) -> gpui::Div {
         .flex_shrink_0()
         .child(
             div()
+                // owner round 27b: min-w 0 lets the flex item shrink below content
+                // (gpui wraps at word boundaries) instead of overflowing the card.
+                .min_w(px(0.))
                 .text_size(px(tokens::type_scale::CAPTION))
                 .text_color(rgb(theme.text_tertiary))
                 .child(left.to_string()),
         )
         .child(
             div()
+                .min_w(px(0.))
                 .text_size(px(tokens::type_scale::CAPTION))
                 .text_color(rgb(theme.text_tertiary))
                 .child(right.to_string()),
@@ -701,8 +705,11 @@ fn stat_block_tail(
                 .flex()
                 .gap(px(4.))
                 .text_size(px(tokens::type_scale::SECONDARY))
-                .child(div().text_color(rgb(theme.text_secondary)).child(format!("{l}:")))
-                .child(div().text_color(rgb(theme.text)).child(v.clone()))
+                // owner round 27b: min-w 0 on both cells — without it the flex items
+                // refuse to shrink below content and long rows paint over the next
+                // column (owner screenshot, narrow window).
+                .child(div().min_w(px(0.)).text_color(rgb(theme.text_secondary)).child(format!("{l}:")))
+                .child(div().min_w(px(0.)).text_color(rgb(theme.text)).child(v.clone()))
         }))
     };
     let base = div()
