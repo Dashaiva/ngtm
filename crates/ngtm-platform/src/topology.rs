@@ -32,9 +32,10 @@ pub struct CpuSetInfo {
 /// Snapshot the machine topology. Empty on any failure (R6).
 pub fn cpu_topology() -> Vec<CpuSetInfo> {
     let mut needed: u32 = 0;
-    // SAFETY: NULL buffer + zero length is the documented size-probe call; the pseudo
-    // process handle scopes the query to the current (system) topology.
-    let ok = unsafe {
+    // SAFETY: NULL buffer + zero length is the documented size-probe call; it FAILS with
+    // ERROR_INSUFFICIENT_BUFFER by design — only `needed` matters. The pseudo process
+    // handle scopes the query to the current (system) topology.
+    unsafe {
         GetSystemCpuSetInformation(
             std::ptr::null_mut(),
             0,
@@ -43,7 +44,7 @@ pub fn cpu_topology() -> Vec<CpuSetInfo> {
             0,
         )
     };
-    if ok == 0 || needed == 0 {
+    if needed == 0 {
         return Vec::new();
     }
     let count = (needed as usize) / std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>();

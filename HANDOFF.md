@@ -99,7 +99,7 @@
 
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
-- **7.1 suspend/resume LANDED (commit pending):** platform `suspend.rs` — dynamic ntdll
+- **7.1 suspend/resume LANDED (69e6863):** platform `suspend.rs` — dynamic ntdll
   `NtSuspendProcess`/`NtResumeProcess` (windows-sys lacks the NT pair; locks.rs pattern),
   `suspend_block_reason` blocklist (csrss/wininit/lsass/smss/dwm + pid<=4), self-PID refusal;
   UI: `suspended: HashSet<u32>` (pruned to live pids in apply_frame — sampler carries no
@@ -110,11 +110,20 @@
   dead-pid degrade); ui 2 (set tracking + prune + blocklist degrade; chord toggle).
   GOTCHA: failed UI tests left orphan busy-loop cmd children (panic skips cleanup) — killed;
   tests that spawn children must kill on ALL paths or the orphan burns a core forever.
-- **7.2 in progress:** platform `topology.rs` (GetSystemCpuSetInformation snapshot,
-  physical/SMT/NUMA/hybrid-class helpers, Physical-Cores-Only preset), core `rules.rs`
-  (declarative Rule + hand-rolled INI parse/render + glob/substring matchers), platform
-  `rule_actions.rs` (priority/io-priority/soft-cpu-sets/affinity, dynamic ntdll for IoPriority).
-  UI enforcement hook (new-pid sampler diff) next.
+- **7.2 TOPOLOGY + RULES ENGINE LANDED (commit pending):** platform `topology.rs`
+  (GetSystemCpuSetInformation snapshot — probe call FAILS by design, only `needed` matters;
+  GetCurrentProcess lives in System::Threading; physical/SMT/NUMA/hybrid helpers +
+  Physical-Cores-Only preset), core `rules.rs` (declarative Rule: match_name exact /
+  match_path glob / match_cmdline substring, AND semantics, inert when keyless; hand-rolled
+  INI parse/render round-trip; priority/io/cpu_sets/affinity parsers), platform
+  `rule_actions.rs` (SetPriorityClass/GetPriorityClass, SetProcessDefaultCpuSets,
+  SetProcessAffinityMask, IoPriority via dynamic ntdll NtSetInformationProcess class 24).
+  UI: `rules` loaded once from %APPDATA%\NGTM\rules.ini (empty = hook gated off), new-pid
+  sampler diff → `enforce_rules` (exe path + cmdline read once per new pid, role_map
+  pattern; no tick syscalls). Tests: core 5, topology 2 (live machine), rule_actions 3,
+  ui rules_enforce 1 (real child priority round-trip + junk degrade).
+  NEXT: 7.3 EcoQoS rules (actions.rs has set/get; add ecoqos rule key + force modes +
+  tree apply + Chromium re-assert), 7.4 power/keep-awake, 7.5 governor.
 
 - **Search caret (owner: "blinking cursor so the user knows they can type"):**
   `widgets::top_bar` gained `caret: bool`; the pill renders a 1.5×16 accent caret bar

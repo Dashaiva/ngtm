@@ -35,6 +35,18 @@ use ngtm_platform::perf_data::PerfSnapshot;
 /// text in the top bar. Embedded bytes; gpui's image asset decodes on first paint.
 const BRAND_LOGO_PNG: &[u8] = include_bytes!("../assets/ngtm_app_logo.png");
 
+/// 7.2: the resident rules file location (`%APPDATA%\NGTM\rules.ini`); falls back to a
+/// relative path when APPDATA is unavailable (load degrades to no rules, R6).
+fn rules_ini_path() -> std::path::PathBuf {
+    std::env::var_os("APPDATA")
+        .map(|dir| {
+            std::path::Path::new(&dir)
+                .join("NGTM")
+                .join("rules.ini")
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("rules.ini"))
+}
+
 fn brand_logo() -> std::sync::Arc<gpui::Image> {
     static LOGO: std::sync::OnceLock<std::sync::Arc<gpui::Image>> = std::sync::OnceLock::new();
     LOGO
@@ -235,6 +247,9 @@ pub struct ProcessesView {
     /// 7.1: pids this view suspended (badge + menu-label source of truth — the sampler
     /// carries no wait-reason data). Pruned to live pids every frame.
     suspended: HashSet<u32>,
+    /// 7.2: the resident rules (rules.ini); empty when absent/malformed — the enforcement
+    /// hook is gated off entirely then.
+    rules: Vec<ngtm_core::rules::Rule>,
     /// Open "Run new task" dialog (top-bar toolbar button), if any. While open it owns the
     /// keyboard (see `on_key`) and floats above everything (dialog z-layer, design-language §2).
     run_dialog: Option<RunDialog>,
@@ -1148,6 +1163,7 @@ impl ProcessesView {
             caret_deadline: std::time::Instant::now() + std::time::Duration::from_millis(530),
             view_focused: false,
             suspended: HashSet::new(),
+            rules: ngtm_core::rules::load_rules(&rules_ini_path()).unwrap_or_default(),
             run_dialog: None,
             lock_finder: None,
             settings,
@@ -1625,6 +1641,25 @@ impl ProcessesView {
         // 7.1: prune suspended tracking to live pids (pid reuse would otherwise badge a
         // fresh process as suspended).
         self.suspended.retain(|pid| live.contains(pid));
+        // 7.2: rules enforcement — pids new to this frame are matched once against the
+        // resident rules (exe path + cmdline read per new pid, role_map pattern; the whole
+        // hook is gated off when rules.ini is absent/empty).
+        if !self.rules.is_empty() {
+            let known: HashSet<u32> = self
+                .prev
+                .as_ref()
+                .map(|p| p.iter().map(|c| c.pid).collect())
+                .unwrap_or_default();
+            let fresh: Vec<(u32, String)> = frame
+                .procs
+                .iter()
+                .filter(|p| !known.contains(&p.pid) && p.pid != std::process::id())
+                .map(|p| (p.pid, p.name.clone()))
+                .collect();
+            for (pid, name) in fresh {
+                self.enforce_rules(pid, &name);
+            }
+        }
         Self::update_role_tags(&mut self.role_map, &self.row_group, &self.rows, &frame.procs);
         self.counts = (frame.procs.len(), g.apps.len(), g.background.len());
         self.tick_ms = wall / 1_000_000;
@@ -2857,6 +2892,52 @@ impl ProcessesView {
             Err(e) => Some(format!("Efficiency mode: {e}")),
         };
         self.menu = None;
+    }
+
+    /// 7.2: match one pid against the resident rules and apply every action of every
+    /// matching rule. Exe path + cmdline are read once per new pid (role_map pattern).
+    /// Failures degrade to the status line (R6).
+    fn enforce_rules(&mut self, pid: u32, name: &str) {
+        let path = ngtm_platform::exe_path_of_pid(pid);
+        let cmdline = ngtm_platform::details_of_pid(pid).command_line;
+        let hits = ngtm_core::rules::matching_rules(
+            &self.rules,
+            name,
+            path.as_deref(),
+            cmdline.as_deref(),
+        );
+        if hits.is_empty() {
+            return;
+        }
+        let mut applied = 0usize;
+        let mut denied = 0usize;
+        for &i in &hits {
+            for action in &self.rules[i].actions {
+                let res = match action {
+                    ngtm_core::rules::RuleAction::Priority(class) => {
+                        ngtm_platform::set_priority_class(pid, *class)
+                    }
+                    ngtm_core::rules::RuleAction::IoPriority(hint) => {
+                        ngtm_platform::set_io_priority(pid, *hint)
+                    }
+                    ngtm_core::rules::RuleAction::SoftCpuSets(ids) => {
+                        ngtm_platform::set_soft_cpu_sets(pid, ids)
+                    }
+                    ngtm_core::rules::RuleAction::HardAffinity(mask) => {
+                        ngtm_platform::set_affinity(pid, *mask)
+                    }
+                };
+                match res {
+                    Ok(()) => applied += 1,
+                    Err(_) => denied += 1,
+                }
+            }
+        }
+        self.status_msg = Some(if denied == 0 {
+            format!("rules applied to {name} ({pid})")
+        } else {
+            format!("rules for {name} ({pid}): {applied} applied, {denied} denied")
+        });
     }
 
     /// 7.1: suspend/resume one pid via ntdll. The suspended set tracks what this view
@@ -8455,6 +8536,42 @@ mod keyboard_tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn rules_enforce_on_new_pid_and_degrade_on_junk() {
+        let (_app, mut win) = open_view();
+        let mut child = spawn_busy_child();
+        let pid = child.id();
+        // A rule matching cmd.exe by name: the sampler diff must apply HIGH priority.
+        win.update(|v, _, _| {
+            v.rules = vec![ngtm_core::rules::Rule {
+                name: "test-high".into(),
+                match_name: Some("cmd.exe".into()),
+                match_path: None,
+                match_cmdline: None,
+                actions: vec![ngtm_core::rules::RuleAction::Priority(0x80)],
+            }];
+            v.apply_frame(synthetic_frame(vec![sproc(pid, 0, "cmd.exe", true)]));
+        });
+        let class = ngtm_platform::priority_class_of(pid).expect("read child priority");
+        assert_eq!(class, 0x80, "rule raised the child to HIGH priority");
+        // Restore + kill the child (never leak a busy loop).
+        let _ = ngtm_platform::set_priority_class(pid, 0x20);
+        let _ = child.kill();
+        let _ = child.wait();
+        // A junk rule (unopenable pid) degrades to a status line, never panics.
+        win.update(|v, _, _| {
+            v.rules = vec![ngtm_core::rules::Rule {
+                name: "ghost".into(),
+                match_name: Some("ghost.exe".into()),
+                match_path: None,
+                match_cmdline: None,
+                actions: vec![ngtm_core::rules::RuleAction::Priority(0x80)],
+            }];
+            v.apply_frame(synthetic_frame(vec![sproc(3_999_999, 0, "ghost.exe", true)]));
+        });
+        assert!(win.read(|v, _| v.status_msg.is_some()));
     }
 
     #[test]

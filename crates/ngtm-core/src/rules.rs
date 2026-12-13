@@ -338,8 +338,9 @@ mod tests {
 
     #[test]
     fn glob_matching() {
-        assert!(glob_match("C:\\tools\\*\\build.exe", "C:\\tools\\a\\b\\build.exe"));
-        assert!(glob_match("C:\\tools\\*\\build.exe", "C:\\tools\\build.exe"));
+        assert!(glob_match("C:\\tools\\*build.exe", "C:\\tools\\a\\b\\build.exe"));
+        // `*` matches the empty run too (no stray backslash in the pattern).
+        assert!(glob_match("C:\\tools\\*build.exe", "C:\\tools\\build.exe"));
         assert!(!glob_match("C:\\tools\\*\\build.exe", "D:\\tools\\a\\build.exe"));
         assert!(glob_match("chrome?.exe", "chrome9.exe"));
         assert!(!glob_match("chrome?.exe", "chrome.exe"));
@@ -398,7 +399,7 @@ cpu_sets = ???
         // "broken" has match_name but zero usable actions -> dropped.
         assert!(rules.iter().all(|r| r.name != "broken"));
         // Round-trip: render -> parse yields the same rules.
-        let rendered = render_rules(rules);
+        let rendered = render_rules(&rules);
         assert_eq!(parse_rules(&rendered), rules);
     }
 
