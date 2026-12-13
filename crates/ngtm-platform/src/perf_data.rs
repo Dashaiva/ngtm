@@ -1278,7 +1278,11 @@ static NV_SMI_SPAWNED: Once = Once::new();
 fn spawn_nvidia_poller() {
     NV_SMI_SPAWNED.call_once(|| {
         std::thread::spawn(|| loop {
+            // CREATE_NO_WINDOW: nvidia-smi is a console exe; spawning it from this
+            // GUI app without the flag flashes a DOS box every poll.
+            use std::os::windows::process::CommandExt as _;
             let got = std::process::Command::new("nvidia-smi")
+                .creation_flags(0x08000000)
                 .args([
                     "--query-gpu=index,temperature.gpu,memory.total",
                     "--format=csv,noheader,nounits",
