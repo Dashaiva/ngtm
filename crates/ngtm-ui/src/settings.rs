@@ -328,6 +328,15 @@ pub struct Settings {
     /// 8.4a: enabled secondary tray-metric icons (bitmask; bit i = tray_metrics::MetricKind
     /// in slot order: CPU%, RAM%, GPU temp, CPU temp, Net). 0 = brand icon only.
     pub tray_metrics: u8,
+    /// 8.4b: detached mini-graph window (borderless, always-on-top CPU sparkline).
+    pub mini_open: bool,
+    /// 8.4b: mini-window layered opacity percent (clamped 10..=100 at use).
+    pub mini_opacity: u8,
+    /// 8.4b: persisted mini-window position (dragged when click-through is off).
+    pub mini_x: i32,
+    pub mini_y: i32,
+    /// 8.4b: mouse events pass through the mini window (WS_EX_TRANSPARENT).
+    pub mini_clickthrough: bool,
     /// Remappable shortcuts (3.2), indexed by [`Action`] as usize; `None` = unassigned.
     pub bindings: [Option<KeyChord>; Action::COUNT],
 }
@@ -350,6 +359,11 @@ impl Default for Settings {
             symbols_enabled: false,
             symbol_cache_dir: String::new(),
             tray_metrics: 0,
+            mini_open: false,
+            mini_opacity: 85,
+            mini_x: 100,
+            mini_y: 100,
+            mini_clickthrough: false,
             bindings,
         }
     }
@@ -401,6 +415,25 @@ impl Settings {
                         s.tray_metrics = m & 0x1F;
                     }
                 }
+                "mini_open" => s.mini_open = parse_bool(value, false),
+                "mini_opacity" => {
+                    // Parse wide, then clamp: out-of-range values (e.g. 500) must clamp,
+                    // not fall back to the default via a u8 overflow.
+                    if let Ok(o) = value.trim().parse::<u32>() {
+                        s.mini_opacity = o.clamp(10, 100) as u8;
+                    }
+                }
+                "mini_x" => {
+                    if let Ok(x) = value.trim().parse::<i32>() {
+                        s.mini_x = x;
+                    }
+                }
+                "mini_y" => {
+                    if let Ok(y) = value.trim().parse::<i32>() {
+                        s.mini_y = y;
+                    }
+                }
+                "mini_clickthrough" => s.mini_clickthrough = parse_bool(value, false),
                 "accent" => {
                     if let Some(color) = parse_hex(value) {
                         if tokens::accents::ALL.contains(&color) {
@@ -430,6 +463,14 @@ impl Settings {
             self.symbol_cache_dir,
             self.tray_metrics
         );
+        out.push_str(&format!(
+            "mini_open={}\nmini_opacity={}\nmini_x={}\nmini_y={}\nmini_clickthrough={}\n",
+            self.mini_open,
+            self.mini_opacity.clamp(10, 100),
+            self.mini_x,
+            self.mini_y,
+            self.mini_clickthrough
+        ));
         for action in Action::ALL {
             let chord = self.bindings[action as usize]
                 .as_ref()
@@ -668,6 +709,30 @@ mod tests {
         assert_eq!(Settings::parse("tray_metrics=255\n").tray_metrics, 31); // 255 & 0x1F
         assert_eq!(Settings::parse("tray_metrics=abc\n").tray_metrics, 0);
         assert_eq!(Settings::parse("tray_metrics=\n").tray_metrics, 0);
+    }
+
+    #[test]
+    fn mini_window_settings_round_trip_and_degrade() {
+        // Defaults: closed, 85% opacity, 100,100, no click-through.
+        let d = Settings::default();
+        assert!(!d.mini_open);
+        assert_eq!(d.mini_opacity, 85);
+        assert!(!d.mini_clickthrough);
+        let on = Settings {
+            mini_open: true,
+            mini_opacity: 40,
+            mini_x: 320,
+            mini_y: -15,
+            mini_clickthrough: true,
+            ..Settings::default()
+        };
+        assert_eq!(Settings::parse(&on.to_string_form()), on);
+        // Lenient: garbage keeps defaults; opacity clamps into 10..=100.
+        assert_eq!(Settings::parse("mini_opacity=5\n").mini_opacity, 10);
+        assert_eq!(Settings::parse("mini_opacity=500\n").mini_opacity, 100);
+        assert_eq!(Settings::parse("mini_opacity=zz\n").mini_opacity, 85);
+        assert_eq!(Settings::parse("mini_x=notan\n").mini_x, 100);
+        assert_eq!(Settings::parse("mini_open=maybe\n").mini_open, false);
     }
 
     #[test]

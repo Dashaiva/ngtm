@@ -116,7 +116,9 @@ pub mod shell;
 #[cfg(windows)]
 pub mod tray_metrics;
 #[cfg(windows)]
-pub use shell::{pick_file, post_tray_metrics, spawn_shell, ShellEvent, ShellHandle};
+pub mod mini;
+#[cfg(windows)]
+pub use shell::{pick_file, post_mini_sample, post_tray_metrics, spawn_shell, MiniBoot, ShellEvent, ShellHandle};
 
 #[cfg(test)]
 mod etw_net_probe;

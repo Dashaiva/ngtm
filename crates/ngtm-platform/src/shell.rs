@@ -23,10 +23,10 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
-    DIB_RGB_COLORS,
+    BeginPaint, CreateBitmap, CreateDIBSection, DeleteObject, EndPaint, GetDC, InvalidateRect,
+    ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, PAINTSTRUCT, DIB_RGB_COLORS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::DataExchange::{
@@ -41,18 +41,22 @@ use windows_sys::Win32::UI::Shell::{
     NIM_DELETE, NIM_MODIFY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetMessageW, GetCursorPos, GetWindowLongPtrW,
-    IsIconic, IsWindow, IsWindowVisible, LoadImageW, PostMessageW, PostQuitMessage,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetMessageW, GetCursorPos,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    LoadImageW, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
-    HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MF_CHECKED, MF_POPUP, MF_STRING, MSG, SW_HIDE,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, GWLP_USERDATA,
+    HICON, HTCAPTION, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LWA_ALPHA, MF_CHECKED,
+    MF_POPUP, MF_STRING, MSG, SW_HIDE,
     SW_RESTORE, SW_SHOW, TPM_RIGHTBUTTON, WM_APP,
     WM_COMMAND,
-    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP,
+    WM_DESTROY, WM_EXITSIZEMOVE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use crate::mini::{self, MiniRing, MINI_H, MINI_W};
 use crate::tray_metrics;
 use crate::tray_metrics::{metric_icon_mask, metric_icon_rgba, metric_uid, MetricKind, TrayMetricValues};
 
@@ -65,12 +69,20 @@ const WM_SHELL_SHUTDOWN: u32 = WM_APP + 2;
 /// 8.4a: metric snapshot message: UI → shell thread. wParam = packed low 32 bits,
 /// lParam = packed net Mbps (see [`tray_metrics::pack`]).
 const WM_METRICS: u32 = WM_APP + 3;
+/// 8.4b: mini-graph sample message: UI → shell thread → forwarded to the mini window.
+/// wParam = CPU percent in hundredths (0..10000).
+const WM_MINI_DATA: u32 = WM_APP + 4;
 /// Tray menu item ids.
 const MENU_SHOW: usize = 101;
 const MENU_EXIT: usize = 102;
 /// 8.4a: "Tray metrics" submenu parent + the five toggle items (base + slot index).
 const MENU_TRAY_METRICS: usize = 103;
 const MENU_METRIC_BASE: usize = 110;
+/// 8.4b: mini-graph toggles.
+const MENU_MINI: usize = 104;
+const MENU_CLICKTHRU: usize = 105;
+/// Mini-window class (registered once per shell thread).
+const MINI_CLASS: &str = "NGTMMini";
 /// Tray icon size (px). The notification area scales it; 32 is the safe standard.
 const ICON_SIZE: usize = 32;
 
@@ -96,6 +108,28 @@ pub enum ShellEvent {
     /// 8.4a: the user toggled a tray-metric icon; carries the new enabled mask so the
     /// UI can persist it to settings.ini.
     TrayMetrics(u8),
+    /// 8.4b: the user toggled the mini graph / click-through; bit0 = mini open,
+    /// bit1 = click-through. Persist both from the new flags.
+    MiniToggled(u8),
+    /// 8.4b: the mini window was dragged; persist its new position.
+    MiniConfig(i32, i32),
+}
+
+/// 8.4b: mini-window boot configuration (from settings.ini at spawn).
+#[derive(Debug, Clone, Copy)]
+pub struct MiniBoot {
+    pub open: bool,
+    /// Layered opacity percent (clamped 10..=100 at use).
+    pub opacity: u8,
+    pub x: i32,
+    pub y: i32,
+    pub clickthrough: bool,
+}
+
+impl Default for MiniBoot {
+    fn default() -> Self {
+        Self { open: false, opacity: 85, x: 100, y: 100, clickthrough: false }
+    }
 }
 
 /// Handle to the running shell. Stored in the view; polled by the frame pump.
@@ -308,12 +342,12 @@ pub fn open_services_msc() -> Result<(), String> {
 /// `main_hwnd` (the gpui window, as a raw HWND value) for show/raise targets.
 /// 8.4a: `tray_mask` enables secondary metric tray icons (bit i = [`MetricKind::ALL`][i]).
 /// Returns None when anything fails (R6 — the app runs fine without a shell).
-pub fn spawn_shell(main_hwnd: isize, tray_mask: u8) -> Option<ShellHandle> {
+pub fn spawn_shell(main_hwnd: isize, tray_mask: u8, mini: MiniBoot) -> Option<ShellHandle> {
     let (tx, rx) = mpsc::channel::<ShellEvent>();
     let (hwnd_tx, hwnd_rx) = mpsc::channel::<isize>();
     let thread = thread::Builder::new()
         .name("ngtm-shell".to_string())
-        .spawn(move || shell_thread(main_hwnd as HWND, tx, hwnd_tx, tray_mask))
+        .spawn(move || shell_thread(main_hwnd as HWND, tx, hwnd_tx, tray_mask, mini))
         .ok()?;
     // The thread creates its window synchronously before handing the HWND back, so this
     // blocking recv is bounded by window creation (~ms). R6: any failure = no shell.
@@ -348,6 +382,11 @@ struct ShellState {
     tray_added: bool,
     /// 8.4a: the registered "TaskbarCreated" atom message (0 = registration failed).
     taskbar_msg: u32,
+    /// 8.4b: mini-graph state — boot config + live flags + window handle (null = closed).
+    mini_boot: MiniBoot,
+    mini_open: bool,
+    mini_clickthrough: bool,
+    mini_hwnd: HWND,
 }
 
 unsafe extern "system" fn wndproc(
@@ -442,6 +481,13 @@ unsafe extern "system" fn wndproc(
             refresh_metric_icons(state, hwnd);
             0
         }
+        WM_MINI_DATA => {
+            // 8.4b: forward the sample to the mini window (it owns the ring + repaint).
+            if !state.mini_hwnd.is_null() {
+                PostMessageW(state.mini_hwnd, WM_MINI_DATA, wp, lp);
+            }
+            0
+        }
         WM_COMMAND => {
             let id = (wp as u32 & 0xFFFF) as usize;
             match id {
@@ -469,13 +515,39 @@ unsafe extern "system" fn wndproc(
                     }
                     let _ = state.tx.send(ShellEvent::TrayMetrics(state.tray_mask));
                 }
+                // 8.4b: mini graph open/close + click-through toggle.
+                MENU_MINI => {
+                    state.mini_open = !state.mini_open;
+                    if state.mini_open {
+                        if state.mini_hwnd.is_null() {
+                            state.mini_hwnd =
+                                create_mini_window(&state.tx, state.mini_boot, state.mini_clickthrough);
+                        }
+                    } else if !state.mini_hwnd.is_null() {
+                        DestroyWindow(state.mini_hwnd);
+                        state.mini_hwnd = ptr::null_mut();
+                    }
+                    let _ = state.tx.send(ShellEvent::MiniToggled(mini_flags(state)));
+                }
+                MENU_CLICKTHRU => {
+                    state.mini_clickthrough = !state.mini_clickthrough;
+                    if !state.mini_hwnd.is_null() {
+                        apply_clickthrough(state.mini_hwnd, state.mini_clickthrough);
+                    }
+                    let _ = state.tx.send(ShellEvent::MiniToggled(mini_flags(state)));
+                }
                 _ => {}
             }
             0
         }
         WM_SHELL_SHUTDOWN => {
-            // DestroyWindow → WM_DESTROY → PostQuitMessage → the message loop exits →
+            // 8.4b: the mini window dies first (its WM_DESTROY frees the mini state),
+            // then DestroyWindow → WM_DESTROY → PostQuitMessage → the message loop exits →
             // the thread body runs its cleanup (NIM_DELETE etc.).
+            if !state.mini_hwnd.is_null() {
+                DestroyWindow(state.mini_hwnd);
+                state.mini_hwnd = ptr::null_mut();
+            }
             DestroyWindow(hwnd);
             0
         }
@@ -540,6 +612,21 @@ fn show_tray_menu(shell_hwnd: HWND, state: &mut ShellState) {
             let metrics_text = wide("Tray metrics");
             AppendMenuW(menu, MF_POPUP, sub as usize, metrics_text.as_ptr());
         }
+        // 8.4b: mini graph + click-through toggles (checkable), then Exit last.
+        let mini_text = wide("Mini graph");
+        AppendMenuW(
+            menu,
+            MF_STRING | u32::from(state.mini_open) * MF_CHECKED,
+            MENU_MINI,
+            mini_text.as_ptr(),
+        );
+        let ct_text = wide("Mini click-through");
+        AppendMenuW(
+            menu,
+            MF_STRING | u32::from(state.mini_clickthrough) * MF_CHECKED,
+            MENU_CLICKTHRU,
+            ct_text.as_ptr(),
+        );
         AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_text.as_ptr());
         let mut pt = zeroed::<POINT>();
         GetCursorPos(&mut pt);
@@ -553,7 +640,13 @@ fn show_tray_menu(shell_hwnd: HWND, state: &mut ShellState) {
     }
 }
 
-fn shell_thread(main_hwnd: HWND, tx: Sender<ShellEvent>, hwnd_tx: Sender<isize>, tray_mask: u8) {
+fn shell_thread(
+    main_hwnd: HWND,
+    tx: Sender<ShellEvent>,
+    hwnd_tx: Sender<isize>,
+    tray_mask: u8,
+    mini_boot: MiniBoot,
+) {
     // SAFETY: every call below is documented Win32; each failure path degrades (R6) and
     // the thread simply retires without a shell. Pointers handed to the API are live
     // locals (wide-string buffers, zeroed structs) or thread-owned state.
@@ -601,6 +694,10 @@ fn shell_thread(main_hwnd: HWND, tx: Sender<ShellEvent>, hwnd_tx: Sender<isize>,
             // 8.4a: explorer posts this atom message when the notification area restarts;
             // we re-add every tray icon on receipt. Registration failure = no re-add (R6).
             taskbar_msg: RegisterWindowMessageW("TaskbarCreated\0".encode_utf16().collect::<Vec<u16>>().as_ptr()),
+            mini_boot,
+            mini_open: mini_boot.open,
+            mini_clickthrough: mini_boot.clickthrough,
+            mini_hwnd: ptr::null_mut(),
         });
         SetWindowLongPtrW(shell_hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         // Hand the HWND back so spawn_shell can build the handle.
@@ -642,6 +739,27 @@ fn shell_thread(main_hwnd: HWND, tx: Sender<ShellEvent>, hwnd_tx: Sender<isize>,
             for slot in 0..tray_metrics::METRIC_COUNT {
                 if st.tray_mask & (1 << slot) != 0 {
                     add_metric_icon(st, shell_hwnd, slot);
+                }
+            }
+        }
+
+        // 8.4b: register the mini-window class (R6: failure = no mini graph, shell fine).
+        let mini_ready = {
+            let class_mini = wide(MINI_CLASS);
+            let mut wc2: WNDCLASSEXW = zeroed();
+            wc2.cbSize = size_of::<WNDCLASSEXW>() as u32;
+            wc2.lpfnWndProc = Some(mini_wndproc);
+            wc2.hInstance = hinst;
+            wc2.lpszClassName = class_mini.as_ptr();
+            RegisterClassExW(&wc2) != 0
+        };
+        // 8.4b: open the mini window when configured.
+        if mini_ready {
+            let raw0 = GetWindowLongPtrW(shell_hwnd, GWLP_USERDATA);
+            if raw0 != 0 {
+                let st = &mut *(raw0 as *mut ShellState);
+                if st.mini_open {
+                    st.mini_hwnd = create_mini_window(&st.tx, st.mini_boot, st.mini_clickthrough);
                 }
             }
         }
@@ -956,6 +1074,150 @@ pub fn post_tray_metrics(shell_hwnd: isize, v: &TrayMetricValues) -> bool {
     unsafe { PostMessageW(shell_hwnd as HWND, WM_METRICS, low as usize, high as isize) != 0 }
 }
 
+// ---------------------------------------------------------------------------
+// 8.4b: detached mini-graph window (shell thread)
+// ---------------------------------------------------------------------------
+
+/// State parked in the mini window's GWLP_USERDATA (freed on its WM_DESTROY).
+struct MiniState {
+    tx: Sender<ShellEvent>,
+    ring: MiniRing,
+    clickthrough: bool,
+}
+
+/// Mini-window flags for [`ShellEvent::MiniToggled`]: bit0 = open, bit1 = click-through.
+fn mini_flags(st: &ShellState) -> u8 {
+    (u8::from(st.mini_open)) | (u8::from(st.mini_clickthrough) << 1)
+}
+
+/// Apply/clear the click-through extended style (WS_EX_TRANSPARENT; the window is always
+/// WS_EX_LAYERED for opacity). No-op on a null handle (R6).
+fn apply_clickthrough(hwnd: HWND, on: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: documented Get/SetWindowLongPtr on a window we own on this thread.
+    unsafe {
+        let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        ex = (ex & !WS_EX_TRANSPARENT) | if on { WS_EX_TRANSPARENT } else { 0 };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+    }
+}
+
+/// Create + show the borderless always-on-top mini window (null on failure, R6).
+fn create_mini_window(tx: &Sender<ShellEvent>, boot: MiniBoot, clickthrough: bool) -> HWND {
+    // SAFETY: documented Win32 calls; the class was registered by the thread body before
+    // this runs; buffers outlive the calls.
+    unsafe {
+        let class = wide(MINI_CLASS);
+        let ex = WS_EX_TOPMOST
+            | WS_EX_LAYERED
+            | if clickthrough { WS_EX_TRANSPARENT } else { 0 };
+        let hwnd = CreateWindowExW(
+            ex,
+            class.as_ptr(),
+            ptr::null(),
+            WS_POPUP,
+            boot.x,
+            boot.y,
+            MINI_W as i32,
+            MINI_H as i32,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            GetModuleHandleW(ptr::null()),
+            ptr::null(),
+        );
+        if hwnd.is_null() {
+            return ptr::null_mut();
+        }
+        // Layered opacity (always layered so the toggle can flip transparency freely).
+        let alpha = boot.opacity.clamp(10, 100);
+        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        let st = Box::new(MiniState { tx: tx.clone(), ring: MiniRing::default(), clickthrough });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
+        ShowWindow(hwnd, SW_SHOW);
+        hwnd
+    }
+}
+
+/// 8.4b: post one CPU% sample (hundredths, 0..=10000) to the shell thread; it forwards to
+/// the mini window when open. False when the shell is gone (harmless no-op, R6).
+pub fn post_mini_sample(shell_hwnd: isize, pct_hundredths: u16) -> bool {
+    if shell_hwnd == 0 {
+        return false;
+    }
+    // SAFETY: PostMessageW to the shell window; a dead window just fails the post.
+    unsafe { PostMessageW(shell_hwnd as HWND, WM_MINI_DATA, pct_hundredths as usize, 0) != 0 }
+}
+
+unsafe extern "system" fn mini_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if msg == WM_DESTROY {
+        if raw != 0 {
+            // SAFETY: our own Box::into_raw, freed exactly once here.
+            drop(unsafe { Box::from_raw(raw as *mut MiniState) });
+        }
+        return 0;
+    }
+    if raw == 0 {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    // SAFETY: live MiniState for the window's working life (this thread owns both).
+    let st = &mut *(raw as *mut MiniState);
+    match msg {
+        WM_MINI_DATA => {
+            st.ring.push(wp as f32 / 100.0);
+            InvalidateRect(hwnd, ptr::null(), 1);
+            0
+        }
+        WM_PAINT => {
+            let rgba = mini::mini_graph_rgba(&st.ring);
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = MINI_W as i32;
+            bmi.bmiHeader.biHeight = -(MINI_H as i32); // top-down
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            let mut ps = zeroed::<PAINTSTRUCT>();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            // SAFETY: documented blit; rgba is MINI_W*MINI_H*4 matching the DIB header.
+            unsafe {
+                SetDIBitsToDevice(
+                    hdc,
+                    0,
+                    0,
+                    MINI_W as u32,
+                    MINI_H as u32,
+                    0,
+                    0,
+                    0,
+                    MINI_H as u32,
+                    rgba.as_ptr() as *const std::ffi::c_void,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                );
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_NCHITTEST => {
+            if st.clickthrough {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            } else {
+                // Drag anywhere moves the window (position persists via WM_EXITSIZEMOVE).
+                HTCAPTION as isize
+            }
+        }
+        WM_EXITSIZEMOVE => {
+            let mut r = zeroed::<RECT>();
+            GetWindowRect(hwnd, &mut r);
+            let _ = st.tx.send(ShellEvent::MiniConfig(r.left, r.top));
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
 /// Round 35 (owner ask 6.2): native "Open file" picker for the lock finder — makes
 /// targeting a file easier than typing the full path. Returns the chosen absolute path,
 /// or `None` when the user cancels. Blocks the calling (UI) thread while the dialog is up
@@ -1076,7 +1338,7 @@ mod tests {
     #[test]
     #[ignore = "live probe: spawns a real tray/hotkey shell; verified once manually at 2.7b"]
     fn shell_live_spawns_and_shuts_down() {
-        let handle = spawn_shell(0, 0).expect("shell thread should spawn");
+        let handle = spawn_shell(0, 0, MiniBoot::default()).expect("shell thread should spawn");
         // Give the thread a moment to finish tray/hotkey registration (it happens right
         // after the HWND handoff that spawn_shell blocks on).
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1099,7 +1361,7 @@ mod tests {
     #[test]
     #[ignore = "live probe: spawns real tray icons; verified once manually at 8.4a"]
     fn shell_live_spawns_with_metric_icons_and_shuts_down() {
-        let handle = spawn_shell(0, 0b10101).expect("shell thread should spawn");
+        let handle = spawn_shell(0, 0b10101, MiniBoot::default()).expect("shell thread should spawn");
         std::thread::sleep(std::time::Duration::from_millis(500));
         let hwnd = handle.shell_hwnd();
         assert_ne!(hwnd, 0);
@@ -1113,6 +1375,23 @@ mod tests {
         };
         assert!(post_tray_metrics(hwnd, &v));
         std::thread::sleep(std::time::Duration::from_millis(200));
+        handle.shutdown();
+        handle.wait();
+    }
+
+    /// 8.4b live probe: mini window opens at boot, samples flow, clean retire.
+    #[test]
+    #[ignore = "live probe: spawns a real mini window; verified once manually at 8.4b"]
+    fn shell_live_mini_window_opens_and_retires() {
+        let boot = MiniBoot { open: true, opacity: 70, x: 50, y: 50, clickthrough: true };
+        let handle = spawn_shell(0, 0, boot).expect("shell thread should spawn");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let hwnd = handle.shell_hwnd();
+        // Push a few samples through the shell -> mini forward path.
+        for pct in [10, 45, 80, 55, 30] {
+            assert!(post_mini_sample(hwnd, pct * 100));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
         handle.shutdown();
         handle.wait();
     }

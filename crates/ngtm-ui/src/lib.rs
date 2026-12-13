@@ -84,10 +84,9 @@ pub fn run() {
                                     let _ = weak.update(cx, |v, _| v.set_ui_visible(false));
                                     false
                                 });
-                                if let Some(shell) = ngtm_platform::shell::spawn_shell(
-                                    hwnd,
-                                    view.update(cx, |v, _| v.tray_metrics_mask()),
-                                ) {
+                                let (tray_mask, mini) =
+                                    view.update(cx, |v, _| (v.tray_metrics_mask(), v.mini_boot()));
+                                if let Some(shell) = ngtm_platform::shell::spawn_shell(hwnd, tray_mask, mini) {
                                     let shell_hwnd = shell.shell_hwnd();
                                     view.update(cx, |v, _| v.install_shell(shell));
                                     // 2.7c: X-close must retire the tray icon cleanly —

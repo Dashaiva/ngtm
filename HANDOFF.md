@@ -190,6 +190,28 @@ temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metr
 - **Phase 8 remaining:** 8.4b detached click-through mini-window → 8.5 trust/privacy/
   Autoruns-lite → close (ONE full suite + single deploy + RAM ≤80 MB + final report).
 
+## Round 40 (2026-12-13) — Phase 8.4b detached click-through mini-graph
+
+- **8.4b LANDED (this round):** platform `mini.rs` — pure model (MiniRing 60-slot f32 ring,
+  `ordered()` oldest→newest; `mini_graph_rgba` 220×80 charcoal tile + grid rows + accent
+  polyline, right-aligned fill, 2px Bresenham-ish steps). shell.rs: `MiniBoot { open, opacity,
+  x, y, clickthrough }` (3rd spawn_shell param); second window class "NGTMMini" (WS_POPUP +
+  WS_EX_TOPMOST | WS_EX_LAYERED [| WS_EX_TRANSPARENT]); MiniState in GWLP_USERDATA (ring +
+  clickthrough + tx clone); WM_MINI_DATA (WM_APP+4, wParam = CPU% hundredths) UI→shell
+  forward→mini push+invalidate; WM_PAINT = SetDIBitsToDevice of the pure painter (top-down
+  32bpp DIB); WM_NCHITTEST = HTCAPTION drag-anywhere unless click-through; WM_EXITSIZEMOVE →
+  ShellEvent::MiniConfig(x,y) persist; tray menu "Mini graph" + "Mini click-through"
+  checkables (MENU_MINI=104/MENU_CLICKTHRU=105) → create/DestroyWindow / ex-style flip →
+  ShellEvent::MiniToggled(bit0 open, bit1 ct) → ini; shutdown destroys mini BEFORE shell
+  window (WM_SHELL_SHUTDOWN); `post_mini_sample(hwnd, pct)` public. settings.ini: mini_open/
+  mini_opacity(10..100)/mini_x/mini_y/mini_clickthrough (lenient). UI: mini_boot() accessor;
+  apply_frame feeds CPU% 1 Hz while open; pump persists MiniToggled/MiniConfig. GOTCHA:
+  windows-sys 0.61 keeps BeginPaint/EndPaint/InvalidateRect/PAINTSTRUCT in Graphics::Gdi
+  (not WindowsAndMessaging), RECT in Foundation. Tests: mini 4 + shell mini live probe
+  (#[ignore], verified: open+samples+retire). Settings round-trip + clamp tests.
+- **Phase 8 remaining:** 8.5 trust/privacy/Autoruns-lite → close (ONE full suite + single
+  deploy + RAM ≤80 MB + final report).
+
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
 - **7.1 suspend/resume LANDED (69e6863):** platform `suspend.rs` — dynamic ntdll

@@ -1556,6 +1556,13 @@ impl ProcessesView {
                 ngtm_platform::shell::post_tray_metrics(shell.shell_hwnd(), &mv);
             }
         }
+        // 8.4b: feed the detached mini window (CPU% sparkline) while it is open.
+        if self.settings.mini_open {
+            if let (Some(shell), Some(d)) = (self.shell.as_ref(), frame.delta.as_ref()) {
+                let pct = (d.cpu_pct.round().clamp(0.0, 100.0) * 100.0) as u16;
+                ngtm_platform::shell::post_mini_sample(shell.shell_hwnd(), pct);
+            }
+        }
         // Phase 4.1b: drain the net worker's tail-thread updates; an unexpectedly dead
         // child degrades to the "—" fallback with a status line (R6/R7).
         let worker_died = self
@@ -2535,6 +2542,18 @@ impl ProcessesView {
     /// shell so secondary icons come up with the saved configuration).
     pub(crate) fn tray_metrics_mask(&self) -> u8 {
         self.settings.tray_metrics & 0x1F
+    }
+
+    /// 8.4b: the persisted mini-window boot config (read by the window init before
+    /// spawning the shell).
+    pub(crate) fn mini_boot(&self) -> ngtm_platform::MiniBoot {
+        ngtm_platform::MiniBoot {
+            open: self.settings.mini_open,
+            opacity: self.settings.mini_opacity.clamp(10, 100),
+            x: self.settings.mini_x,
+            y: self.settings.mini_y,
+            clickthrough: self.settings.mini_clickthrough,
+        }
     }
 
     /// UI visibility drives the sampler tick rate (2.9 hide-to-tray): visible → fast tick
@@ -8977,6 +8996,27 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
                                 } else {
                                     format!("Tray metrics: {}", names.join(", "))
                                 });
+                            }
+                            ShellEvent::MiniToggled(flags) => {
+                                // 8.4b: the shell toggled the mini graph / click-through.
+                                v.settings.mini_open = flags & 1 != 0;
+                                v.settings.mini_clickthrough = flags & 2 != 0;
+                                if let Some(path) = &v.settings_path {
+                                    let _ = settings::save(path, &v.settings);
+                                }
+                                v.status_msg = Some(if v.settings.mini_open {
+                                    "Mini graph open".to_string()
+                                } else {
+                                    "Mini graph closed".to_string()
+                                });
+                            }
+                            ShellEvent::MiniConfig(x, y) => {
+                                // 8.4b: the mini window was dragged; persist its position.
+                                v.settings.mini_x = x;
+                                v.settings.mini_y = y;
+                                if let Some(path) = &v.settings_path {
+                                    let _ = settings::save(path, &v.settings);
+                                }
                             }
                             ShellEvent::Quit => {
                                 shell.shutdown();
