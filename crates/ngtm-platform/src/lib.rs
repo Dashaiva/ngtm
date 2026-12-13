@@ -20,6 +20,11 @@ pub mod ports;
 pub use ports::{list_ports, PortRow, Proto};
 
 #[cfg(windows)]
+pub mod locks;
+#[cfg(windows)]
+pub use locks::{close_handle, deep_lockers, file_identity, rm_lockers, scan, Locker, ScanOutcome};
+
+#[cfg(windows)]
 pub use windows::{
     friendly_name_for_path, sample_net, sample_net_split, sample_system, sample_system_core,
     session_of_pid, snapshot_processes, visible_pids,
