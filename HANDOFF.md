@@ -1,6 +1,40 @@
 # NGTM — Handoff
 
-## Current state (2026-12-13) — round 27 (GPU page follow-ups)
+## Current state (2026-12-13) — round 28 (optimization passes 1 + 2)
+
+- **Owner: "Do pass 1 & 2" after the perf-tab scan. Both passes shipped, suites
+  platform 67/0/10, UI 187/0, deployed pid 11156.**
+- **Pass 1 (platform hot paths, perf_data.rs):**
+  1. GPU-engine agg is now fixed-index `[f64; ENG_N]` + `parse_eng_idx` — the 437
+     `\GPU Engine(*)` instances are buffer-scanned and the `_engtype_` suffix mapped
+     to a fixed index; kills ~900 String allocs/tick (read_pdh_array no longer
+     materializes instance names; `with_capacity` on the counter buffer).
+  2. `read_single` uses `PdhGetFormattedCounterValue` (PDH_FMT_DOUBLE,
+     `cv.Anonymous.doubleValue`) instead of formatted-string parsing.
+  3. Merge-once flags `disk_merged`/`gpu_statics_merged`; `merge_gpu_statics`
+     split from `merge_gpu_extras` (volatile nvidia-smi totals still merge every
+     tick). **Gotcha: the flags only flip once the async WMI/DX result actually
+     lands** — the merge fns return bool; flipping on first tick starved the disk
+     statics (perf_disk_page_tm_statics_render caught it).
+  4. nvidia-smi poller cadence 5 s → 15 s; removed test `eprintln!` + the
+     `#[ignore]` `perf_data_dump` debug helper.
+- **Pass 2 (UI):**
+  5. Numeric graph keys: `GK_*` u64 (`tag<<40 | idx<<20 | sub`; GK_CPU_TOTAL=1<<40
+     … GK_GPU_SHARED=8<<40) replace per-frame `format!` + HashMap<String> keys;
+     `ProcessesView::hover_key_str` decodes on the (rare) hover path.
+  6. `hover_text` gpu-branch extended: slot graphs resolve via `gpu_slots[i]`,
+     plus `gpu-<i>-ded` / `gpu-<i>-shared` fixed readouts (was a dead branch).
+  7. spark_points capacity item: no-op — ExactSizeIterator collect pre-reserves.
+- **Lesson (violated + repaired):** PS 5.1 `Get-Content`/`Set-Content` without
+  `-Encoding` round-trips UTF-8 through ANSI — the two identifier fixes double-
+  encoded every non-ASCII char (arrows became 3 chars each → net-col width test
+  failed on char count) and added a BOM. Repaired via Python cp1252 reverse-conversion
+  (`.git\fix_mojibake.py`) + byte-level BOM strip. NEVER use PS text pipelines on
+  source; edit tool or explicit UTF-8 Python scripts only.
+- Next: owner visual pass of GPU page (hover readouts now live on slots + fixed mem
+  graphs at narrow widths).
+
+## Previous state — round 27b/27 (GPU page follow-ups)
 
 - **Owner 02:47, five items — all shipped (commit 35e4bc8, pid 6580):**
   1. Memory captions show used/total (dedicated total from nvidia-smi; shared = phys/2).

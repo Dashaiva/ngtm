@@ -472,11 +472,23 @@ pub fn fmt_link_speed(bps: u64) -> String {
 /// round 15: hover readout — which graph + sample index + cursor position (window px).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PerfHover {
-    pub key: String,
+    pub key: u64,
     pub idx: usize,
     pub mx: f32,
     pub my: f32,
 }
+
+/// Numeric graph-slot keys (`tag << 40 | index << 20 | sub`): the per-frame path stays
+/// allocation-free (no format! + HashMap<String> lookup per graph per frame - round 28
+/// pass 2). processes.rs decodes them for the hover readout.
+pub const GK_CPU_TOTAL: u64 = 1 << 40;
+pub const GK_CORE: u64 = 2 << 40;
+pub const GK_MEM: u64 = 3 << 40;
+pub const GK_DISK: u64 = 4 << 40;
+pub const GK_NET: u64 = 5 << 40;
+pub const GK_GPU: u64 = 6 << 40;
+pub const GK_GPU_DED: u64 = 7 << 40;
+pub const GK_GPU_SHARED: u64 = 8 << 40;
 
 /// round 15: graph paint geometry (origin x/y, width, height, sample count), written
 /// by the painter each frame and hit-tested by the root mouse handler.
@@ -487,11 +499,11 @@ const MIN_CORE_W: f32 = 140.0;
 
 /// round 15: registry slot for a graph key + this graph's hover index (if hovered).
 fn slot_for(
-    geoms: &mut std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<GraphGeom>>>,
+    geoms: &mut std::collections::HashMap<u64, std::rc::Rc<std::cell::RefCell<GraphGeom>>>,
     hover: Option<&PerfHover>,
-    key: &str,
+    key: u64,
 ) -> (std::rc::Rc<std::cell::RefCell<GraphGeom>>, Option<usize>) {
-    let g = geoms.entry(key.to_string()).or_default().clone();
+    let g = geoms.entry(key).or_default().clone();
     let hi = hover.and_then(|h| if h.key == key { Some(h.idx) } else { None });
     (g, hi)
 }
@@ -808,7 +820,7 @@ pub fn page(
     gpu_slots: &[String; 4],
     stats_scroll: &ScrollHandle,
     hover: Option<&PerfHover>,
-    geoms: &mut std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<GraphGeom>>>,
+    geoms: &mut std::collections::HashMap<u64, std::rc::Rc<std::cell::RefCell<GraphGeom>>>,
     hstrip: Option<gpui::Div>,
     mem_shift_x: f32,
     disk_stats_scroll: &ScrollHandle,
@@ -827,7 +839,7 @@ pub fn page(
                 .unwrap_or(0.0);
             let graph: gpui::AnyElement = match cpu_view {
                 CpuView::Total => {
-                    let (geom, hi) = slot_for(geoms, hover, "cpu-total");
+                    let (geom, hi) = slot_for(geoms, hover, GK_CPU_TOTAL);
                     sparkline(
                         vec![SparkSeries {
                             values: hist.cpu.iter().copied().collect(),
@@ -847,7 +859,7 @@ pub fn page(
                     // old w_full cells overflowed the row's right edge, hiding cores).
                     let mut cells: Vec<gpui::AnyElement> = Vec::new();
                     for (i, q) in hist.cpu_cores.iter().enumerate() {
-                        let (geom, hi) = slot_for(geoms, hover, &format!("core-{i}"));
+                        let (geom, hi) = slot_for(geoms, hover, GK_CORE | (i as u64) << 20);
                         cells.push(
                             div()
                                 .flex_1()
@@ -1025,7 +1037,7 @@ pub fn page(
                 .child(header(theme, "Memory", &header_dev))
                 .child(caption_row(theme, "Memory usage", &mem_scale))
                 .child({
-                    let (geom, hi) = slot_for(geoms, hover, "mem");
+                    let (geom, hi) = slot_for(geoms, hover, GK_MEM);
                     sparkline(series, y_max, GRAPH_H, geom, hi)
                 })
                 .child(comp_bar);
@@ -1179,7 +1191,7 @@ pub fn page(
                 .child(header(theme, &format!("Disk {i}{vol}"), &device))
                 .child(caption_row(theme, "Active time", "100%"))
                 .child({
-                    let (geom, hi) = slot_for(geoms, hover, &format!("disk-{i}-act"));
+                    let (geom, hi) = slot_for(geoms, hover, GK_DISK | (i as u64) << 20);
                     sparkline(
                         vec![SparkSeries { values: active, color: accents::VIOLET, fill: Some(theme.wash) }],
                         Some(100.0),
@@ -1190,7 +1202,7 @@ pub fn page(
                 })
                 .child(caption_row(theme, "Transfer rate", &scale))
                 .child({
-                    let (geom, hi) = slot_for(geoms, hover, &format!("disk-{i}-rate"));
+                    let (geom, hi) = slot_for(geoms, hover, GK_DISK | (i as u64) << 20 | 1);
                     sparkline(
                         vec![
                             SparkSeries { values: read, color: theme.accent, fill: None },
@@ -1286,7 +1298,7 @@ pub fn page(
                 .child(header(theme, "Network", &device))
                 .child(caption_row(theme, "Throughput", &scale))
                 .child({
-                    let (geom, hi) = slot_for(geoms, hover, &format!("net-{i}"));
+                    let (geom, hi) = slot_for(geoms, hover, GK_NET | (i as u64) << 20);
                     sparkline(
                         vec![
                             SparkSeries { values: rx, color: theme.accent, fill: None },
@@ -1390,7 +1402,7 @@ pub fn page(
                         .unwrap_or_default();
                     (series, format!("{:.0}%", cur))
                 };
-                let (geom, hi) = slot_for(geoms, hover, &format!("gpu-{i}-{s}"));
+                let (geom, hi) = slot_for(geoms, hover, GK_GPU | (i as u64) << 20 | (s as u64));
                 let color = if is_mem_slot {
                     theme.accent
                 } else {
@@ -1439,7 +1451,12 @@ pub fn page(
                     shared_total,
                 ),
             ] {
-                let (geom, hi) = slot_for(geoms, hover, &format!("gpu-{i}-{suffix}"));
+                let gkey = if suffix == "ded" {
+                    GK_GPU_DED | (i as u64) << 20
+                } else {
+                    GK_GPU_SHARED | (i as u64) << 20
+                };
+                let (geom, hi) = slot_for(geoms, hover, gkey);
                 let txt = if total > 0 {
                     format!("{} / {}", fmt_bytes(cur), fmt_bytes(total))
                 } else {

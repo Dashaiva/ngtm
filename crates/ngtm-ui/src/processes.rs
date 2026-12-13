@@ -187,7 +187,7 @@ pub struct ProcessesView {
     /// round 15: per-graph geometry registry, refreshed by the graph painters each
     /// frame; the root mouse handler hit-tests it for hover readouts.
     perf_graph_geoms:
-        std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<performance::GraphGeom>>>,
+        std::collections::HashMap<u64, std::rc::Rc<std::cell::RefCell<performance::GraphGeom>>>,
     /// Horizontal scroll offset of the column strip (0 while columns fit the viewport).
     scroll_x: f32,
     /// Open context menu (right-click on a row), if any.
@@ -2537,7 +2537,7 @@ impl ProcessesView {
         }
         let mx = event.position.x.as_f32();
         let my = event.position.y.as_f32();
-        let mut found: Option<(String, usize)> = None;
+        let mut found: Option<(u64, usize)> = None;
         for (key, slot) in &self.perf_graph_geoms {
             let g = slot.borrow();
             if g.2 <= 0.0 || g.4 == 0 {
@@ -2547,7 +2547,7 @@ impl ProcessesView {
                 let idx = (((mx - g.0) / g.2) * (g.4 - 1) as f32)
                     .round()
                     .clamp(0.0, (g.4 - 1) as f32) as usize;
-                found = Some((key.clone(), idx));
+                found = Some((*key, idx));
                 break;
             }
         }
@@ -2610,10 +2610,71 @@ impl ProcessesView {
                         performance::mbps(t[1])
                     )
                 })
-        } else if let Some(i) = key.strip_prefix("gpu-").and_then(|s| s.parse::<usize>().ok()) {
-            h.gpus.get(i).and_then(|q| q.get(idx)).map(|v| format!("{:.0}%", v))
+        } else if let Some(rest) = key.strip_prefix("gpu-") {
+            // "gpu-<i>" (plain utilization) or "gpu-<i>-<sub>" (slot / fixed mem graph).
+            let (i_s, sub) = rest.split_once('-').unwrap_or((rest, ""));
+            let i: usize = match i_s.parse() {
+                Ok(v) => v,
+                Err(_) => return None,
+            };
+            match sub {
+                "" => h.gpus.get(i).and_then(|q| q.get(idx)).map(|v| format!("{:.0}%", v)),
+                "ded" => h
+                    .gpu_ded
+                    .get(i)
+                    .and_then(|q| q.get(idx))
+                    .map(|v| performance::fmt_bytes(*v as u64)),
+                "shared" => h
+                    .gpu_shared
+                    .get(i)
+                    .and_then(|q| q.get(idx))
+                    .map(|v| performance::fmt_bytes(*v as u64)),
+                s => {
+                    // Selectable slot graph: resolve the slot metric like the page does.
+                    let slot: usize = s.parse().ok()?;
+                    let metric = self.gpu_slots.get(slot)?;
+                    match metric.as_str() {
+                        "Dedicated GPU memory" => h
+                            .gpu_ded
+                            .get(i)
+                            .and_then(|q| q.get(idx))
+                            .map(|v| performance::fmt_bytes(*v as u64)),
+                        "Shared GPU memory" => h
+                            .gpu_shared
+                            .get(i)
+                            .and_then(|q| q.get(idx))
+                            .map(|v| performance::fmt_bytes(*v as u64)),
+                        _ => h
+                            .gpu_engines
+                            .get(i)
+                            .and_then(|es| es.iter().find(|(l, _)| l == metric))
+                            .and_then(|(_, q)| q.get(idx))
+                            .map(|v| format!("{:.0}%", v)),
+                    }
+                }
+            }
         } else {
             None
+        }
+    }
+
+    /// u64 graph key -> the string form hover_text matches. Hover is rare (mouse
+    /// over a graph), so this decode allocates freely; the per-frame path stays
+    /// numeric (round 28 pass 2).
+    fn hover_key_str(key: u64) -> String {
+        let tag = key >> 40;
+        let i = ((key >> 20) & 0xFFFFF) as usize;
+        let sub = (key & 0xFFFFF) as usize;
+        match tag {
+            1 => "cpu-total".to_string(),
+            2 => format!("core-{i}"),
+            3 => "mem".to_string(),
+            4 => format!("disk-{i}-{sub}"),
+            5 => format!("net-{i}"),
+            6 => format!("gpu-{i}-{sub}"),
+            7 => format!("gpu-{i}-ded"),
+            8 => format!("gpu-{i}-shared"),
+            _ => String::new(),
         }
     }
 
@@ -5087,7 +5148,7 @@ impl Render for ProcessesView {
         // round 15: hover tooltip for the Performance graphs (cursor-following readout).
         if self.active_page == "Performance" {
             if let Some(h) = &self.perf_hover {
-                if let Some(text) = self.hover_text(&h.key, h.idx) {
+                if let Some(text) = self.hover_text(&Self::hover_key_str(h.key), h.idx) {
                     let win = window.bounds().size;
                     let tw = (text.chars().count() as f32 * 7.2 + 20.0)
                         .min(win.width.as_f32() - 16.0);
@@ -7591,7 +7652,7 @@ mod performance_tests {
         });
         win.draw();
         let (ox, oy, w, h, n) = win
-            .read(|v, _| v.perf_graph_geoms.get("cpu-total").map(|s| *s.borrow()))
+            .read(|v, _| v.perf_graph_geoms.get(&performance::GK_CPU_TOTAL).map(|s| *s.borrow()))
             .expect("cpu-total graph geometry not painted");
         assert!(w > 0.0 && n > 0, "cpu-total graph not painted (w={w}, n={n})");
         win.simulate_mouse_move(point(px(ox + w / 2.0), px(oy + h / 2.0)));
@@ -7599,8 +7660,8 @@ mod performance_tests {
         let hover = win
             .read(|v, _| v.perf_hover.clone())
             .expect("hover not recorded over the graph");
-        assert_eq!(hover.key, "cpu-total");
-        let txt = win.read(|v, _| v.hover_text(&hover.key, hover.idx));
+        assert_eq!(ProcessesView::hover_key_str(hover.key), "cpu-total");
+        let txt = win.read(|v, _| v.hover_text(&ProcessesView::hover_key_str(hover.key), hover.idx));
         assert!(txt.is_some(), "hover tooltip text is None");
     }
 

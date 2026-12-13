@@ -34,7 +34,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhOpenQueryW, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PDH_FMT_COUNTERVALUE_ITEM_W,
+    PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+    PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
@@ -1005,7 +1006,7 @@ unsafe fn read_pdh_array(h: PDH_HCOUNTER) -> Vec<(String, f64)> {
     if rc2 != 0 {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
         let base = i * 24;
         if base + 24 > buf.len() {
@@ -1030,7 +1031,19 @@ fn read_ctr(ctrs: &HashMap<Key, PDH_HCOUNTER>, k: Key) -> Vec<(String, f64)> {
 }
 
 fn single_ctr(ctrs: &HashMap<Key, PDH_HCOUNTER>, k: Key) -> f64 {
-    read_ctr(ctrs, k).into_iter().next().map(|(_, v)| v).unwrap_or(0.0)
+    let Some(h) = ctrs.get(&k) else {
+        return 0.0;
+    };
+    // Scalar counters take the formatted-value call: no instance array, no heap
+    // buffer, no per-instance String (round 28 pass 1).
+    // SAFETY: cv is zero-initialized; PDH writes the union per the returned type.
+    unsafe {
+        let mut cv: PDH_FMT_COUNTERVALUE = mem::zeroed();
+        if PdhGetFormattedCounterValue(*h, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut cv) == 0 {
+            return cv.Anonymous.doubleValue;
+        }
+    }
+    0.0
 }
 
 /// Parse `"luid_0x00000000_0x00013A0E_phys_0"` → `(high, low)`. PDH GPU instance names embed
@@ -1059,29 +1072,44 @@ const ENGINE_LABELS: &[(&str, &str)] = &[
     ("vr", "VR"),
 ];
 
-fn parse_engtype(instance: &str) -> Option<String> {
+/// Number of engine slots in the fixed per-GPU accumulation array.
+const ENG_N: usize = ENGINE_LABELS.len();
+
+/// Per-adapter aggregation slot (linear scan; a machine has a handful of GPUs).
+#[derive(Clone)]
+struct GpuAgg {
+    luid: (u32, u32),
+    ded: u64,
+    shared: u64,
+    util: f64,
+    engs: [f64; ENG_N],
+    seen: [bool; ENG_N],
+}
+
+fn gpu_agg(agg: &mut Vec<GpuAgg>, l: (u32, u32)) -> &mut GpuAgg {
+    if let Some(i) = agg.iter().position(|g| g.luid == l) {
+        return &mut agg[i];
+    }
+    agg.push(GpuAgg {
+        luid: l,
+        ded: 0,
+        shared: 0,
+        util: 0.0,
+        engs: [0.0; ENG_N],
+        seen: [false; ENG_N],
+    });
+    agg.last_mut().unwrap()
+}
+
+/// engtype suffix -> ENGINE_LABELS index (None = unknown suffix, skipped; never
+/// observed on real GPUs, and skipping keeps the tick allocation-free).
+fn parse_eng_idx(instance: &str) -> Option<usize> {
     let i = instance.find("engtype_")? + "engtype_".len();
     let t = &instance[i..];
     if t.is_empty() {
-        None
-    } else {
-        Some(t.to_string())
+        return None;
     }
-}
-
-fn eng_label(raw: &str) -> String {
-    ENGINE_LABELS
-        .iter()
-        .find(|(k, _)| *k == raw)
-        .map(|(_, v)| (*v).to_string())
-        .unwrap_or_else(|| raw.to_string())
-}
-
-fn engine_order(label: &str) -> usize {
-    ENGINE_LABELS
-        .iter()
-        .position(|(_, v)| *v == label)
-        .unwrap_or(ENGINE_LABELS.len())
+    ENGINE_LABELS.iter().position(|(k, _)| *k == t)
 }
 
 /// Canonical engine display labels (the GPU page slot menu falls back to this when
@@ -1128,6 +1156,8 @@ pub struct PerfData {
     handles_total: u64,
     last_handles: Option<Instant>,
     first_sample: bool,
+    disk_merged: bool,
+    gpu_statics_merged: bool,
 }
 
 /// Static memory-hardware facts (installed size, speed, slots, form factor),
@@ -1235,21 +1265,23 @@ pub fn prewarm_disk_extras() {
 }
 
 /// Move any finished extras into `disks` (by index); no-op until the thread lands.
-fn merge_disk_extras(disks: &mut [DiskInfo]) {
+/// Returns true once the WMI result has landed (caller may stop retrying).
+fn merge_disk_extras(disks: &mut [DiskInfo]) -> bool {
     // Non-destructive: every PerfData (and every test process) merges the same
     // result; take() would let one consumer starve the rest.
-    if let Ok(g) = DISK_EXTRAS.lock() {
-        if let Some(extra) = g.as_ref() {
-            for e in extra {
-                if let Some(d) = disks.iter_mut().find(|x| x.index == e.index) {
-                    d.formatted_bytes = e.formatted_bytes;
-                    d.is_system = e.is_system;
-                    d.has_pagefile = e.has_pagefile;
-                    d.media = e.media.clone();
-                }
-            }
+    let Ok(g) = DISK_EXTRAS.lock() else {
+        return false;
+    };
+    let Some(extra) = g.as_ref() else { return false };
+    for e in extra {
+        if let Some(d) = disks.iter_mut().find(|x| x.index == e.index) {
+            d.formatted_bytes = e.formatted_bytes;
+            d.is_system = e.is_system;
+            d.has_pagefile = e.has_pagefile;
+            d.media = e.media.clone();
         }
     }
+    true
 }
 
 /// GPU statics pre-warm: Win32_VideoController driver rows land here (off the UI
@@ -1505,27 +1537,33 @@ fn spawn_nvidia_poller() {
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_secs(15));
         });
     });
 }
 
-/// Merge driver rows (by name) and nvidia-smi totals (by NVIDIA-GPU order) into the
-/// static list; no-op until the prewarm/poller threads land.
-fn merge_gpu_extras(gpus: &mut [GpuInfo]) {
-    if let Ok(g) = GPU_EXTRAS.lock() {
-        if let Some(ex) = g.as_ref() {
-            for gu in gpus.iter_mut() {
-                if let Some((_, v, d, _, loc)) = ex.driver.iter().find(|(n, _, _, _, _)| *n == gu.name) {
-                    gu.driver_version = v.clone();
-                    gu.driver_date = d.clone();
-                    gu.location = loc.clone();
-                }
-                gu.dx_version = ex.dx_version.clone();
-                gu.hw_reserved_bytes = ex.hw_reserved;
-            }
+/// Static GPU rows (driver/date/location/DX/hw-reserved): merged once per PerfData
+/// (round 28 pass 1 - re-cloning them every tick bought nothing). Returns true once
+/// the WMI/DX probe result has landed (caller may stop retrying).
+fn merge_gpu_statics(gpus: &mut [GpuInfo]) -> bool {
+    let Ok(g) = GPU_EXTRAS.lock() else {
+        return false;
+    };
+    let Some(ex) = g.as_ref() else { return false };
+    for gu in gpus.iter_mut() {
+        if let Some((_, v, d, _, loc)) = ex.driver.iter().find(|(n, _, _, _, _)| *n == gu.name) {
+            gu.driver_version = v.clone();
+            gu.driver_date = d.clone();
+            gu.location = loc.clone();
         }
+        gu.dx_version = ex.dx_version.clone();
+        gu.hw_reserved_bytes = ex.hw_reserved;
     }
+    true
+}
+
+/// Volatile nvidia-smi totals: merged every tick (the poller refreshes them).
+fn merge_gpu_extras(gpus: &mut [GpuInfo]) {
     if let Ok(t) = NV_TOTALS.lock() {
         let mut ni = 0;
         for gu in gpus.iter_mut() {
@@ -1562,12 +1600,19 @@ impl PerfData {
                 }
             }
         }
-        PerfData { cpu, disks, nets, gpus, mem_hw, q, ctrs, cap_cache: HashMap::new(), handles_total: 0, last_handles: None, first_sample: true }
+        PerfData { cpu, disks, nets, gpus, mem_hw, q, ctrs, cap_cache: HashMap::new(), handles_total: 0, last_handles: None, first_sample: true, disk_merged: false, gpu_statics_merged: false }
     }
 
     /// One live tick. `procs`/`threads` are the frame's totals (no extra enumeration).
     pub fn sample(&mut self, procs: usize, threads: u32) -> PerfSnapshot {
-        merge_disk_extras(&mut self.disks);
+        // Merge-once flags flip only after the async WMI/DX results actually land;
+        // until then every tick retries (the lock on a None is trivial).
+        if !self.disk_merged && merge_disk_extras(&mut self.disks) {
+            self.disk_merged = true;
+        }
+        if !self.gpu_statics_merged && merge_gpu_statics(&mut self.gpus) {
+            self.gpu_statics_merged = true;
+        }
         merge_gpu_extras(&mut self.gpus);
         // SAFETY: collect advances every counter in the query once; reads parse the exact
         // buffers PDH reports. First call after construction yields zeros (no delta yet).
@@ -1704,52 +1749,51 @@ impl PerfData {
             });
         }
 
-        // GPUs: aggregate PDH instances per adapter LUID, then pair the busiest instance
-        // with each named display adapter (EnumDisplayDevices exposes no LUID; the dGPU is
-        // always the top dedicated-memory consumer, so rank-pairing is the honest match).
-        let mut per_luid: HashMap<(u32, u32), (u64, u64, f64)> = HashMap::new();
+        // GPUs: aggregate per adapter LUID into a small linear-scan vec, then pair the
+        // busiest adapter with each named display adapter (EnumDisplayDevices exposes
+        // no LUID; the dGPU is always the top dedicated-memory consumer, so rank-pairing
+        // is the honest match). Engine utilization lands in a fixed-index array keyed by
+        // ENGINE_LABELS position; the old per-tick HashMap<String, f64> over ~437
+        // instances allocated hundreds of strings per tick (round 28 pass 1).
+        let mut agg: Vec<GpuAgg> = Vec::new();
         for (n, v) in &ded {
             if let Some(l) = parse_pdh_luid(n) {
-                per_luid.entry(l).or_default().0 += *v as u64;
+                gpu_agg(&mut agg, l).ded += *v as u64;
             }
         }
         for (n, v) in &shared {
             if let Some(l) = parse_pdh_luid(n) {
-                per_luid.entry(l).or_default().1 += *v as u64;
+                gpu_agg(&mut agg, l).shared += *v as u64;
             }
         }
-        // Per-engine utilization: max across processes per engine-type label.
-        let mut eng_by_luid: HashMap<(u32, u32), HashMap<String, f64>> = HashMap::new();
+        // Per-engine utilization: max across processes per engine type.
         for (n, v) in &util {
-            if let (Some(l), Some(t)) = (parse_pdh_luid(n), parse_engtype(n)) {
-                let m = eng_by_luid.entry(l).or_default();
-                let e = m.entry(eng_label(&t)).or_insert(*v);
-                *e = e.max(*v);
+            let Some(l) = parse_pdh_luid(n) else {
+                continue;
+            };
+            let e = gpu_agg(&mut agg, l);
+            e.util = e.util.max(*v);
+            if let Some(idx) = parse_eng_idx(n) {
+                e.seen[idx] = true;
+                e.engs[idx] = e.engs[idx].max(*v);
             }
         }
-        for (n, v) in &util {
-            if let Some(l) = parse_pdh_luid(n) {
-                let e = per_luid.entry(l).or_default();
-                e.2 = e.2.max(*v);
-            }
-        }
-        let mut ranked: Vec<(u64, u64, f64, HashMap<String, f64>)> = per_luid
-            .into_iter()
-            .map(|(l, (d, s, u))| {
-                let engs = eng_by_luid.remove(&l).unwrap_or_default();
-                (d, s, u, engs)
-            })
-            .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut ranked = agg;
+        ranked.sort_by(|a, b| b.ded.cmp(&a.ded));
         let temps = NV_TEMPS.lock().map(|t| t.clone()).unwrap_or_default();
         let mut gpu = vec![GpuLive::default(); self.gpus.len()];
         for (i, g) in gpu.iter_mut().enumerate() {
-            if let Some((d, s, u, engs)) = ranked.get(i) {
-                g.dedicated_bytes = *d;
-                g.shared_bytes = *s;
-                g.util_pct = *u;
-                let mut ev: Vec<(String, f64)> = engs.iter().map(|(k, v)| (k.clone(), *v)).collect();
-                ev.sort_by_key(|(l, _)| engine_order(l));
+            if let Some(a) = ranked.get(i) {
+                g.dedicated_bytes = a.ded;
+                g.shared_bytes = a.shared;
+                g.util_pct = a.util;
+                // ENGINE_LABELS order is the display order - no sort needed.
+                let mut ev: Vec<(String, f64)> = Vec::with_capacity(ENG_N);
+                for (idx, seen) in a.seen.iter().enumerate() {
+                    if *seen {
+                        ev.push((ENGINE_LABELS[idx].1.to_string(), a.engs[idx]));
+                    }
+                }
                 g.engines = ev;
             }
             g.temp_c = temps.get(i).copied().unwrap_or(-1);
@@ -1869,16 +1913,14 @@ mod tests {
     #[test]
     fn gpu_engine_type_parse_and_labels() {
         let inst = "pid_10252_luid_0x00000000_0x00013a0e_phys_0_eng_1_engtype_videodecode";
-        assert_eq!(parse_engtype(inst).as_deref(), Some("videodecode"));
-        assert_eq!(eng_label("videodecode"), "Video Decode");
-        assert_eq!(eng_label("3d"), "3D");
-        assert_eq!(eng_label("security_1"), "Security_1");
-        assert_eq!(eng_label("weird_type"), "weird_type");
-        assert_eq!(parse_engtype("pid_1_luid_0x0_phys_0_eng_0"), None);
-        // Canonical order matches ENGINE_LABELS; unknowns sort last.
-        assert!(engine_order("3D") < engine_order("Copy"));
-        assert!(engine_order("Copy") < engine_order("Video Encode"));
-        assert_eq!(engine_order("weird"), ENGINE_LABELS.len());
+        let pos = |label: &str| ENGINE_LABELS.iter().position(|(_, v)| *v == label).unwrap();
+        assert_eq!(parse_eng_idx(inst), Some(pos("Video Decode")));
+        assert_eq!(parse_eng_idx("pid_1_luid_0x00000000_0x00013a0e_phys_0_eng_0_engtype_3d"), Some(pos("3D")));
+        assert_eq!(parse_eng_idx("pid_1_luid_0x0_phys_0_eng_0"), None);
+        assert_eq!(parse_eng_idx("pid_1_luid_0x0_phys_0_eng_0_engtype_weird_type"), None);
+        // Canonical display order matches ENGINE_LABELS.
+        assert!(pos("3D") < pos("Copy"));
+        assert!(pos("Copy") < pos("Video Encode"));
     }
 
     #[test]
@@ -1899,10 +1941,6 @@ mod tests {
                 "conn_type {} for {}",
                 n.conn_type,
                 n.name
-            );
-            eprintln!(
-                "NET {:?} | adapter={:?} type={:?} v4={:?} v6={:?} dns={:?} speed={}",
-                n.name, n.adapter_name, n.conn_type, n.ipv4, n.ipv6, n.dns_servers, n.speed_bps
             );
         }
         assert!(
@@ -1937,61 +1975,4 @@ mod tests {
         assert!(nets.iter().all(|n| !n.name.is_empty()), "empty interface name");
     }
 
-    /// Full-snapshot dump for empirical verification (ignored; writes .git/perf_data_dump.txt).
-    #[test]
-    #[ignore]
-    fn perf_data_dump() {
-        let mut d = PerfData::new();
-        let mut out = String::new();
-        out.push_str(&format!(
-            "cpu: model=[{}] base_mhz={} sockets={} cores={} logical={}\n",
-            d.cpu.model, d.cpu.base_mhz, d.cpu.sockets, d.cpu.cores, d.cpu.logical
-        ));
-        for disk in &d.disks {
-            out.push_str(&format!("disk {}: model=[{}] bus=[{}]\n", disk.index, disk.model, disk.bus));
-        }
-        for n in &d.nets {
-            out.push_str(&format!("net [{}] speed={}\n", n.name, n.speed_bps));
-        }
-        for g in &d.gpus {
-            out.push_str(&format!("gpu [{}]\n", g.name));
-        }
-        for tick in 0..3 {
-            std::thread::sleep(std::time::Duration::from_millis(1100));
-            let s = d.sample(42, 1234);
-            out.push_str(&format!(
-                "\n-- tick {tick} --\ncpu_total={:.1} per_core={:?} cur_mhz={:?}\n",
-                s.cpu_total_pct, s.cpu_per_core, s.cpu_cur_mhz
-            ));
-            out.push_str(&format!(
-                "mem total={} avail={} committed={}/{} cache={} pp={} np={} load={}% pf={}/{}\n",
-                s.mem.total, s.mem.avail, s.mem.committed, s.mem.commit_limit, s.mem.cache,
-                s.mem.paged_pool, s.mem.nonpaged_pool, s.mem.load_pct, s.mem.pagefile_total,
-                s.mem.pagefile_avail
-            ));
-            for (i, dk) in s.disk.iter().enumerate() {
-                out.push_str(&format!(
-                    "disk {i}: active={:.1}% r={:.0} B/s w={:.0} B/s vol={:?} cap={}\n",
-                    dk.active_pct, dk.read_bps, dk.write_bps, dk.volume, dk.capacity_bytes
-                ));
-            }
-            for nt in &s.net {
-                out.push_str(&format!(
-                    "net [{}]: rx={:.0} tx={:.0} B/s speed={}\n",
-                    nt.name, nt.rx_bps, nt.tx_bps, nt.speed_bps
-                ));
-            }
-            for (i, gp) in s.gpu.iter().enumerate() {
-                out.push_str(&format!(
-                    "gpu {}: util={:.1}% ded={} shared={}\n",
-                    d.gpus.get(i).map(|g| g.name.as_str()).unwrap_or("?"),
-                    gp.util_pct, gp.dedicated_bytes, gp.shared_bytes
-                ));
-            }
-            out.push_str(&format!("uptime_ms={} procs={} threads={}\n", s.uptime_ms, s.procs, s.threads));
-        }
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.git/perf_data_dump.txt");
-        std::fs::write(path, &out).expect("write dump");
-        println!("written {path}");
-    }
 }
