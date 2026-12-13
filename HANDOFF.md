@@ -1,6 +1,44 @@
 # NGTM — Handoff
 
-## Current state (2026-12-13) — round 28 (optimization passes 1 + 2)
+## Current state (2026-12-13) — round 29 (tab feature parity: Startup/Services/Users/Details/Process menus)
+
+- **Owner: "both tiers, do it all" after the gap analysis. Five chunks shipped:**
+  1. **Startup context menu** (r29a, commit 06e625f): right-click row → Enable/Disable
+     (writes the HKCU `StartupApproved` 12-byte blob, byte 0 = 0x02 enabled / 0x03 disabled;
+     user hive overrides machine hive) + Open file location (explorer /select). RunOnce
+     entries grey the toggle (`approved_subkey` empty — no mechanism exists). Platform:
+     `startup::set_startup_enabled`, `StartupApp.approved_subkey/value_name`; shell:
+     `open_in_explorer(path, select)`.
+  2. **Services menu additions** (r29a): Start/Stop/Restart | separator | Open services
+     (ShellExecuteW "services.msc") + Go to details (selects host pid, switches page,
+     `load_details()`; greyed when pid 0). `MenuTarget::Service` carries `pid`.
+  3. **Users context menu** (r29b, commit 0e41f62): Disconnect / Sign off via
+     `WTSDisconnectSession`/`WTSLogoffSession` (bWait=false). Gating: Disconnect needs
+     Active/Connected/Idle; Sign off needs an assigned user + non-Listen/Down; both grey
+     on the process's own session (`session_of_pid(process::id())`). `UserRow.session_id`
+     added; platform `users::disconnect_session/logoff_session`.
+  4. **Details fields** (r29c): Status (Running / Not responding — EnumWindows + bounded
+     `SendMessageTimeoutW(WM_NULL, SMTO_ABORTIFHUNG, 250ms)` probe; collection callback is
+     deliberately message-free), User name (`DOMAIN\account` via OpenProcessToken →
+     GetTokenInformation(TokenUser) → LookupAccountSidW; TOKEN_QUERY added to the open
+     mask), live CPU% from `last_cpu_map`. `ProcessDetails.user` + `hang_status(pid)`;
+     `DetailsData` grew status/user/cpu_percent; `from_parts` grew two params.
+  5. **Process menu additions** (r29c): Open file location (exe_path_of_pid → explorer
+     /select) + Create dump file (`MiniDumpWriteDump`, MiniDumpWithFullMemory, into
+     %TEMP% as `ngtm_dump_<pid>_<epoch>.dmp`; needs feature
+     `Win32_System_Diagnostics_Debug` — dbghelp link). Menu now 6 items + 2 separators;
+     height arm updated. Synchronous by design (TM blocks with progress too).
+- **Scoped-down (flagged to owner):** Startup impact column (TM uses proprietary
+  telemetry — no local data source; fake column worse than none); Analyze wait chain
+  (undocumented kernel structures); native properties sheets (no one-call user-mode API).
+- **windows-sys 0.61 map (new):** `LookupAccountSidW`/`TOKEN_QUERY` live in base
+  `Win32::Security` (NOT Authorization/Threading); `SID_NAME_USE` is `i32`;
+  `EnumWindows` callback is `unsafe extern "system" fn(*mut c_void, isize) -> i32`;
+  `MiniDumpWriteDump` + dump-type constants → `Win32::System::Diagnostics::Debug`.
+- **Gotcha:** editing source mid-`cargo test` makes the doctest phase compile the new
+  source against the old feature set (seen: Diagnostics::Debug unresolved) — rerun after.
+
+## Previous state - round 28 (optimization passes 1 + 2)
 
 - **Owner: "Do pass 1 & 2" after the perf-tab scan. Both passes shipped, suites
   platform 67/0/10, UI 187/0, deployed pid 11156.**
@@ -977,22 +1015,15 @@
 
 ## Next task (exact, in order)
 
-1. **Phase 4 — feature parity, tab by tab (owner go given 23:10 UTC).** Processes tab
-   first: 4.1 Net column + 4.1b net worker LANDED (owner picked privilege option A).
-   **Waiting on the owner's first enable** (UAC) to empirically verify the payload layout
-   (R3) — if the numbers look wrong or NETERR appears, re-derive the offsets before
-   anything else. Then **Performance tab parity**, then the remaining tabs (inventory on
-   the PLAN board).
-2. **After Phase 4 sign-off: Phase 5+ per `docs/post_parity_roadmap.md`** (activation gate
-   forbids starting while Phase 4 work is open). Follow the spec's chunk discipline
-   (design note → core → platform → ui → app, tests + clippy + bench deltas, one-worker cap).
+1. **Owner visual pass** on the five round-29 surfaces (Startup/Services/Users right-click
+   menus, Details sheet fields, Process menu tail) — synthetic clicks don't drive gpui
+   pages, so the owner's eyes are the live check.
+2. **Phase 5+ per `docs/post_parity_roadmap.md`** once the owner signs off round 29.
 3. **Owner to-do (not agent action):** Inno Setup install decision; code-signing cert and
-   Scoop bucket deferred by owner 23:05 UTC — revisit only if owner raises them.
+   Scoop bucket deferred by owner — revisit only if owner raises them.
 4. **Optional follow-ups (values-aligned, do not act without steer):** event-driven sampler
-   wake (vsync-paced `on_next_frame` today; re-verify `App::spawn`/`AsyncFnOnce` on stable
-   Rust first); scroll-into-view for arrow navigation (selection can move off-screen);
-   2.6b services deltas (Restart action, name-keyed context menu, on-demand UAC for service
-   control); benchmark round 2 refresh; TM comparison reopen.
+   wake; scroll-into-view for arrow navigation; benchmark round 3; TM comparison reopen;
+   dump-file async worker if the synchronous block ever bites (large processes).
 
 ## Gotchas (learned this session)
 

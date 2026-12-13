@@ -31,6 +31,12 @@ pub struct DetailsData {
     pub ppid_name: Option<String>,
     pub command_line: Option<String>,
     pub path: Option<String>,
+    /// TM "Status": "Running" / "Not responding" (window-probe), None when unprobeable.
+    pub status: Option<String>,
+    /// TM "User name": DOMAIN\account from the process token.
+    pub user: Option<String>,
+    /// Live CPU share from the last sampler frame (None until the first frame lands).
+    pub cpu_percent: Option<f64>,
     /// User + kernel CPU time in 100 ns ticks (the snapshot's unit).
     pub cpu_ticks: Option<u64>,
     pub working_set: Option<u64>,
@@ -48,6 +54,8 @@ impl DetailsData {
         details: &ProcessDetails,
         path: Option<String>,
         ppid_name: Option<String>,
+        status: Option<String>,
+        cpu_percent: Option<f64>,
     ) -> Self {
         Self {
             pid,
@@ -56,6 +64,9 @@ impl DetailsData {
             ppid_name,
             command_line: details.command_line.clone(),
             path,
+            status,
+            user: details.user.clone(),
+            cpu_percent,
             cpu_ticks: row.map(|r| r.user_ticks.saturating_add(r.kernel_ticks)),
             working_set: row.map(|r| r.working_set),
             private_bytes: details.private_bytes,
@@ -166,9 +177,12 @@ pub fn page(theme: Theme, data: Option<&DetailsData>) -> impl IntoElement {
     let threads = d.threads.map(|t| t.to_string());
 
     col
+        .child(field(theme, "Status", d.status.clone()))
+        .child(field(theme, "User name", d.user.clone()))
         .child(field(theme, "Command line", d.command_line.clone()))
         .child(field(theme, "Path", d.path.clone()))
         .child(field(theme, "Parent", parent))
+        .child(field(theme, "CPU", d.cpu_percent.map(|c| format!("{c:.1}%"))))
         .child(field(theme, "CPU time", cpu))
         .child(field(theme, "Memory (working set)", mem_ws))
         .child(field(theme, "Memory (private)", mem_priv))
@@ -214,6 +228,7 @@ mod tests {
             command_line: Some("test.exe --flag".to_string()),
             handle_count: Some(42),
             private_bytes: Some(4 * 1024 * 1024),
+            user: Some("DESKTOP\\joel".to_string()),
         };
         let d = DetailsData::from_parts(
             100,
@@ -221,6 +236,8 @@ mod tests {
             &details,
             Some("C:\\test.exe".to_string()),
             Some("Parent App".to_string()),
+            Some("Running".to_string()),
+            Some(2.5),
         );
         assert!(!d.vanished());
         assert_eq!(d.name.as_deref(), Some("Test App"), "friendly name wins");
@@ -230,12 +247,15 @@ mod tests {
         assert_eq!(d.threads, Some(7));
         assert_eq!(d.command_line.as_deref(), Some("test.exe --flag"));
         assert_eq!(d.path.as_deref(), Some("C:\\test.exe"));
+        assert_eq!(d.status.as_deref(), Some("Running"));
+        assert_eq!(d.user.as_deref(), Some("DESKTOP\\joel"), "user rides the extras");
+        assert_eq!(d.cpu_percent, Some(2.5));
     }
 
     #[test]
     fn from_parts_without_row_is_vanished() {
         let details = ProcessDetails::default();
-        let d = DetailsData::from_parts(999, None, &details, None, None);
+        let d = DetailsData::from_parts(999, None, &details, None, None, None, None);
         assert!(d.vanished());
         assert!(d.name.is_none() && d.cpu_ticks.is_none() && d.threads.is_none());
         // Extras still carry through when readable (e.g. the process exited mid-read).

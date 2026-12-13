@@ -1747,7 +1747,18 @@ impl ProcessesView {
             .map(|p| p.display_name().to_string());
         let extras = details_of_pid(pid);
         let path = exe_path_of_pid(pid);
-        self.details = Some(DetailsData::from_parts(pid, row, &extras, path, ppid_name));
+        // Owner round 29 TM parity: Status (bounded window probe) + live CPU share.
+        let status = ngtm_platform::process_details::hang_status(pid).map(|s| s.to_string());
+        let cpu_percent = self.last_cpu_map.get(&pid).copied();
+        self.details = Some(DetailsData::from_parts(
+            pid,
+            row,
+            &extras,
+            path,
+            ppid_name,
+            status,
+            cpu_percent,
+        ));
     }
 
     /// Load the Users snapshot (2.7a): sessions (wtsapi32) + a one-shot pid→session map
@@ -3162,7 +3173,11 @@ impl ProcessesView {
         // Estimated panel height drives placement + the dismiss rect: the process menu has
         // 4 items + a separator; the services menu (2.c2) has 3 items, no separator.
         let est_h = match &menu.target {
-            MenuTarget::Process { .. } => header_h + 4.0 * item_h + sep_h + pad_h,
+            MenuTarget::Process { .. } => {
+                // 6 items + two separators: End task/tree/End process | Efficiency mode |
+                // Open file location, Create dump file (owner round 29 TM parity).
+                header_h + 6.0 * item_h + 2.0 * sep_h + pad_h
+            }
             // 5 items + separator: Start/Stop/Restart | Open services, Go to details.
             MenuTarget::Service { .. } => header_h + 5.0 * item_h + sep_h + pad_h,
             MenuTarget::Startup { .. } => header_h + 2.0 * item_h + sep_h + pad_h,
@@ -3258,6 +3273,42 @@ impl ProcessesView {
                     cx.notify();
                 });
                 panel = panel.child(self.menu_item(eco_lbl, eco == Some(true), eco_l));
+                panel = panel.child(
+                    div()
+                        .h(px(1.0))
+                        .mx(px(tokens::spacing::S8))
+                        .my(px(tokens::spacing::S4))
+                        .bg(rgb(theme.line)),
+                );
+                // Owner round 29 TM parity: reveal the exe in Explorer / write a full
+                // user-mode dump into %TEMP% (synchronous — TM blocks with progress too).
+                let open_pid = pid;
+                let open_l = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    match exe_path_of_pid(open_pid) {
+                        Some(path) => {
+                            if let Err(e) = ngtm_platform::shell::open_in_explorer(&path, true) {
+                                this.status_msg = Some(format!("open file location: {e}"));
+                            }
+                        }
+                        None => {
+                            this.status_msg =
+                                Some("no executable path for this process".to_string())
+                        }
+                    }
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Open file location", false, open_l));
+                let dump_pid = pid;
+                let dump_l = cx.listener(move |this, _, _, cx| {
+                    this.menu = None;
+                    match ngtm_platform::launch::create_dump_file(dump_pid) {
+                        Ok(path) => this.status_msg = Some(format!("dump written: {path}")),
+                        Err(e) => this.status_msg = Some(format!("create dump: {e}")),
+                    }
+                    cx.notify();
+                });
+                panel = panel.child(self.menu_item("Create dump file", false, dump_l));
             }
             MenuTarget::Service {
                 name,
@@ -5704,7 +5755,7 @@ mod menu_tests {
             let menu = win.read(|v, _| {
                 v.menu.as_ref().and_then(|m| match &m.target {
                     super::MenuTarget::Process { pid, name, .. } => Some((*pid, name.clone())),
-                    super::MenuTarget::Service { .. } => None,
+                    super::MenuTarget::Service { .. } | super::MenuTarget::Startup { .. } | super::MenuTarget::User { .. } => None,
                 })
             });
             if let Some((pid, name)) = menu {
@@ -8365,7 +8416,7 @@ mod services_page_tests {
                     *startable,
                     *restartable,
                 )),
-                super::MenuTarget::Process { .. } => None,
+                super::MenuTarget::Process { .. } | super::MenuTarget::Startup { .. } | super::MenuTarget::User { .. } => None,
             })
         });
         let (name, display, pid, stoppable, startable, restartable) =
@@ -8557,6 +8608,7 @@ mod details_page_tests {
                 command_line: Some("synthetic.exe --test".to_string()),
                 handle_count: Some(99),
                 private_bytes: Some(2 * 1024 * 1024),
+                user: Some("DESKTOP\\joel".to_string()),
             };
             v.details = Some(super::details_page::DetailsData::from_parts(
                 4242,
@@ -8564,6 +8616,8 @@ mod details_page_tests {
                 &extras,
                 Some("C:\\synthetic.exe".to_string()),
                 Some("System (native)".to_string()),
+                Some("Running".to_string()),
+                Some(1.5),
             ));
             v.active_page = "Details".to_string();
             cx.notify();
@@ -8790,6 +8844,8 @@ mod tab_column_tests {
                 status: "Enabled",
                 disabled: false,
                 exe_path: None,
+                approved_subkey: "Run",
+                value_name: "Zedo".to_string(),
             },
             StartupRow {
                 name: "acrobat".to_string(),
@@ -8797,6 +8853,8 @@ mod tab_column_tests {
                 status: "Disabled",
                 disabled: true,
                 exe_path: None,
+                approved_subkey: "Run",
+                value_name: "acrobat".to_string(),
             },
         ]
     }

@@ -16,12 +16,20 @@
 
 use std::ffi::c_void;
 use std::mem;
+use std::ptr;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, LookupAccountSidW, TokenUser, TOKEN_QUERY, TOKEN_USER,
+};
 use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessHandleCount, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessHandleCount, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SendMessageTimeoutW,
 };
 
 /// `ProcessCommandLineInformation` — `NtQueryInformationProcess` class 60.
@@ -64,6 +72,9 @@ pub struct ProcessDetails {
     /// Private bytes, or `None` when the memory query failed. Moved here from the per-tick
     /// snapshot (docs P2): the page is the only consumer, and the handle is already open.
     pub private_bytes: Option<u64>,
+    /// `DOMAIN\account` of the process token (owner round 29, TM "User name" field);
+    /// `None` when the token can't be opened/read (protected/other-user processes).
+    pub user: Option<String>,
 }
 
 /// Read the command line + handle count + private bytes of `pid`. One `OpenProcess` for all;
@@ -74,7 +85,7 @@ pub fn details_of_pid(pid: u32) -> ProcessDetails {
     // with the handle this scope opened (or the early-return keeps us off the calls), and
     // every pointer handed down is a live local buffer of the declared length.
     unsafe {
-        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE;
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE | TOKEN_QUERY;
         let h = OpenProcess(access, 0, pid);
         if h.is_null() || h == INVALID_HANDLE_VALUE {
             return ProcessDetails::default();
@@ -100,13 +111,161 @@ pub fn details_of_pid(pid: u32) -> ProcessDetails {
             }
         };
         let command_line = command_line_of(h);
+        let user = user_of_process(h);
         CloseHandle(h);
         ProcessDetails {
             command_line,
             handle_count,
             private_bytes,
+            user,
         }
     }
+}
+
+/// `DOMAIN\account` from the process token: OpenProcessToken(TOKEN_QUERY) →
+/// GetTokenInformation(TokenUser) → LookupAccountSidW. Every step degrades to `None`
+/// (R6 — protected/other-user processes deny the token read).
+fn user_of_process(h: HANDLE) -> Option<String> {
+    // SAFETY: documented calls; the token handle is closed on every path below.
+    unsafe {
+        let mut token = ptr::null_mut();
+        if OpenProcessToken(h, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let user = read_token_user(token);
+        CloseHandle(token);
+        user
+    }
+}
+
+/// TokenUser → LookupAccountSidW. The caller owns `token` (closed outside).
+///
+/// # Safety
+/// `token` must be a valid process token handle with TOKEN_QUERY access.
+unsafe fn read_token_user(token: HANDLE) -> Option<String> {
+    unsafe {
+        // Size probe: a zero-length buffer fails with ERROR_INSUFFICIENT_BUFFER and fills
+        // the needed size.
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len);
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut c_void,
+            len,
+            &mut len,
+        ) == 0
+        {
+            return None;
+        }
+        // SAFETY: the API wrote a well-formed TOKEN_USER of `len` bytes into `buf`.
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let sid = tu.User.Sid;
+        if sid.is_null() {
+            return None;
+        }
+        let mut name_cap = 256u32;
+        let mut dom_cap = 256u32;
+        let mut acct = 0i32; // SID_NAME_USE
+        let mut name = vec![0u16; name_cap as usize];
+        let mut dom = vec![0u16; dom_cap as usize];
+        let ok = LookupAccountSidW(
+            ptr::null(),
+            sid,
+            name.as_mut_ptr(),
+            &mut name_cap,
+            dom.as_mut_ptr(),
+            &mut dom_cap,
+            &mut acct,
+        );
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: the API wrote at most `name_cap`/`dom_cap` NUL-terminated wide chars.
+        let name_s = String::from_utf16_lossy(&name[..name_cap as usize]);
+        let dom_s = String::from_utf16_lossy(&dom[..dom_cap as usize]);
+        if name_s.is_empty() {
+            return None;
+        }
+        Some(format!("{dom_s}\\{name_s}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owner round 29: "Not responding" detection (TM "Status" field).
+// ---------------------------------------------------------------------------
+
+/// Probe state shared with the enumeration callback.
+struct HangProbe {
+    pid: u32,
+    candidates: Vec<*mut c_void>, // HWND values
+    hung: bool,
+}
+
+/// Collection callback: remember this pid's visible windows. Deliberately message-free —
+/// `GetWindowTextLengthW` and friends would hang on a wedged thread; the bounded
+/// `SendMessageTimeoutW` probes happen in [`hang_status`] after enumeration.
+unsafe extern "system" fn hang_enum_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
+    let probe = &mut *(lparam as *mut HangProbe);
+    let mut wpid = 0u32;
+    // SAFETY: hwnd comes from EnumWindows (valid for the callback); out param is a local.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut wpid);
+    }
+    if wpid == probe.pid {
+        // SAFETY: hwnd valid for the callback duration.
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            probe.candidates.push(hwnd);
+        }
+    }
+    1 // keep enumerating
+}
+
+/// TM-parity status for the Details sheet: `Some("Not responding")` when a visible window
+/// of the process fails a bounded `WM_NULL` probe (SMTO_ABORTIFHUNG), `Some("Running")`
+/// otherwise (including windowless/console processes), `None` only when window enumeration
+/// itself fails (R6 degrade).
+///
+/// Cost: one EnumWindows pass (~ms) + one bounded probe per visible window (250 ms worst
+/// case each, ~0 when healthy). Called only while the Details page is open.
+pub fn hang_status(pid: u32) -> Option<&'static str> {
+    let mut probe = HangProbe { pid, candidates: Vec::new(), hung: false };
+    // SAFETY: the callback only touches `probe` (a live local) and the HWNDs EnumWindows
+    // hands it; LPARAM carries the probe address for the duration of the synchronous call.
+    let ok = unsafe {
+        EnumWindows(
+            Some(hang_enum_proc),
+            &mut probe as *mut HangProbe as isize,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    for &hwnd in &probe.candidates {
+        let mut out = 0usize;
+        // SAFETY: hwnd came from EnumWindows in this same thread; the call is bounded by
+        // uTimeout and SMTO_ABORTIFHUNG (returns on a wedged thread instead of blocking).
+        let r = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                0, // WM_NULL
+                0,
+                0,
+                0x0002, // SMTO_ABORTIFHUNG
+                250,
+                &mut out,
+            )
+        };
+        if r == 0 {
+            probe.hung = true;
+            break;
+        }
+    }
+    Some(if probe.hung { "Not responding" } else { "Running" })
 }
 
 /// Class-60 read with grow-buffer probing. Returns `None` on any failure or shape violation —
@@ -205,6 +364,11 @@ mod tests {
         assert!(
             d.private_bytes.unwrap() > 0,
             "a live process always has private bytes"
+        );
+        assert!(
+            d.user.as_deref().is_some_and(|u| u.contains('\\')),
+            "own token must resolve to DOMAIN\\account, got: {:?}",
+            d.user
         );
     }
 

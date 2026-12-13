@@ -479,6 +479,8 @@ mod tests {
             status: if disabled { "Disabled" } else { "Enabled" },
             disabled,
             exe_path: None,
+            approved_subkey: "Run",
+            value_name: name.to_string(),
         }
     }
 

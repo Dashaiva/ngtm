@@ -15,7 +15,7 @@ use std::mem;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-    HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, GetProcessId, WaitForSingleObject, PROCESS_INFORMATION,
@@ -268,6 +268,77 @@ fn shell_execute_runas(app: &str, params: &str) -> Result<HANDLE, String> {
         return Err(msg);
     }
     Ok(sei.hProcess)
+}
+
+/// "Create dump file" (owner round 29, TM parity): a full user-mode minidump of `pid`
+/// into %TEMP%, named `ngtm_dump_<pid>_<epoch-secs>.dmp`. Returns the written path.
+///
+/// Synchronous by design (TM blocks with a progress UI too): on-demand, user-initiated,
+/// never on the sampling path. Protected/other-user processes the caller can't open
+/// degrade to `Err` (R6 — the status bar carries the message).
+pub fn create_dump_file(pid: u32) -> Result<String, String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        MiniDumpWriteDump, MiniDumpWithFullMemory,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_ALL_ACCESS};
+
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("ngtm_dump_{pid}_{secs}.dmp"));
+    let path_w = wide(&path.to_string_lossy());
+    // SAFETY: CreateFileW with NUL-terminated wide path; buffers outlive the call.
+    let h_file = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            0x40000000, // GENERIC_WRITE
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if h_file.is_null() || h_file == INVALID_HANDLE_VALUE {
+        return Err(dump_error("cannot open dump file"));
+    }
+    // SAFETY: PROCESS_ALL_ACCESS open of the target; failure degrades (protected process).
+    let h_proc = unsafe { OpenProcess(PROCESS_ALL_ACCESS, 0, pid) };
+    if h_proc.is_null() || h_proc == INVALID_HANDLE_VALUE {
+        unsafe { CloseHandle(h_file) };
+        return Err(dump_error("cannot open target process"));
+    }
+    // SAFETY: both handles valid; the four trailing pointers are null (no exception/user
+    // stream/callback); dbghelp writes synchronously and returns.
+    let ok = unsafe {
+        MiniDumpWriteDump(
+            h_proc,
+            pid,
+            h_file,
+            MiniDumpWithFullMemory,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe {
+        CloseHandle(h_proc);
+        CloseHandle(h_file);
+    }
+    if ok == 0 {
+        return Err(dump_error("MiniDumpWriteDump failed"));
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// `GetLastError` mapped for the dump path (code + short text).
+fn dump_error(what: &str) -> String {
+    let code = unsafe { GetLastError() };
+    format!("{what} (winerror {code})")
 }
 
 #[cfg(test)]
