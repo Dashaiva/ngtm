@@ -1376,6 +1376,20 @@ Harness-vs-live gaps found by reproduction tests (not assumption):
 
 ## Next task (exact, in order)
 
+0. **Phase 8 IN PROGRESS** (owner directive 2026-12-13 22:11: "finish phase 8"). Done this
+   session: search-bar reset-on-blur + clear X (`c5eedb6`); **8.1 spike-attributing flight
+   recorder** (`869d622` — core `flight.rs` interner + top-3 CPU/disk attribution +
+   FlightRecorder; sampler `SampleFrame.attr`; `PerfHist.attr` ring feeds the hover tooltip,
+   naming the culprit even after exit; core flight 6 + ui hover 2 green; 3,600-bucket <3 MB
+   structural bound). **Next: 8.2 live per-file disk paths.** Mirror `net_worker.rs` (the
+   elevated ETW-child pattern): pure decode/aggregate helpers FIRST (hermetic), then the
+   `--disk-worker` runas child (Kernel-Disk / Kernel-File, DISK_IO/FILE_IO), parent tail +
+   split Send/Receive net tooltips + unelevated fallback prompt. CAVEAT: the ETW live session
+   is NOT hermetically testable (needs elevation) — ship the pure model + worker with unit
+   tests on the decode/aggregate helpers, exactly how 4.1/4.1b shipped net with the R3 payload
+   caveat. Then 8.3 sensors, 8.4 multi-tray/mini-graphs, 8.5 trust/privacy/Autoruns-lite.
+   Close phase 8 with ONE full suite + single deploy + RAM <=80 MB + final report.
+
 1. **Phase 7 COMPLETE + deployed** (7.1 69e6863, 7.2 3d7d46b, 7.3 13add29, 7.4
    cfb4211, 7.5 26e9a5). FULL suite 416/0/15 green; single deploy done: pid **3988**,
    RAM 75.7 MB. Final phase report delivered to owner. Owner visual pass pending (new menu
