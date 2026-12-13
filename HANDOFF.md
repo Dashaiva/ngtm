@@ -97,9 +97,9 @@
   delivered to owner. Owner visual pass still open: 5.2 switcher / 5.3 confirm modal /
   6.x Details surfaces (Threads tab, Stacks buttons, symbol chip, new menu items).
 
-## Round 37 (2026-12-13) — search-bar reset-on-blur + clear X (owner ask), Phase 8 next
+## Round 37 (2026-12-13) — search-bar reset-on-blur + clear X (owner ask), Phase 8.1 flight recorder
 
-- **Search-bar UX LANDED (this round, uncommitted at time of writing):** owner: clicking away
+- **Search-bar UX LANDED (`c5eedb6`):** owner: clicking away
   resets the bar to the "Search processes." placeholder; a small clickable X trails the text
   and clears it; clicking away while empty also resets. `widgets::top_bar` gained a
   `clear: Option<impl IntoElement>` param (rendered inside the pill after the caret; only
@@ -113,10 +113,24 @@
   asserts some x empties the query. GOTCHA: the old hardcoded pill-scan range missed the X —
   the pill centers in whatever space is left after leading brand + wide trailing page actions,
   so an empirical full-width scan (closing side-effect dialogs) is the robust hit locator.
-- **Phase 8 next** (roadmap §7): 8.1 spike-attributing flight recorder → 8.2 per-file disk
-  paths → 8.3 sensor bridge → 8.4 multi-tray/mini-graphs → 8.5 trust/privacy/Autoruns-lite.
-  Per-chunk protocol unchanged (targeted tests → HANDOFF + memory + commit); close with ONE
-  full suite + single deploy + RAM ≤80 MB check + final report.
+- **Phase 8.1 SPIKE-ATTRIBUTING FLIGHT RECORDER LANDED (this round):** core `flight.rs` —
+  `NameInterner` (dedupe names → u32, `Arc<str>` table), `Contributor`/`BucketAttribution`
+  (Copy, 16 B/contributor), `top_cpu_contributors`/`top_disk_contributors` (top-3 from
+  ProcCounters deltas; net/GPU slots reserved), `FlightRecorder` bounded ring, frame-path
+  `SpikeAttribution`/`compute_attribution` (resolved Arc<str> names). Sampler: `num_cpus`
+  resolved once; `compute_attribution(pv, procs, wall_ns)` per tick (before `prev_frame` is
+  moved into delta) → `SampleFrame.attr`. UI: `PerfHist.attr` ring parallel to the CPU bucket
+  (pushed in apply_frame's `snap.valid` gate via `push_attr`); `hover_text` appends a "top:"
+  line for cpu-total + disk graphs. Tests: core flight 6 (interner dedupe, top-3 CPU/disk,
+  intern-to-display, evict, structural + scale 3,600-bucket <3 MB bound), ui 2 (spike tooltip
+  names an EXITED process at an earlier index; existing hover readout). GOTCHA: core is
+  zero-dep so the heap ceiling is a STRUCTURAL bound (`cap * size_of::<Bucket>()` — VecDeque is
+  a contiguous ring), not a live heap-walk. GOTCHA: `[SpikeContributor::default(); n]` needs
+  Copy — build the 3-array via `empty3()`. Next: 8.2 per-file disk paths.
+- **Phase 8 remaining** (roadmap §7): 8.2 per-file disk paths → 8.3 sensor bridge →
+  8.4 multi-tray/mini-graphs → 8.5 trust/privacy/Autoruns-lite. Per-chunk protocol unchanged
+  (targeted tests → HANDOFF + memory + commit); close with ONE full suite + single deploy +
+  RAM ≤80 MB check + final report.
 
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 

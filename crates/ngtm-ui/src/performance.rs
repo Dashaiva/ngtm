@@ -15,6 +15,7 @@
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, Bounds, IntoElement, PathBuilder, Pixels, ScrollHandle, Window,
 };
+use ngtm_core::flight::SpikeAttribution;
 use ngtm_platform::perf_data::{PerfData, PerfSnapshot};
 use std::collections::{HashMap, VecDeque};
 
@@ -61,6 +62,9 @@ pub struct PerfHist {
     /// Per GPU: dedicated/shared usage bytes (memory graph slots).
     pub gpu_ded: Vec<VecDeque<f64>>,
     pub gpu_shared: Vec<VecDeque<f64>>,
+    /// 8.1 spike attribution: top-3 contributors per bucket, parallel to the CPU bucket ring
+    /// (one entry per pushed frame). Powers the hover tooltip's "what caused this spike".
+    pub attr: VecDeque<SpikeAttribution>,
 }
 
 impl Default for PerfHist {
@@ -77,6 +81,7 @@ impl Default for PerfHist {
             gpu_engines: Vec::new(),
             gpu_ded: Vec::new(),
             gpu_shared: Vec::new(),
+            attr: VecDeque::new(),
         }
     }
 }
@@ -114,6 +119,7 @@ pub fn set_cap(h: &mut PerfHist, cap: usize) {
     for q in h.gpu_shared.iter_mut() {
         trim(q, cap);
     }
+    trim(&mut h.attr, cap);
 }
 
 fn push_cap<T: Copy>(v: &mut VecDeque<T>, x: T, cap: usize) {
@@ -176,6 +182,16 @@ impl PerfHist {
             push_cap(&mut self.gpu_ded[i], g.dedicated_bytes as f64, cap);
             push_cap(&mut self.gpu_shared[i], g.shared_bytes as f64, cap);
         }
+    }
+}
+
+/// Retain one attribution bucket parallel to the CPU ring (non-Copy: names are Arc<str>).
+impl PerfHist {
+    pub fn push_attr(&mut self, a: SpikeAttribution) {
+        if self.attr.len() >= self.cap {
+            self.attr.pop_front();
+        }
+        self.attr.push_back(a);
     }
 }
 

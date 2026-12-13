@@ -1480,6 +1480,8 @@ impl ProcessesView {
                 // the history graphs; the headline stats still show them.
                 if snap.valid {
                     self.perf_hist.push(&snap);
+                    // 8.1: keep the attribution ring aligned with the graph buckets.
+                    self.perf_hist.push_attr(frame.attr.clone());
                 }
                 self.perf_snap = Some(snap);
             }
@@ -4114,11 +4116,39 @@ impl ProcessesView {
         }
     }
 
+    /// 8.1: top-3 contributing processes at bucket `idx` for the hover tooltip. `disk`
+    /// selects the disk metric; otherwise CPU%. Returns a pre-formatted " · " line (None when
+    /// the bucket has no attribution yet).
+    fn spike_lines(&self, idx: usize, disk: bool) -> Option<String> {
+        let a = self.perf_hist.attr.get(idx)?;
+        let rows = if disk { &a.disk } else { &a.cpu };
+        let parts: Vec<String> = rows
+            .iter()
+            .filter(|c| !c.is_empty())
+            .map(|c| {
+                let unit = if disk { "MiB/s" } else { "%" };
+                let val = if disk { format!("{:.1}", c.value) } else { format!("{:.0}", c.value) };
+                format!("{} {}{}", c.name, val, unit)
+            })
+            .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("  ·  top: {}", parts.join(", ")))
+        }
+    }
+
     /// round 15: hover tooltip value for a graph key + sample index.
     fn hover_text(&self, key: &str, idx: usize) -> Option<String> {
         let h = &self.perf_hist;
         if key == "cpu-total" {
-            h.cpu.get(idx).map(|v| format!("{:.0}%", v))
+            h.cpu.get(idx).map(|v| {
+                let mut s = format!("{:.0}%", v);
+                if let Some(a) = self.spike_lines(idx, false) {
+                    s.push_str(&a);
+                }
+                s
+            })
         } else if let Some(i) = key.strip_prefix("core-").and_then(|s| s.parse::<usize>().ok()) {
             h.cpu_cores.get(i).and_then(|q| q.get(idx)).map(|v| format!("{:.0}%", v))
         } else if key == "mem" {
@@ -4131,11 +4161,15 @@ impl ProcessesView {
                 .get(i)
                 .and_then(|q| q.get(idx))
                 .map(|t| {
-                    format!(
+                    let mut s = format!(
                         "R {:.1} · W {:.1} MiB/s",
                         t[1] / (1024.0 * 1024.0),
                         t[2] / (1024.0 * 1024.0)
-                    )
+                    );
+                    if let Some(a) = self.spike_lines(idx, true) {
+                        s.push_str(&a);
+                    }
+                    s
                 })
         } else if let Some(i) = key.strip_prefix("net-").and_then(|s| s.parse::<usize>().ok()) {
             h.nets
@@ -8839,6 +8873,7 @@ mod test_harness {
             procs,
             sys: Default::default(),
             delta: None,
+            attr: Default::default(),
         }
     }
 }
@@ -10062,6 +10097,7 @@ mod disk_tests {
             procs: vec![root, member, bg_heavy, bg_light],
             sys: Default::default(),
             delta: None,
+            attr: Default::default(),
         };
         win.update(|v, _, cx| {
             v.apply_frame(frame2);
@@ -11648,6 +11684,42 @@ mod performance_tests {
         assert!(txt.is_some(), "hover tooltip text is None");
     }
 
+    /// 8.1 verify: the hover tooltip identifies what caused a past spike — including a process
+    /// that already exited (its name is retained in the attribution ring, not re-resolved).
+    #[test]
+    fn spike_attribution_tooltip_names_exited_process() {
+        use ngtm_core::flight::{SpikeAttribution, SpikeContributor};
+        use std::sync::Arc;
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| {
+            // Buckets 0..5; bucket 3 is a 95% spike caused by chrome.exe (pid 999 — long gone
+            // by hover time, so the name must come from the retained attribution).
+            for i in 0..6 {
+                v.perf_hist.cpu.push_back(if i == 3 { 95.0 } else { 10.0 });
+                let attr = if i == 3 {
+                    SpikeAttribution {
+                        cpu: [
+                            SpikeContributor { name: Arc::from("chrome.exe"), pid: 999, value: 80.0 },
+                            SpikeContributor::default(),
+                            SpikeContributor::default(),
+                        ],
+                        ..Default::default()
+                    }
+                } else {
+                    SpikeAttribution::default()
+                };
+                v.perf_hist.attr.push_back(attr);
+            }
+        });
+        // The spike bucket names the culprit + the metric value.
+        let spike = win.read(|v, _| v.hover_text("cpu-total", 3)).expect("spike tooltip");
+        assert!(spike.contains("chrome.exe"), "spike tooltip must name the culprit: {spike}");
+        assert!(spike.contains("95%"), "spike tooltip shows the metric value: {spike}");
+        // A quiet bucket carries no attribution line.
+        let quiet = win.read(|v, _| v.hover_text("cpu-total", 0)).expect("quiet tooltip");
+        assert!(!quiet.contains("top:"), "quiet bucket must not show attribution: {quiet}");
+    }
+
     #[test]
     fn performance_tab_samples_pdh_and_renders() {
         let (_app, mut win) = open_view();
@@ -13215,6 +13287,7 @@ mod group_gradient_tests {
                 disk_mbps: 25.0,
                 ..Default::default()
             }),
+            attr: Default::default(),
         }
     }
 

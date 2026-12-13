@@ -33,6 +33,9 @@ pub struct SampleFrame {
     pub sys: SystemCounters,
     /// The computed history point for this interval; `None` on the first frame.
     pub delta: Option<HistorySample>,
+    /// 8.1 spike attribution: top-3 contributing processes (CPU% + disk MiB/s, resolved
+    /// names) for this tick, powering the Performance hover tooltip. Empty on the first frame.
+    pub attr: ngtm_core::flight::SpikeAttribution,
 }
 
 /// Default tick rates and history capacity (matches Task Manager's ~1 s visible refresh).
@@ -137,6 +140,11 @@ fn run(
     // tick divides the delta by the true net interval (exact 2-tick average), a held tick
     // repeats the previous rate. CPU/mem/disk keep the full frame cadence.
     let mut net_parity = false;
+    // 8.1: CPU% normalization for attribution — resolved once (not a per-tick syscall).
+    let num_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
     let mut net_state: Option<(Instant, u64, u64, u64, u64, (f64, f64), (f64, f64))> =
         None; // at, rx, tx, prx, ptx, rate, phys_rate
     loop {
@@ -192,6 +200,15 @@ fn run(
                 .as_ref()
                 .map(|(pt, _, _)| at.duration_since(*pt).as_nanos() as u64)
                 .unwrap_or(0);
+            // 8.1 spike attribution: top-3 CPU/disk contributors for this tick (resolved
+            // names). First frame (no prev) carries the empty attribution. Computed before
+            // `prev_frame` is moved into the delta.
+            let attr = match &prev_frame {
+                Some((_, pv, _)) if wall_ns > 0 => {
+                    ngtm_core::flight::compute_attribution(pv, &procs, wall_ns, num_cpus)
+                }
+                _ => Default::default(),
+            };
             let delta = prev_frame.map(|(_pt, pv, sv)| {
                 let mut s = system_stats(&sv, &sys, wall_ns);
                 // Net rates come from the parity logic above (exact interval / hold) — the held
@@ -209,9 +226,9 @@ fn run(
                     disk_mbps: total_disk_mbps(&pv, &procs, wall_ns),
                 }
             });
-            (at, procs, sys, wall_ns, delta)
+            (at, procs, sys, wall_ns, delta, attr)
         }));
-        let (at, procs, sys, wall_ns, delta) = match tick {
+        let (at, procs, sys, wall_ns, delta, attr) = match tick {
             Ok(t) => t,
             Err(_) => continue, // skipped tick: prev untouched, last good frame stays on screen
         };
@@ -226,7 +243,7 @@ fn run(
 
         // Retain a copy for the next delta before the frame takes ownership.
         prev = Some((at, procs.clone(), sys.clone()));
-        let frame = SampleFrame { at, wall_ns, procs, sys, delta };
+        let frame = SampleFrame { at, wall_ns, procs, sys, delta, attr };
         if tx.send(frame).is_err() {
             break; // receiver gone — nobody is listening anymore.
         }
