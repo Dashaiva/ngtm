@@ -369,6 +369,11 @@ pub struct ProcessesView {
     pub(crate) selected_port: Option<String>,
     pub(crate) ports_scroll: ScrollHandle,
     ports_only_listening: bool,
+    /// 8.5c: Services-toolbar "Hide Microsoft" filter (filters rows by binary-path vendor).
+    hide_ms_services: bool,
+    /// 8.5c: cached cam/mic active-device counts (refreshed on page activation).
+    privacy_cam: usize,
+    privacy_mic: usize,
     ports_reload_ctr: u8,
     /// svchost display map (2.c3): pid → hosted-service display names (SCM order). Built
     /// once lazily on the first svchost frame; refreshed by `load_services`. None = not
@@ -979,6 +984,9 @@ pub(crate) enum MenuTarget {
         subkey: &'static str,
         disabled: bool,
         can_toggle: bool,
+        /// 8.5c: true for HKLM machine-wide Run entries — the toggle routes through the
+        /// elevated `--set-run hklm` child instead of a direct HKCU write.
+        machine_wide: bool,
         path: String,
     },
     /// User session row (owner round 29): Disconnect / Sign off via the WTS API.
@@ -1260,6 +1268,9 @@ impl ProcessesView {
             ports_sort: None,
             selected_port: None,
             ports_only_listening: false,
+            hide_ms_services: false,
+            privacy_cam: 0,
+            privacy_mic: 0,
             ports_reload_ctr: 0,
             svchost_map: None,
             details: None,
@@ -2099,7 +2110,40 @@ impl ProcessesView {
         if let Some(rows) = self.services.as_mut() {
             *rows = self.services_natural.clone();
             services_page::resort(rows, self.services_sort);
+            if self.hide_ms_services {
+                rows.retain(|r| !r.microsoft);
+            }
         }
+    }
+
+    /// 8.5c: the Services-toolbar "Hide Microsoft" pill (same affordance as the Ports
+    /// "Listening only" pill): filters rows whose binary path looks Microsoft.
+    fn hide_ms_btn(&self, theme: Theme, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let mut btn = div()
+            .id("btn-svc-hide-ms")
+            .w(px(130.0))
+            .h(px(tokens::heights::CTRL_MD))
+            .rounded(px(tokens::radii::R8))
+            .border_1()
+            .border_color(rgb(if self.hide_ms_services { theme.accent } else { theme.line_strong }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(tokens::type_scale::SECONDARY))
+            .text_color(rgb(if self.hide_ms_services { theme.accent } else { theme.text }))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child("Hide Microsoft");
+        if self.hide_ms_services {
+            btn = btn.bg(rgb(theme.accent_wash));
+        }
+        btn.on_mouse_down(MouseButton::Left, cx.listener(
+            |this, _, _, cx| {
+                this.hide_ms_services = !this.hide_ms_services;
+                this.resort_services();
+                cx.notify();
+            },
+        ))
     }
 
     pub(crate) fn resort_users(&mut self) {
@@ -2237,8 +2281,28 @@ impl ProcessesView {
     /// Load the Startup snapshot (2.6a), fresh on every page activation: the registry can
     /// change while the app runs, and the call is a handful of keys plus two folder
     /// listings. Icon-cache entries no row references are dropped on reload.
+    /// 8.5c: logon/boot scheduled tasks are appended as read-only rows (no approval
+    /// mechanism → the menu toggle greys out; task editing needs COM + elevation).
     fn load_startup(&mut self) {
-        let apps = list_startup_apps();
+        // 8.5c: refresh the privacy indicator alongside the startup snapshot (page
+        // activation; the registry read is cheap and page-gated, never per-tick).
+        let (cam, mic) = ngtm_platform::privacy_counts();
+        self.privacy_cam = cam;
+        self.privacy_mic = mic;
+        let mut apps = list_startup_apps();
+        apps.extend(
+            ngtm_platform::schtasks::list_logon_boot_tasks()
+                .into_iter()
+                .map(|t| ngtm_platform::startup::StartupApp {
+                    name: t.name.clone(),
+                    command: ngtm_platform::schtasks::trigger_label(&t.triggers).to_string(),
+                    location: ngtm_platform::startup::StartupLocation::ApprovedTask,
+                    enabled: Some(t.enabled),
+                    approved_subkey: "",
+                    value_name: String::new(),
+                    machine_wide: false,
+                }),
+        );
         let rows = startup_page::build_rows(&apps);
         self.startup_natural = rows.clone();
         self.startup = Some(rows);
@@ -2328,9 +2392,10 @@ impl ProcessesView {
                 value_name: row.value_name.clone(),
                 subkey: row.approved_subkey,
                 disabled: row.disabled,
-                // 8.5c: HKLM machine-wide Run entries need elevation to edit — grey out
-                // the toggle rather than offer a write that will fail with access denied.
-                can_toggle: !row.approved_subkey.is_empty() && !row.machine_wide,
+                // 8.5c: machine-wide (HKLM) entries toggle through the elevated child;
+                // RunOnce/task rows have no approval mechanism (greyed).
+                can_toggle: !row.approved_subkey.is_empty(),
+                machine_wide: row.machine_wide,
                 path,
             },
             x,
@@ -2338,11 +2403,18 @@ impl ProcessesView {
         });
     }
 
-    /// Startup Enable/Disable: write the HKCU StartupApproved blob, then re-snapshot.
-    fn startup_toggle(&mut self, value_name: &str, subkey: &'static str, disabled: bool, cx: &mut gpui::Context<Self>) {
+    /// Startup Enable/Disable: write the StartupApproved blob (HKCU for user entries;
+    /// machine-wide entries go through the elevated `--set-run hklm` child, 8.5c), then
+    /// re-snapshot.
+    fn startup_toggle(&mut self, value_name: &str, subkey: &'static str, disabled: bool, machine_wide: bool, cx: &mut gpui::Context<Self>) {
         // The menu item label was Enable when disabled, Disable when enabled.
         let enable = disabled;
-        match ngtm_platform::startup::set_startup_enabled(subkey, value_name, enable) {
+        let result = if machine_wide {
+            self.startup_toggle_elevated(value_name, subkey, enable)
+        } else {
+            ngtm_platform::startup::set_startup_enabled("hkcu", subkey, value_name, enable)
+        };
+        match result {
             Ok(()) => {
                 self.status_msg = Some(if enable {
                     format!("'{value_name}' enabled")
@@ -2354,6 +2426,20 @@ impl ProcessesView {
             Err(e) => self.status_msg = Some(format!("startup: {e}")),
         }
         cx.notify();
+    }
+
+    /// 8.5c: machine-wide (HKLM) startup toggle through the elevated headless child —
+    /// same on-demand UAC pattern as the service actions (2.c4): the child runs
+    /// `--set-run hklm <subkey> <name> <on|off>` and exits; the exit code is the outcome.
+    fn startup_toggle_elevated(&mut self, value_name: &str, subkey: &str, enable: bool) -> Result<(), String> {
+        let exe = std::env::current_exe()
+            .map_err(|_| "Elevation unavailable: the app path cannot be resolved.".to_string())?;
+        let state = if enable { "on" } else { "off" };
+        let command = format!(
+            "\"{}\" --set-run hklm \"{subkey}\" \"{value_name}\" {state}",
+            exe.display()
+        );
+        ngtm_platform::run_elevated_wait(&command, std::time::Duration::from_secs(20))
     }
 
     /// Reveal a startup exe in Explorer ("Open file location", TM parity).
@@ -5286,14 +5372,16 @@ impl ProcessesView {
                 subkey,
                 disabled,
                 can_toggle,
+                machine_wide,
                 path,
             } => {
                 // Owner round 29: Enable/Disable (greyed for RunOnce - no approval
-                // mechanism exists) + Open file location.
+                // mechanism exists) + Open file location. 8.5c: machine-wide rows route
+                // the toggle through the elevated `--set-run hklm` child.
                 let toggle_lbl = if *disabled { "Enable" } else { "Disable" };
-                let toggle_target = (value_name.clone(), *subkey, *disabled);
+                let toggle_target = (value_name.clone(), *subkey, *disabled, *machine_wide);
                 let toggle_l = cx.listener(move |this, _, _, cx| {
-                    this.startup_toggle(&toggle_target.0, toggle_target.1, toggle_target.2, cx);
+                    this.startup_toggle(&toggle_target.0, toggle_target.1, toggle_target.2, toggle_target.3, cx);
                 });
                 panel = panel.child(if *can_toggle {
                     self.menu_item(toggle_lbl, false, toggle_l, cx).into_any_element()
@@ -8213,7 +8301,15 @@ impl Render for ProcessesView {
         };
         let right = match &self.status_msg {
             Some(msg) => msg.clone(),
-            None => format!("tick {} ms · selected: {sel_name}", self.tick_ms),
+            None => {
+                let mut s = format!("tick {} ms · selected: {sel_name}", self.tick_ms);
+                // 8.5c: privacy indicator — appended only when a device is actively in use
+                // (the store read is page-activation-cached; quiet when nothing is active).
+                if self.privacy_cam > 0 || self.privacy_mic > 0 {
+                    s.push_str(&format!(" · Cam {} · Mic {}", self.privacy_cam, self.privacy_mic));
+                }
+                s
+            }
         };
 
         // --- persistent toolbar (design-language.md §1.2): primary page actions live in the
@@ -8420,6 +8516,7 @@ impl Render for ProcessesView {
                 .child(start_btn)
                 .child(stop_btn)
                 .child(restart_btn)
+                .child(self.hide_ms_btn(theme, cx))
         } else if self.active_page == "Ports" {
             // 6.1: the "Listening only" pill — accent-tinted when active (same affordance
             // as the Freeze toggle), hides non-LISTEN TCP rows (UDP always counts).
@@ -12602,6 +12699,7 @@ mod services_page_tests {
                 startable: false,
                 restartable: true,
                 disabled: false,
+                microsoft: false,
             }]);
             cx.notify();
         });
@@ -13078,6 +13176,7 @@ mod svchost_tests {
             start_type: ServiceStartType::Automatic,
             service_type: ServiceType::Win32ShareProcess,
             process_id: pid,
+            image_path: None,
         }
     }
 
@@ -13241,6 +13340,7 @@ mod tab_column_tests {
                 startable: false,
                 restartable: true,
                 disabled: false,
+                microsoft: false,
             },
             services_page::ServiceRow {
                 name: "SpSS".to_string(),
@@ -13252,6 +13352,7 @@ mod tab_column_tests {
                 startable: true,
                 restartable: false,
                 disabled: false,
+                microsoft: false,
             },
         ]
     }

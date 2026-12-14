@@ -92,6 +92,20 @@ pub struct ServiceInfo {
     pub service_type: ServiceType,
     /// PID of the service host process; 0 when the service is not running or is a driver.
     pub process_id: u32,
+    /// 8.5c: binary path from the service config (`lpBinaryPathName`), first token only
+    /// (args stripped); `None` when the config could not be read. Drives the
+    /// "Hide Microsoft" filter.
+    pub image_path: Option<String>,
+}
+
+/// 8.5c: pure vendor heuristic — a service whose binary lives under the Windows directory
+/// is treated as Microsoft (TM/Autoruns use publisher verification; a path check is the
+/// zero-dependency approximation, and misclassifying a third-party service that happens
+/// to sit in `C:\Windows` only hides it from the filtered view).
+pub fn is_microsoft_path(path: Option<&str>) -> bool {
+    let Some(p) = path else { return false };
+    let lower = p.to_lowercase();
+    lower.starts_with(r"c:\windows\") || lower.starts_with(r"\systemroot\")
 }
 
 fn map_state(raw: u32) -> ServiceState {
@@ -185,19 +199,20 @@ fn win32_message(op: &str, code: u32) -> String {
     format!("{op} failed: Win32 error {code}: {detail}")
 }
 
-/// Start type via `QueryServiceConfigW`; [`ServiceStartType::Unknown`] when the config
-/// cannot be read (protected service, access denied). Needs no elevation beyond the SCM
-/// connect we already hold.
+/// Start type + binary path via `QueryServiceConfigW`; start type degrades to
+/// [`ServiceStartType::Unknown`] and the path to `None` when the config cannot be read
+/// (protected service, access denied). Needs no elevation beyond the SCM connect we
+/// already hold.
 ///
 /// # Safety
 /// `scm` must be a valid service-control-manager handle.
-unsafe fn query_start_type(scm: SC_HANDLE, name: &str) -> ServiceStartType {
+unsafe fn query_start_type(scm: SC_HANDLE, name: &str) -> (ServiceStartType, Option<String>) {
     let name_wide = to_wide(name);
     // SAFETY: `scm` is a valid SCM handle (checked by caller); `name_wide` is a NUL-terminated
     // wide string that outlives the call.
     let svc = OpenServiceW(scm, name_wide.as_ptr(), SERVICE_QUERY_CONFIG);
     if svc.is_null() {
-        return ServiceStartType::Unknown;
+        return (ServiceStartType::Unknown, None);
     }
     let mut cfg: QUERY_SERVICE_CONFIGW = mem::zeroed();
     let mut needed: u32 = 0;
@@ -212,9 +227,24 @@ unsafe fn query_start_type(scm: SC_HANDLE, name: &str) -> ServiceStartType {
     // SAFETY: `svc` was opened by us and is valid.
     CloseServiceHandle(svc);
     if ok == 0 {
-        return ServiceStartType::Unknown;
+        return (ServiceStartType::Unknown, None);
     }
-    map_start_type(cfg.dwStartType)
+    // 8.5c: first token of the binary path (service binaries may carry args after the
+    // path, quoted or not). `lpBinaryPathName` is null-or-wide per the API contract.
+    let image_path = if cfg.lpBinaryPathName.is_null() {
+        None
+    } else {
+        let full = from_wide(cfg.lpBinaryPathName);
+        let first = full
+            .trim()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_string();
+        if first.is_empty() { None } else { Some(first) }
+    };
+    (map_start_type(cfg.dwStartType), image_path)
 }
 
 /// Every service visible to the current user — active and inactive, win32 services and
@@ -296,7 +326,7 @@ pub fn list_services() -> Vec<ServiceInfo> {
                 // SAFETY: name/display pointers are null or point into `buf`.
                 let name = from_wide(rec.lpServiceName);
                 let display_name = from_wide(rec.lpDisplayName);
-                let start_type = query_start_type(scm, &name);
+                let (start_type, image_path) = query_start_type(scm, &name);
                 out.push(ServiceInfo {
                     name,
                     display_name,
@@ -304,6 +334,7 @@ pub fn list_services() -> Vec<ServiceInfo> {
                     start_type,
                     service_type: map_service_type(stype_raw),
                     process_id: pid,
+                    image_path,
                 });
             }
 
@@ -547,6 +578,15 @@ mod tests {
         // Note: no pid assertion here on purpose — Running kernel drivers legitimately
         // report dwProcessId == 0 (no user-mode host), and SCM edge-state semantics are
         // not worth betting test stability on.
+    }
+
+    #[test]
+    fn microsoft_path_heuristic() {
+        assert!(is_microsoft_path(Some(r"C:\Windows\System32\services.exe")));
+        assert!(is_microsoft_path(Some(r"c:\windows\system32\anything.exe")));
+        assert!(!is_microsoft_path(Some(r"C:\Program Files\App\app.exe")));
+        assert!(!is_microsoft_path(Some(r"C:\WindowsApps\Something\app.exe")), "WindowsApps is not the Windows dir");
+        assert!(!is_microsoft_path(None), "unknown path is not Microsoft");
     }
 
     #[test]

@@ -59,6 +59,9 @@ pub struct ServiceRow {
     pub restartable: bool,
     /// Start type Disabled: the row's startup-type cell renders dimmed.
     pub disabled: bool,
+    /// 8.5c: true when the binary path looks Microsoft (drives the "Hide Microsoft"
+    /// filter; unknown path = not Microsoft = kept).
+    pub microsoft: bool,
 }
 
 /// State → label + gating, in one place (pure, unit-tested).
@@ -110,6 +113,7 @@ pub fn build_rows(services: &[ServiceInfo]) -> Vec<ServiceRow> {
                 startable,
                 restartable,
                 disabled: s.start_type == ServiceStartType::Disabled,
+                microsoft: ngtm_platform::services::is_microsoft_path(s.image_path.as_deref()),
             }
         })
         .collect()
@@ -464,6 +468,7 @@ mod tests {
             start_type,
             service_type: ngtm_platform::services::ServiceType::Win32ShareProcess,
             process_id: pid,
+            image_path: None,
         }
     }
 

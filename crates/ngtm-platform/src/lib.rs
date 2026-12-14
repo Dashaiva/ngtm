@@ -114,6 +114,12 @@ pub use process_security::{integrity_label, security_of_pid, ProcessSecurity};
 pub mod signature;
 pub use signature::{file_key_of, verify_cached, verify_signature, SigCache, SigCacheKey, SigVerdict};
 
+pub mod schtasks;
+pub use schtasks::{list_logon_boot_tasks, trigger_label, ScheduledTask};
+
+pub mod privacy;
+pub use privacy::privacy_counts;
+
 #[cfg(windows)]
 pub mod perf_data;
 #[cfg(windows)]

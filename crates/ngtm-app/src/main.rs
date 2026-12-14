@@ -44,6 +44,7 @@ fn main() {
         "--inspect" => inspect_cli(&args, json),
         "--ui" => ui(),
         "--svc" => svc_cli(&args),
+        "--set-run" => set_run_cli(&args),
         "--close-handle" => close_handle_cli(&args),
         "--net-worker" => net_worker_cli(&args),
         "--disk-worker" => disk_worker_cli(&args),
@@ -258,6 +259,40 @@ fn svc_cli(args: &[String]) {
     std::process::exit(code);
 }
 
+/// 8.5c: headless machine-wide startup toggle — `ngtm --set-run <hkcu|hklm> <subkey>
+/// <value-name> <on|off>`. The elevated child that writes the StartupApproved blob and
+/// exits (0 success, 1 failure, 2 usage). Same contract as `svc_cli`: never a window,
+/// never the single-instance mutex.
+fn set_run_cli(args: &[String]) {
+    let (code, msg) = set_run_action(args);
+    if let Some(m) = msg {
+        eprintln!("{m}");
+    }
+    std::process::exit(code);
+}
+
+/// The pure half of [`set_run_cli`]: parse + run, returning `(exit_code, stderr_message)`.
+fn set_run_action(args: &[String]) -> (i32, Option<String>) {
+    let (hive, subkey, name, state) = match (args.get(2), args.get(3), args.get(4), args.get(5)) {
+        (Some(h), Some(s), Some(n), Some(st)) => (h.as_str(), s.as_str(), n.as_str(), st.as_str()),
+        _ => {
+            return (
+                2,
+                Some("usage: ngtm --set-run <hkcu|hklm> <subkey> <value-name> <on|off>".to_string()),
+            )
+        }
+    };
+    let enable = match state {
+        "on" => true,
+        "off" => false,
+        _ => return (2, Some(format!("unknown state: {state}"))),
+    };
+    match ngtm_platform::startup::set_startup_enabled(hive, subkey, name, enable) {
+        Ok(()) => (0, None),
+        Err(e) => (1, Some(e)),
+    }
+}
+
 /// The pure half of [`svc_cli`]: parse + run, returning `(exit_code, stderr_message)`.
 /// Split from the exit wrapper so the parsing and the SCM degradation are unit-testable
 /// without killing the test process.
@@ -356,6 +391,35 @@ mod tests {
         ]);
         assert_eq!(code, 1);
         assert!(msg.unwrap().contains("1060"));
+    }
+
+    #[test]
+    fn set_run_cli_usage_and_hive_errors() {
+        // Missing args -> usage (2).
+        let (code, msg) = set_run_action(&["ngtm".to_string(), "--set-run".to_string()]);
+        assert_eq!(code, 2);
+        assert!(msg.unwrap().contains("usage"));
+        // Bad state -> usage (2).
+        let (code, _) = set_run_action(&[
+            "ngtm".to_string(),
+            "--set-run".to_string(),
+            "hkcu".to_string(),
+            "Run".to_string(),
+            "X".to_string(),
+            "maybe".to_string(),
+        ]);
+        assert_eq!(code, 2);
+        // Unknown hive -> platform error (1), no write attempted.
+        let (code, msg) = set_run_action(&[
+            "ngtm".to_string(),
+            "--set-run".to_string(),
+            "bogus".to_string(),
+            "Run".to_string(),
+            "X".to_string(),
+            "on".to_string(),
+        ]);
+        assert_eq!(code, 1);
+        assert!(msg.unwrap().contains("unknown hive"));
     }
 }
 

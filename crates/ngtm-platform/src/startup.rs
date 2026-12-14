@@ -442,17 +442,28 @@ fn approval_blob(enable: bool) -> [u8; 12] {
     b
 }
 
-/// Enable/disable a startup entry by writing the HKCU `StartupApproved` blob.
-/// The user hive takes precedence over the machine hive, so HKLM-defined entries
-/// toggle without elevation too. RunOnce has no approval mechanism (the UI gates
-/// on `approved_subkey`).
-pub fn set_startup_enabled(subkey: &str, value_name: &str, enable: bool) -> Result<(), String> {
+/// Enable/disable a startup entry by writing the `StartupApproved` blob into the given
+/// hive. The user hive takes precedence over the machine hive, so HKCU writes toggle
+/// HKLM-defined entries without elevation; a direct HKLM write needs the elevated child
+/// (8.5c `--set-run hklm`). RunOnce has no approval mechanism (the UI gates on
+/// `approved_subkey`).
+pub fn set_startup_enabled(
+    hive: &str,
+    subkey: &str,
+    value_name: &str,
+    enable: bool,
+) -> Result<(), String> {
     if subkey.is_empty() {
         return Err("RunOnce entries have no approval mechanism".to_string());
     }
     if value_name.is_empty() {
         return Err("no approval value name".to_string());
     }
+    let root = match hive {
+        "hkcu" | "HKCU" => HKEY_CURRENT_USER,
+        "hklm" | "HKLM" => HKEY_LOCAL_MACHINE,
+        other => return Err(format!("unknown hive: {other}")),
+    };
     let sub: Vec<u16> = format!("{APPROVED_BASE}\\{subkey}")
         .encode_utf16()
         .chain(Some(0))
@@ -461,7 +472,7 @@ pub fn set_startup_enabled(subkey: &str, value_name: &str, enable: bool) -> Resu
     // SAFETY: documented registry API; the key is opened/created here and closed below.
     let rc = unsafe {
         RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             sub.as_ptr(),
             0,
             ptr::null(),
@@ -473,7 +484,7 @@ pub fn set_startup_enabled(subkey: &str, value_name: &str, enable: bool) -> Resu
         )
     };
     if rc != 0 || hkey.is_null() {
-        return Err(format!("could not open StartupApproved\\{subkey} ({rc})"));
+        return Err(format!("could not open StartupApproved\\{subkey} in {hive} ({rc})"));
     }
     let blob = approval_blob(enable);
     let name: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
@@ -536,7 +547,8 @@ mod tests {
         assert_eq!(exe_from_command("C:\\Tools\\tool.exe /q").as_deref(), Some("C:\\Tools\\tool.exe"));
         assert_eq!(exe_from_command("  "), None);
         // RunOnce has no approval mechanism: the empty subkey is the gate.
-        assert!(set_startup_enabled("", "x", true).is_err());
+        assert!(set_startup_enabled("hkcu", "", "x", true).is_err());
+        assert!(set_startup_enabled("bogus", "Run", "x", true).is_err(), "unknown hive rejected");
     }
 
     /// Independent minimal reader with the canonical key paths hardcoded, so a typo in the
