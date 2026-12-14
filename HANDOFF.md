@@ -1892,3 +1892,17 @@ y as numeric-column labels. 171 green, pid 14016.
 - Suites green: core 64+1ign, platform 150+18ign, ui 259+1ign, scroll_probe 3, app 8. Deployed: release exe relaunched.
 - GOTCHA: bench JSON records HEAD at run time - commit code BEFORE benching or the label is stale (first r51 run
   labeled 1829f9b from an uncommitted tree; re-run after committing b4cab43).
+
+## Round 52 landed (1822ded) - NT IO decode + Performance-tab off-threading
+- IO_HANDLES cache REMOVED: IO counters decoded from the NT record (0xD0..0xF8; empirically
+  verified - nt_io_offset_discovery dump + live bracket test + IO-agreement gate in
+  nt_records_pass, R3 fallback intact). Protected procs now show real IO. Handles 792 -> 705.
+- PerfData (PDH+WMI statics) moved to ngtm-perf worker on first tab visit; UI drains a
+  latest-wins mailbox (PerfReply = snapshot + PerfStatics clone). PdhCloseQuery off-thread.
+- PerfHist interning: rejected as pennies (docs/telemetry-perf-review.md S1 section updated).
+- Bench round52 @ 1822ded (benchmarks/20261214_075050_round52_1822ded.json, docs section):
+  tick p50 0.765ms p99 0.817ms (-24%/-33% vs baseline); handles 705 (-87); WS 74.3;
+  cold 408 (noise); commit 141.5; GPU 45.1; t70 -0.10; search delta -0.08.
+- Suites: core 64+1ign, platform 149+19ign, ui 259+1ign+scroll 3, app 8. Test gotcha:
+  perf tests now pump frames until the worker mailbox delivers (async handoff).
+- Deployed: release exe relaunched (standard user).

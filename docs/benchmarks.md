@@ -136,6 +136,50 @@ items (141 MiB private commit, ~45 MiB GPU, ~355 ms boot) are GPUI/wgpu/dxgi-sta
 are the Round 52 decision surface (Performance-tab off-threading, NT IO offsets / `IO_HANDLES`
 removal, `PerfHist` interning).
 
+## Round 52 vs baseline (2026-12-14, NT IO decode + Performance-tab off-threading)
+
+Harness: `scripts/bench_vs_tm.ps1 -Label round52 -SkipInteractive` · raw data:
+`benchmarks/20261214_075050_round52_1822ded.json` · baseline: `8ff10ce`. Same environment
+(Ryzen 7800X3D 8C/16T, 31.6 GB, RTX 5080, Win11 26100, 191 live procs, standard-user,
+60 s soaks).
+
+### Changes in this round
+
+- **NT record IO decode:** IO counters now come from the `SystemProcessInformation` record
+  (0xD0..0xF8, empirically verified against `GetProcessIoCounters` — `nt_io_offset_discovery`
+  + live bracket test + IO-agreement gate in the layout self-check). The cross-tick
+  `IO_HANDLES` cache is REMOVED: zero `OpenProcess` per tick; protected/SYSTEM processes
+  gain real IO values (previously zeroed).
+- **Performance-tab off-threading:** `PerfData` (PDH query + WMI statics) now lives on the
+  `ngtm-perf` worker (spawned on first tab visit); the UI drains a latest-wins mailbox per
+  frame carrying snapshot + `PerfStatics`. First visit no longer blocks the UI thread;
+  `PdhCloseQuery` runs off-thread on worker exit.
+- **PerfHist interning: rejected** (repo's own anatomy rates it pennies — ~60-80 small
+  Strings/s while the tab is open; docs/telemetry-perf-review.md updated).
+
+### Side-by-side vs baseline (Processes tab idle soak, p50)
+
+| Metric | Baseline `8ff10ce` | Round 51 | Round 52 `1822ded` | Status |
+|---|---|---|---|---|
+| Cold launch median | 409 ms | 410 ms | **408 ms** (448/407/407/409/408) | ≈ unchanged (GPUI/loader-bound) |
+| Working set p50 | 73.54 MiB | 74.45 | 74.29 MiB | ✅ ≤ 80 MB |
+| Private WS p50 | 24.34 MiB | 25.38 | 25.22 MiB | ≈ unchanged |
+| Private commit p50 | 141.09 MiB | 140.93 | 141.47 MiB | ≈ unchanged (GPUI reservations) |
+| Handles p50/max | 795 / 800 | 792 / 794 | **705 / 708** | **−87**: IO handle cache gone (one cached handle per openable pid) |
+| Threads p50 | 72 | 69 | 69 (max 70) | ✅ |
+| GPU mem | 45.09 MiB | 44.73 | 45.09 MiB | ≈ unchanged (GPUI surfaces) |
+| Idle CPU % | 0 / 0 | 0 / 0 | 0 / 0 | ✅ |
+| Tick p50 / p99 | 1.00 / 1.23 ms | 0.998 / 1.11 | **0.765 / 0.817 ms** | **−24% / −33%** vs baseline (no per-tick IO syscalls) |
+| Tray idle WS p50 | 74.84 MiB | 75.05 | 73.68 MiB | ✅ |
+| Post-prewarm t=70 WS | +0.35 MiB | −0.18 | 74.19 MiB (−0.10) | ✅ no plateau |
+| Search-stress private delta | −9.18 MiB | −2.46 | −0.08 MiB | ✅ no churn |
+
+### Verdict
+
+The IO path is now record-decoded: −87 idle handles, −24% tick p50, real IO for protected
+processes, and the Performance tab no longer touches PDH/WMI on the UI thread. Remaining
+heavy items (cold ~408 ms, 141 MiB commit, ~45 MiB GPU) stay GPUI/wgpu/dxgi-bound.
+
 ## Baselines (measured on owner's machine, 2026-12-10 screenshot)
 
 | App | RAM | CPU | Notes |
