@@ -459,6 +459,39 @@ pub fn spark_points(values: &[f64], w: f32, h: f32, y_max: Option<f64>) -> Vec<(
         .collect()
 }
 
+/// Round 53 item 3 (owner edge check): decimate `values` with a fixed stride walk,
+/// always keeping the newest sample (the last element is retained even when it does
+/// not land on the stride grid). `stride <= 1` copies the input unchanged.
+fn decimate_with_stride(values: &[f64], stride: usize) -> Vec<f64> {
+    if stride <= 1 {
+        return values.to_vec();
+    }
+    let mut v: Vec<f64> = values.iter().step_by(stride).copied().collect();
+    let last = values.len() - 1;
+    if last % stride != 0 {
+        v.push(values[last]);
+    }
+    v
+}
+
+/// Round 53 item 3 (owner edge check): map a full-ring hover index `hi` to its point
+/// index in the decimated `pts` array (`n` = ring length, `pts_len` = decimated count).
+/// The newest bucket maps to the last point (decimation always keeps it); everything
+/// else walks the stride grid; the result is always clamped inside `pts`.
+fn hover_dot_idx(hi: usize, n: usize, stride: usize, pts_len: usize) -> usize {
+    if pts_len == 0 {
+        return 0;
+    }
+    if stride <= 1 {
+        return hi.min(pts_len - 1);
+    }
+    if hi + 1 == n {
+        pts_len - 1
+    } else {
+        (hi / stride).min(pts_len - 1)
+    }
+}
+
 /// MiB/GiB/TiB formatting for the stat block.
 pub fn fmt_bytes(bytes: u64) -> String {
     let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -571,12 +604,7 @@ fn sparkline(
             let stride = if n > max_pts { n.div_ceil(max_pts) } else { 1 };
             for (si, s) in series.iter().enumerate() {
                 let vals: std::borrow::Cow<[f64]> = if stride > 1 {
-                    let mut v: Vec<f64> = s.values.iter().step_by(stride).copied().collect();
-                    let last = s.values.len() - 1;
-                    if last % stride != 0 {
-                        v.push(s.values[last]); // always keep the newest sample
-                    }
-                    v.into()
+                    decimate_with_stride(&s.values, stride).into()
                 } else {
                     std::borrow::Cow::Borrowed(&s.values)
                 };
@@ -618,7 +646,7 @@ fn sparkline(
                 // pass); the ring index maps through the same stride.
                 if si == 0 {
                     if let Some(hi) = hover_idx {
-                        let di = (hi / stride).min(pts.len().saturating_sub(1));
+                        let di = hover_dot_idx(hi, n, stride, pts.len());
                         if let Some(p) = pts.get(di) {
                             let r = 3.0;
                             let mut b = PathBuilder::fill();
@@ -1637,6 +1665,29 @@ mod tests {
         let pts = spark_points(&[6.0; 20], 72.0, 30.0, Some(100.0));
         // round 14: fixed axis insets 1px — 6% of 100 on h=30 lands at 27.0.
         assert!(pts.iter().all(|p| p.1 > 20.0), "fixed-axis low series stays at bottom");
+    }
+
+    #[test]
+    fn spark_decimation_walks_stride_and_keeps_newest() {
+        // Owner edge check (round 53): the stride walk keeps the newest sample even
+        // when it does not land on the grid, and stride 1 copies unchanged.
+        let v: Vec<f64> = (0..10).map(|i| i as f64).collect();
+        assert_eq!(decimate_with_stride(&v, 3), vec![0.0, 3.0, 6.0, 9.0]);
+        let v2: Vec<f64> = (0..11).map(|i| i as f64).collect();
+        assert_eq!(decimate_with_stride(&v2, 3), vec![0.0, 3.0, 6.0, 9.0, 10.0]);
+        assert_eq!(decimate_with_stride(&v, 1), v);
+    }
+
+    #[test]
+    fn hover_dot_index_maps_through_stride() {
+        // Owner edge check (round 53): n=11, stride=3 -> decimated [0,3,6,9,10] (5 pts).
+        // The hover dot must scale by the stride (never index the raw ring into pts)
+        // and the newest bucket must map to pts.last().
+        assert_eq!(hover_dot_idx(0, 11, 3, 5), 0);
+        assert_eq!(hover_dot_idx(9, 11, 3, 5), 3); // ring 9 -> decimated 9
+        assert_eq!(hover_dot_idx(10, 11, 3, 5), 4); // newest bucket -> pts.last()
+        assert_eq!(hover_dot_idx(5, 11, 1, 11), 5); // stride-1 passthrough
+        assert_eq!(hover_dot_idx(99, 11, 3, 5), 4); // defensive clamp
     }
 
     #[test]

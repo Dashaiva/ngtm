@@ -12967,10 +12967,11 @@ mod performance_tests {
             v.perf_sel = performance::PerfSel::Disk(0);
             cx.notify();
         });
-        // Extras arrive asynchronously (WMI chain ~60 s, longer under suite load) —
-        // poll until merged (round 53: budget widened after a load-induced flake).
+        // Extras arrive asynchronously (WMI chain ~60 s idle, up to ~3x under suite
+        // load) — poll until merged (round 53: budget widened twice after load flakes;
+        // passes isolated at ~67 s every time).
         let mut d0 = None;
-        for _ in 0..90 {
+        for _ in 0..150 {
             win.update(|v, _, cx| {
                 v.apply_frame(synthetic_frame(vec![sproc(999_105, 4, "perf-drive.exe", false)]));
                 cx.notify();
@@ -13198,6 +13199,39 @@ mod performance_tests {
         // A quiet bucket carries no attribution line.
         let quiet = win.read(|v, _| v.hover_text("cpu-total", 0)).expect("quiet tooltip");
         assert!(!quiet.contains("top:"), "quiet bucket must not show attribution: {quiet}");
+    }
+
+    /// Round 53 owner edge check: once the attr ring hits its 3,600 cap while the CPU
+    /// ring keeps the full window, bucket indices map through the retention offset;
+    /// buckets older than the retained window return None (checked_sub — no underflow,
+    /// no aliasing onto slot 0).
+    #[test]
+    fn spike_lines_offset_maps_over_capped_attr_ring() {
+        use ngtm_core::flight::{SpikeAttribution, SpikeContributor};
+        use std::sync::Arc;
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| {
+            // 4,000 cpu buckets vs the 3,600-capped attr ring -> offset 400.
+            for _ in 0..4000 {
+                v.perf_hist.cpu.push_back(10.0);
+            }
+            for _ in 0..3600 {
+                v.perf_hist.attr.push_back(SpikeAttribution {
+                    cpu: [
+                        SpikeContributor { name: Arc::from("chrome.exe"), pid: 999, value: 80.0 },
+                        SpikeContributor::default(),
+                        SpikeContributor::default(),
+                    ],
+                    ..Default::default()
+                });
+            }
+        });
+        let newest = win.read(|v, _| v.spike_lines(3999, false));
+        assert!(newest.is_some(), "newest bucket maps into the retained attr ring");
+        let edge = win.read(|v, _| v.spike_lines(400, false));
+        assert!(edge.is_some(), "first retained bucket (idx == offset) maps to attr[0]");
+        let stale = win.read(|v, _| v.spike_lines(399, false));
+        assert!(stale.is_none(), "pre-retention bucket must return None, not slot 0");
     }
 
     #[test]
