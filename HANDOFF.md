@@ -274,6 +274,27 @@ temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metr
   `5cda5d6` · 8.5c `83fb14f`. Deferred (logged, not blocking): Scheduled Tasks section,
   non-MS services filter, cam/mic privacy badge, elevated-helper toggles.
 
+## Round 44 (2026-12-14) — 8.5c tail + release hardening (owner: "1 then 2")
+
+- **8.5c tail LANDED (`d2606d3`):** platform `schtasks.rs` (read-only logon/boot task
+  visibility via the `C:\Windows\System32\Tasks` XML tree — pure `parse_task_xml` +
+  depth-capped walk, Microsoft subtree skipped; rows ride the Startup table through
+  `StartupLocation::ApprovedTask`, no toggle); `services.rs` gains `image_path`
+  (QueryServiceConfigW first token) + pure `is_microsoft_path`; UI Services toolbar
+  "Hide Microsoft" pill (Ports-pill affordance, filters via `resort_services`); platform
+  `privacy.rs` (ConsentStore webcam/microphone `NonPackageDevices` `LastUsedTimeStop==0`
+  counts → status-bar "Cam n · Mic n" when active, page-activation cached); `set_startup_enabled`
+  gains a hive param (hkcu/hklm) + `--set-run <hive> <subkey> <name> <on|off>` headless CLI
+  (svc_cli contract) + elevated menu routing for machine-wide rows (2.c4 pattern).
+  Tests: schtasks 4+live, services heuristic, startup hive errors, set_run CLI 2, privacy
+  hermetic; full suites green (core 61, platform 164, ui 251, app 7).
+- **Release hardening LANDED (this round):** exe VERSIONINFO 1.0.0.0 (verified via
+  VersionInfo); README rewritten (features/CLI/run); `--bench 200` re-baselined:
+  **p50 1.00 ms / p99 1.36 ms** (target ≤3 ms; Phase 3b baseline p50 ~1.19 ms — no
+  regression). Deployed pid alive 2+ min @ 76–77 MB.
+- **Remaining follow-ups (none blocking):** per-process cam/mic badge (store maps devices,
+  not processes), Task Scheduler enable/disable (COM + elevation), installer/packaging.
+
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
 - **7.1 suspend/resume LANDED (69e6863):** platform `suspend.rs` — dynamic ntdll

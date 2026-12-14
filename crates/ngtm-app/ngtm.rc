@@ -1,4 +1,35 @@
 // Owner 2026-12-13: desktop + tray icons. Tray id must match shell.rs's
 // TRAY_ICON_RES_ID; the desktop icon is what Explorer picks up for the exe.
+// Owner 2026-12-14: version info for the release pass (FILEVERSION/PRODUCTVERSION must
+// stay in lockstep; strings are free-form).
 101 ICON "assets/ngtm_desktop.ico"
 102 ICON "assets/ngtm_tray.ico"
+
+1 VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "NGTM"
+            VALUE "FileDescription", "NGTM - Next Gen Task Manager"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "ngtm"
+            VALUE "LegalCopyright", "MIT License"
+            VALUE "OriginalFilename", "ngtm.exe"
+            VALUE "ProductName", "NGTM"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
