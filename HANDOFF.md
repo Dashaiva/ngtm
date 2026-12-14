@@ -1865,3 +1865,13 @@ Processes tab polish complete pending owner sign-off.
 per owner); label-only headers (Name/PID) get BODY-size spacer row so labels sit at same
 y as numeric-column labels. 171 green, pid 14016.
 
+
+## Round 50 landed (6c14892) - TM benchmark harness + pre-optimization baseline
+- scripts/bench_vs_tm.ps1 (-Label/-SoakSeconds/-SkipInteractive); raw JSON in benchmarks/; side-by-side table + env header + notes in docs/benchmarks.md.
+- Baseline @ 8ff10ce: cold median 409ms (target <300, flagged); WS p50 73.5 vs TM 163.3 MiB (budget <=80 OK);
+  tick p50 1.00ms p99 1.23ms (<=3 OK); idle CPU 0/0; handles 795 vs 1122; threads 72 vs 49 (flagged);
+  GPU 45.1 vs 18.9 MiB (flagged); private commit 141 vs 122 MiB (flagged); t70 post-prewarm +0.35 MiB.
+- GOTCHAS: exec cleanup kills Start-Process children -> launch via Win32_Process Create; PDH process instances
+  are name/#N not pid (resolve via wildcard sample); PDH Thread set corrupt on this host -> cs null per R6;
+  SendKeys backspace key is {BACKSPACE} not {BACK}; Start-AppStd sleeps 400ms before returning (cold timer starts
+  before the call). Performance-tab scenario needs interactive run (no -SkipInteractive).
