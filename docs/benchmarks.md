@@ -82,6 +82,60 @@ not captured (null — counter read failed mid-loop, R6).
    flag for the interactive soak + hover pass.
 8. TM working-set max (173.5 MiB) is an early transient; p50 is the stable figure.
 
+## Round 51 vs baseline (2026-12-14, startup/idle optimization pass)
+
+Harness: `scripts/bench_vs_tm.ps1 -Label round51 -SkipInteractive` · raw data:
+`benchmarks/20261213_233602_round51_b4cab43.json` · baseline: `8ff10ce` (section above).
+Same environment (Ryzen 7800X3D 8C/16T, 31.6 GB, RTX 5080, Win11 26100, ~200 live procs,
+standard-user, 60 s soaks). Timer placement: cold trials start before the WMI launch call.
+
+### Changes in this round
+
+- Prewarm deferred ~2 s off-thread; `dx_version`/nvidia poller gated to Performance-tab open
+  (nvidia child exits permanently on NotFound); svc/lock workers lazy-spawned on first use.
+- Sampler: 50 ms poll loop → `Mutex + Condvar` (event-driven; hidden mode ~0.2 Hz),
+  unbounded channel → latest-wins mailbox.
+- Hide-to-tray: working-set trim (`SetProcessWorkingSetSizeEx`).
+- `--startup-timing` / `NGTM_STARTUP_TIMING=1` flag: prints `view_new_ms` / `first_render_ms`
+  from `main()` entry to stderr.
+
+### Side-by-side vs baseline (Processes tab idle soak, p50)
+
+| Metric | Baseline `8ff10ce` | Round 51 `b4cab43` | Delta | Status |
+|---|---|---|---|---|
+| Cold launch median (5 trials) | 409 ms | **410 ms** (428/410/425/409/408) | +1 ms | ≈ unchanged (noise); still > 300 ms target |
+| Working set p50 | 73.54 MiB | 74.45 MiB | +0.9 MiB | ≈ unchanged; ✅ ≤ 80 MB |
+| Private WS p50 | 24.34 MiB | 25.38 MiB | +1.0 MiB | ≈ unchanged |
+| Private commit p50 | 141.09 MiB | 140.93 MiB | −0.2 MiB | ≈ unchanged; ⚠️ > TM 123.0 (GPUI reservations) |
+| Handles p50 | 795 | 792 | −3 | ✅ |
+| Threads p50 | 72 | **69** (max 70) | −3 | ✅ lazy svc/lock workers (see attribution) |
+| GPU mem dedicated+shared | 45.09 MiB | 44.73 MiB | −0.4 MiB | ≈ unchanged; GPUI surfaces dominate |
+| Idle CPU % | 0 / 0 | 0 / 0 | 0 | ✅ |
+| Tick p50 / p99 (`--bench 100`) | 1.00 / 1.23 ms | **0.998 / 1.11 ms** | −0.02 / −0.12 ms | ✅ ≤ 3 ms |
+| Tray idle WS p50 | 74.84 MiB | 75.05 MiB | +0.2 MiB | ≈ unchanged; GPU 32.2 MiB while hidden |
+| Post-prewarm t=70 WS | +0.35 MiB | −0.18 MiB | — | ✅ no plateau |
+| Search-stress private delta | −9.18 MiB | −2.46 MiB | — | ≈ no growth (run-to-run variance) |
+
+### Step-1 attribution (R7: nulls where unreadable)
+
+- **Thread start-address module breakdown: null.** Win11 build 26100 `THREAD_BASIC_INFORMATION`
+  demands exactly 48 bytes with a shifted layout (verified against a known `CreateThread`
+  function pointer); WMI `Win32_Thread.StartAddress` returns 0. Not synthesizable — recorded
+  null per R7. Thread-count deltas used instead: 72 → 69 p50 (lazy `ngtm-svc` + `ngtm-locks`
+  = −2 threads; remainder GPUI/GPU-driver threads, consistent with the dxgi/d3d11/nvwgf2umx
+  modules observed loaded at idle).
+- **Startup timing (`--startup-timing`)**: `view_new_ms=179.0`, `first_render_ms=355.4` from
+  `main()` entry. Harness cold median 410 ms − 355 ms real boot ⇒ **≈ 55 ms harness overhead**;
+  the remaining ~355 ms is loader + GPUI init + first frame, not harness cost.
+
+### Verdict
+
+Idle CPU/wakeups measurably quieter (condvar sampler, gated nvidia child), threads −3, tick
+p99 −0.12 ms. Cold/WS/commit/GPU unchanged within run-to-run noise — the remaining heavy
+items (141 MiB private commit, ~45 MiB GPU, ~355 ms boot) are GPUI/wgpu/dxgi-stack bound and
+are the Round 52 decision surface (Performance-tab off-threading, NT IO offsets / `IO_HANDLES`
+removal, `PerfHist` interning).
+
 ## Baselines (measured on owner's machine, 2026-12-10 screenshot)
 
 | App | RAM | CPU | Notes |

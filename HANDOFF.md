@@ -1875,3 +1875,20 @@ y as numeric-column labels. 171 green, pid 14016.
   are name/#N not pid (resolve via wildcard sample); PDH Thread set corrupt on this host -> cs null per R6;
   SendKeys backspace key is {BACKSPACE} not {BACK}; Start-AppStd sleeps 400ms before returning (cold timer starts
   before the call). Performance-tab scenario needs interactive run (no -SkipInteractive).
+
+
+## Round 51 landed (b4cab43) - startup/idle attribution + optimization pass
+- Prewarm deferred ~2s off-thread; dx_version/nvidia-smi gated to Performance-tab open (nvidia child exits on
+  NotFound); ngtm-svc/ngtm-locks workers lazy-spawned on first use (-2 idle threads: 72 -> 69 p50).
+- Sampler: 50ms poll -> Mutex+Condvar (wake_req swap under lock; hidden ~0.2 Hz), unbounded channel ->
+  latest-wins mailbox. Hide-to-tray: SetProcessWorkingSetSizeEx WS trim. --startup-timing/NGTM_STARTUP_TIMING=1
+  flag prints view_new_ms/first_render_ms (probes in lib.rs run() + ProcessesView::render FIRST_RENDER_DONE swap).
+- Bench round51 @ b4cab43 (benchmarks/20261213_233602_round51_b4cab43.json, docs/benchmarks.md section):
+  cold 410ms vs 409 baseline (noise; startup-timing: view_new 179ms, first_render 355ms => harness overhead ~55ms);
+  WS 74.5, privWs 25.4, commit 140.9, handles 792, threads 69, GPU 44.7, tick p50 0.998/p99 1.11ms, t70 -0.18 MiB.
+  Unchanged items (cold/WS/commit/GPU) are GPUI/wgpu/dxgi-bound -> Round 52 decision surface.
+- ATTRIBUTION NULL (R7): per-thread start-address module breakdown unreadable on 26100 (THREAD_BASIC_INFORMATION
+  demands exactly 48B shifted layout; WMI StartAddress=0). Thread-count deltas used instead.
+- Suites green: core 64+1ign, platform 150+18ign, ui 259+1ign, scroll_probe 3, app 8. Deployed: release exe relaunched.
+- GOTCHA: bench JSON records HEAD at run time - commit code BEFORE benching or the label is stale (first r51 run
+  labeled 1829f9b from an uncommitted tree; re-run after committing b4cab43).
