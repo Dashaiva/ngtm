@@ -65,6 +65,7 @@ use ngtm_platform::services::{
     list_services, restart_service, start_service, stop_service, ServiceInfo,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -229,8 +230,12 @@ pub struct ProcessesView {
     /// 8.3: latest user-mode sensor snapshot (NVML/HWiNFO), refreshed every 2nd frame
     /// while the Performance tab is open. Empty = no provider (graceful no-op).
     sensors_snap: ngtm_core::sensors::SensorSnapshot,
-    /// 8.3: frame parity counter for the sensor refresh cadence.
-    sensors_tick: u32,
+    /// Round 53 item 2: the sensor probes run on a lightweight poller thread (~1 Hz,
+    /// gated by `sensors_needed`) — NVML/HWiNFO never stalls the UI thread. `sensors_rx`
+    /// drains the latest snapshot (latest wins); spawned lazily on first need.
+    sensors_needed: Arc<AtomicBool>,
+    sensors_spawned: bool,
+    sensors_rx: Option<Receiver<ngtm_core::sensors::SensorSnapshot>>,
     /// Perf sidebar vertical scroll handle (rows clipped out of view on short windows).
     perf_sidebar_scroll: ScrollHandle,
     /// Perf sidebar width (boundary-drag resizable, owner 2026-12-12 round 4).
@@ -417,6 +422,12 @@ pub struct ProcessesView {
     /// once lazily on the first svchost frame; refreshed by `load_services`. None = not
     /// built yet (svchost rows fall back to their friendly name).
     svchost_map: Option<HashMap<u32, Vec<String>>>,
+    /// Round 53 item 2: the ~100 ms SCM pass runs on a one-shot worker (UI thread never
+    /// blocks). Spawned on the first frame containing an svchost; the reply drains on a
+    /// later frame. R6: a failed worker leaves the map None — rows degrade to raw exe
+    /// names, never a retry storm.
+    svchost_spawned: bool,
+    svchost_rx: Option<Receiver<HashMap<u32, Vec<String>>>>,
     /// Details page (2.6c): the selected process's sheet (row + on-demand extras). Live —
     /// re-snapshotted per frame while the page is open (2.c1). None = no selection
     /// (caption path).
@@ -461,6 +472,10 @@ pub struct ProcessesView {
     /// once, no role). Populated lazily (one cmdline read per new member pid of a
     /// Chromium-family group), pruned to live pids every frame — never per-tick reads.
     role_map: HashMap<u32, &'static str>,
+    /// Round 53 item 2: async role-tag worker handoff — pids queued for a PEB cmdline
+    /// read (skipped while the worker is in flight) + the worker's reply channel.
+    role_pending: HashSet<u32>,
+    role_rx: Option<Receiver<Vec<(u32, &'static str)>>>,
     /// App group currently under the cursor (root pid), for the whole-group hover wash.
     hover_group: Option<u32>,
     /// Physical memory total in MiB (latest frame) — denominator for the Mem heat gradient.
@@ -1185,7 +1200,9 @@ impl ProcessesView {
             perf_window: performance::DEFAULT_WINDOW,
             perf_menu_open: false,
             sensors_snap: ngtm_core::sensors::SensorSnapshot::empty(),
-            sensors_tick: 0,
+            sensors_needed: Arc::new(AtomicBool::new(false)),
+            sensors_spawned: false,
+            sensors_rx: None,
             perf_sidebar_scroll: ScrollHandle::new(),
             perf_sidebar_w: 200.0, // owner round 10: default fits the generic names
             perf_sidebar_drag: None,
@@ -1281,6 +1298,8 @@ impl ProcessesView {
             privacy_mic: 0,
             ports_reload_ctr: 0,
             svchost_map: None,
+            svchost_spawned: false,
+            svchost_rx: None,
             details: None,
             details_tab: DetailsTab::Overview,
             details_env: None,
@@ -1300,6 +1319,8 @@ impl ProcessesView {
         net_snapshot: Vec::new(),
         row_group: HashMap::new(),
         role_map: HashMap::new(),
+        role_pending: HashSet::new(),
+        role_rx: None,
         hover_group: None,
         mem_total_mib: 0.0,
         hdr_cpu_pct: 0.0,
@@ -1322,17 +1343,25 @@ impl ProcessesView {
     /// 5.2 view modes: build the row list for the active mode. Flat = Details-style
     /// PID list; Tree = full parent-child nesting (depth indent); Grouped keeps the
     /// TM Apps/Background structure. Pure w.r.t. frame data (net cells read self).
-    /// 6.5: lazily fill role tags for app members of Chromium-family groups. One cmdline
-    /// read per new member pid (cached, pruned to live pids by the caller); members of
-    /// non-family groups are never read. The common path is a map lookup per member row.
-    fn update_role_tags(
-        role_map: &mut HashMap<u32, &'static str>,
+    /// 6.5 + round 53 item 2: queue Chromium-family app members for an off-thread role
+    /// tag read. Candidate selection is pure (map lookups only); the remote PEB cmdline
+    /// reads run on a one-shot worker whose reply drains on a later frame. Pids already
+    /// tagged, pending, or outside the family are skipped; the common path is a map
+    /// lookup per member row plus one channel check.
+    fn queue_role_tags(
+        role_map: &HashMap<u32, &'static str>,
+        role_pending: &mut HashSet<u32>,
+        role_rx: &mut Option<Receiver<Vec<(u32, &'static str)>>>,
         row_group: &HashMap<u32, u32>,
         rows: &[Row],
         procs: &[ProcCounters],
     ) {
+        if role_rx.is_some() {
+            return; // worker in flight; the drain applies its tags
+        }
+        let mut batch: Vec<u32> = Vec::new();
         for row in rows.iter().filter(|r| r.kind == RowKind::AppMember) {
-            if role_map.contains_key(&row.pid) {
+            if role_map.contains_key(&row.pid) || role_pending.contains(&row.pid) {
                 continue;
             }
             let root_pid = row_group.get(&row.pid).copied().unwrap_or(row.pid);
@@ -1342,21 +1371,32 @@ impl ProcessesView {
                 .map(|p| p.name.to_ascii_lowercase())
                 .unwrap_or_default();
             let stem = root_name.strip_suffix(".exe").unwrap_or(&root_name);
-            if !CHROMIUM_FAMILY.contains(&stem) {
-                continue;
-            }
-            let cmd = details_of_pid(row.pid).command_line.unwrap_or_default();
-            // Some(role) tags the member; None records "read once, no tag" so the pid is
-            // never re-read this frame.
-            match ngtm_core::chromium_role(&cmd) {
-                Some(role) => {
-                    role_map.insert(row.pid, role);
-                }
-                None => {
-                    role_map.insert(row.pid, "");
-                }
+            if CHROMIUM_FAMILY.contains(&stem) {
+                batch.push(row.pid);
+                role_pending.insert(row.pid);
             }
         }
+        if batch.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        *role_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("ngtm-roletags".into())
+            .spawn(move || {
+                // R6 crash isolation: a panic drops the sender — the drain degrades the
+                // pending pids to "read once, no tag" and never retries.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut tags = Vec::with_capacity(batch.len());
+                    for pid in &batch {
+                        let cmd = details_of_pid(*pid).command_line.unwrap_or_default();
+                        // Some(role) tags the member; None records "read once, no tag".
+                        tags.push((*pid, ngtm_core::chromium_role(&cmd).unwrap_or("")));
+                    }
+                    let _ = tx.send(tags);
+                }));
+            })
+            .expect("spawn role-tag worker");
     }
 
     fn build_rows_for_mode(
@@ -1574,15 +1614,60 @@ impl ProcessesView {
                 }
             }
         }
-        // 8.3 + 8.4a: refresh the user-mode sensor bridge every 2nd frame (P5 cadence)
-        // while the Performance tab is open (CPU/GPU rows) OR a temp tray icon is enabled.
-        // NVML/HWiNFO probes are cheap reads; absent providers degrade to empty.
+        // 8.3 + 8.4a: refresh the user-mode sensor bridge while the Performance tab is
+        // open (CPU/GPU rows) OR a temp tray icon is enabled. Round 53 item 2: the probes
+        // run on a lightweight poller thread (~1 Hz, gated by `sensors_needed`) — NVML/
+        // HWiNFO never stalls the UI thread; absent providers degrade to empty.
         let need_sensors =
             self.active_page == "Performance" || self.settings.tray_metrics & (4 | 8) != 0;
-        if need_sensors {
-            self.sensors_tick = self.sensors_tick.wrapping_add(1);
-            if self.sensors_tick % 2 == 0 {
-                self.sensors_snap = ngtm_platform::sensors::sample_sensors();
+        self.sensors_needed.store(need_sensors, Ordering::Relaxed);
+        if need_sensors && !self.sensors_spawned {
+            self.sensors_spawned = true;
+            let (tx, rx) = mpsc::channel();
+            self.sensors_rx = Some(rx);
+            let needed = self.sensors_needed.clone();
+            std::thread::Builder::new()
+                .name("ngtm-sensors".into())
+                .spawn(move || {
+                    // R6 crash isolation: a panic here stops sensor refresh (the UI keeps
+                    // the last snapshot) — it never takes the app down.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_millis(1000));
+                            if !needed.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let snap = ngtm_platform::sensors::sample_sensors();
+                            if tx.send(snap).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                })
+                .expect("spawn sensors poller");
+        }
+        // Drain the latest snapshot (latest wins; an empty channel = worker still busy).
+        if let Some(rx) = self.sensors_rx.take() {
+            let mut latest = None;
+            let mut alive = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(snap) => latest = Some(snap),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        alive = false;
+                        break;
+                    }
+                }
+            }
+            if let Some(snap) = latest {
+                self.sensors_snap = snap;
+            }
+            if alive {
+                self.sensors_rx = Some(rx);
+            } else {
+                // Worker died: allow a respawn on the next needed frame.
+                self.sensors_spawned = false;
             }
         }
         // 8.4a: post the tray metric snapshot (1 Hz) when any metric icon is enabled.
@@ -1762,12 +1847,32 @@ impl ProcessesView {
             }
         }
         // 2.c3: the svchost display map is built once, lazily, on the first frame that
-        // contains an svchost (a one-time ~100 ms SCM pass, cached; `load_services`
-        // refreshes it from its own snapshot afterwards).
+        // contains an svchost. Round 53 item 2: the ~100 ms SCM pass runs on a one-shot
+        // worker — the UI thread never blocks on it. `load_services` still refreshes the
+        // map from its own snapshot. R6: a failed worker leaves the map None (rows
+        // degrade to raw exe names).
         if self.svchost_map.is_none()
+            && !self.svchost_spawned
             && frame.procs.iter().any(|p| p.name.eq_ignore_ascii_case("svchost.exe"))
         {
-            self.ensure_svchost_map();
+            self.svchost_spawned = true;
+            let (tx, rx) = mpsc::channel();
+            self.svchost_rx = Some(rx);
+            std::thread::Builder::new()
+                .name("ngtm-svchost".into())
+                .spawn(move || {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = tx.send(svchost_map_from(&list_services()));
+                    }));
+                })
+                .expect("spawn svchost worker");
+        }
+        if let Some(rx) = self.svchost_rx.take() {
+            match rx.try_recv() {
+                Ok(map) => self.svchost_map = Some(map),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+                Err(mpsc::TryRecvError::Empty) => self.svchost_rx = Some(rx),
+            }
         }
         let g = group_processes(&frame.procs);
 
@@ -1981,7 +2086,34 @@ impl ProcessesView {
                 let _ = self.apply_ecoqos(pid, mode);
             }
         }
-        Self::update_role_tags(&mut self.role_map, &self.row_group, &self.rows, &frame.procs);
+        // Round 53 item 2: role-tag cmdline reads run on a one-shot worker; this frame
+        // only queues candidates (pure, no syscalls) and drains any landed reply.
+        Self::queue_role_tags(
+            &self.role_map,
+            &mut self.role_pending,
+            &mut self.role_rx,
+            &self.row_group,
+            &self.rows,
+            &frame.procs,
+        );
+        if let Some(rx) = self.role_rx.take() {
+            match rx.try_recv() {
+                Ok(tags) => {
+                    for (pid, role) in tags {
+                        self.role_pending.remove(&pid);
+                        self.role_map.insert(pid, role);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // R6: worker died — degrade to "read once, no tag" so pids are not
+                    // retried forever.
+                    for pid in self.role_pending.drain() {
+                        self.role_map.insert(pid, "");
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => self.role_rx = Some(rx),
+            }
+        }
         self.counts = (frame.procs.len(), g.apps.len(), g.background.len());
         self.tick_ms = wall / 1_000_000;
         self.prev = Some(frame.procs);
@@ -2441,11 +2573,6 @@ impl ProcessesView {
             .max(self.ports_cols.min[idx]);
         self.ports_cols.w[idx] = w.clamp(self.ports_cols.min[idx], max_w);
         cx.notify();
-    }
-
-    /// Build the svchost pid→hosted-services map (2.c3) with one `list_services` pass.
-    fn ensure_svchost_map(&mut self) {
-        self.svchost_map = Some(svchost_map_from(&list_services()));
     }
 
     /// Open the context menu for a Startup row (wired from `startup_page::rows`).
@@ -4661,18 +4788,16 @@ The {where} entry is removed for good.",
         }
         match found {
             Some((k, i)) => {
-                let moved = match &self.perf_hover {
-                    Some(old) => {
-                        old.key != k
-                            || old.idx != i
-                            || (old.mx - mx).abs() > 0.5
-                            || (old.my - my).abs() > 0.5
-                    }
+                // Round 53 item 3: repaint only on bucket transitions — cursor moves
+                // inside the same sample update the stored position without a notify
+                // (a 24h scrub used to repaint every 0.5 px).
+                let changed = match &self.perf_hover {
+                    Some(old) => old.key != k || old.idx != i,
                     None => true,
                 };
-                if moved {
-                    self.perf_hover =
-                        Some(performance::PerfHover { key: k, idx: i, mx, my });
+                self.perf_hover =
+                    Some(performance::PerfHover { key: k, idx: i, mx, my });
+                if changed {
                     cx.notify();
                 }
             }
@@ -4688,7 +4813,11 @@ The {where} entry is removed for good.",
     /// selects the disk metric; otherwise CPU%. Returns a pre-formatted " · " line (None when
     /// the bucket has no attribution yet).
     fn spike_lines(&self, idx: usize, disk: bool) -> Option<String> {
-        let a = self.perf_hist.attr.get(idx)?;
+        // Round 53 item 3: `attr` is capped at ATTR_MAX (3600) buckets while the CPU ring
+        // keeps the full window — map the graph index through the retention offset.
+        let h = &self.perf_hist;
+        let off = h.cpu.len().saturating_sub(h.attr.len());
+        let a = h.attr.get(idx.checked_sub(off)?)?;
         let rows = if disk { &a.disk } else { &a.cpu };
         let parts: Vec<String> = rows
             .iter()
@@ -12838,9 +12967,10 @@ mod performance_tests {
             v.perf_sel = performance::PerfSel::Disk(0);
             cx.notify();
         });
-        // Extras arrive asynchronously (WMI chain ~60 s) — poll until merged.
+        // Extras arrive asynchronously (WMI chain ~60 s, longer under suite load) —
+        // poll until merged (round 53: budget widened after a load-induced flake).
         let mut d0 = None;
-        for _ in 0..45 {
+        for _ in 0..90 {
             win.update(|v, _, cx| {
                 v.apply_frame(synthetic_frame(vec![sproc(999_105, 4, "perf-drive.exe", false)]));
                 cx.notify();

@@ -43,6 +43,12 @@ pub enum CpuView {
     PerCore,
 }
 
+/// Round 53 item 3: spike-attribution ring cap — one bucket per frame is plenty for the
+/// "top: ..." tooltip, and a 24h window (86400 frames) would otherwise retain 86400
+/// `SpikeAttribution`s (names are Arc<str> clones). processes.rs maps graph indices
+/// through the retention offset when the two rings diverge.
+const ATTR_MAX: usize = 3600;
+
 /// Per-component rolling history, pushed once per frame while the tab is active (warmup
 /// frames skipped by the caller — PDH's first collect can report a bogus spike).
 pub struct PerfHist {
@@ -125,7 +131,7 @@ pub fn set_cap(h: &mut PerfHist, cap: usize) {
     for q in h.gpu_shared.iter_mut() {
         trim(q, cap);
     }
-    trim(&mut h.attr, cap);
+    trim(&mut h.attr, cap.min(ATTR_MAX));
 }
 
 fn push_cap<T: Copy>(v: &mut VecDeque<T>, x: T, cap: usize) {
@@ -202,7 +208,10 @@ impl PerfHist {
 /// Retain one attribution bucket parallel to the CPU ring (non-Copy: names are Arc<str>).
 impl PerfHist {
     pub fn push_attr(&mut self, a: SpikeAttribution) {
-        if self.attr.len() >= self.cap {
+        // Round 53 item 3: independent cap — attr never exceeds ATTR_MAX buckets even
+        // when the window (and the CPU ring) grows past it.
+        let cap = self.cap.min(ATTR_MAX);
+        if self.attr.len() >= cap {
             self.attr.pop_front();
         }
         self.attr.push_back(a);
@@ -556,8 +565,22 @@ fn sparkline(
             }
             let n = series.iter().map(|s| s.values.len()).max().unwrap_or(0);
             *geom.borrow_mut() = (ox, oy, w, h, n);
-            for s in &series {
-                let pts = spark_points(&s.values, w, h, y_max);
+            // Round 53 item 3: decimate long windows (1h–24h) so PathBuilder never
+            // receives more points than the canvas has pixel columns.
+            let max_pts = (w as usize).max(2);
+            let stride = if n > max_pts { n.div_ceil(max_pts) } else { 1 };
+            for (si, s) in series.iter().enumerate() {
+                let vals: std::borrow::Cow<[f64]> = if stride > 1 {
+                    let mut v: Vec<f64> = s.values.iter().step_by(stride).copied().collect();
+                    let last = s.values.len() - 1;
+                    if last % stride != 0 {
+                        v.push(s.values[last]); // always keep the newest sample
+                    }
+                    v.into()
+                } else {
+                    std::borrow::Cow::Borrowed(&s.values)
+                };
+                let pts = spark_points(&vals, w, h, y_max);
                 if pts.is_empty() {
                     continue;
                 }
@@ -590,25 +613,29 @@ fn sparkline(
                 if let Ok(path) = b.build() {
                     window.paint_path(path, rgb(s.color));
                 }
-            }
-            // round 15: circle marker at the hovered sample (visual read point).
-            if let (Some(hi), Some(s0)) = (hover_idx, series.first()) {
-                let pts = spark_points(&s0.values, w, h, y_max);
-                if let Some(p) = pts.get(hi) {
-                    let r = 3.0;
-                    let mut b = PathBuilder::fill();
-                    for k in 0..12 {
-                        let a = k as f32 / 12.0 * std::f32::consts::TAU;
-                        let pt = point(px(p.0 + ox + a.cos() * r), px(p.1 + oy + a.sin() * r));
-                        if k == 0 {
-                            b.move_to(pt);
-                        } else {
-                            b.line_to(pt);
+                // round 15 + round 53 item 3: circle marker at the hovered sample,
+                // reusing the FIRST series' computed points (no second spark_points
+                // pass); the ring index maps through the same stride.
+                if si == 0 {
+                    if let Some(hi) = hover_idx {
+                        let di = (hi / stride).min(pts.len().saturating_sub(1));
+                        if let Some(p) = pts.get(di) {
+                            let r = 3.0;
+                            let mut b = PathBuilder::fill();
+                            for k in 0..12 {
+                                let a = k as f32 / 12.0 * std::f32::consts::TAU;
+                                let pt = point(px(p.0 + ox + a.cos() * r), px(p.1 + oy + a.sin() * r));
+                                if k == 0 {
+                                    b.move_to(pt);
+                                } else {
+                                    b.line_to(pt);
+                                }
+                            }
+                            b.close();
+                            if let Ok(path) = b.build() {
+                                window.paint_path(path, rgb(s.color));
+                            }
                         }
-                    }
-                    b.close();
-                    if let Ok(path) = b.build() {
-                        window.paint_path(path, rgb(s0.color));
                     }
                 }
             }
