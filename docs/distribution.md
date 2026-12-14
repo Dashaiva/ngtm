@@ -34,18 +34,8 @@ PATH (Inno Setup 6).
 
 ## Owner blockers (surfaced, not guessed)
 
-1. **Code signing - route chosen: SignPath Foundation (owner decision 2026-12-14).**
-   Free OSS signing: the cert is issued to SignPath Foundation (they vouch for the
-   repo-to-binary link; no personal ID needed). Status: application pending (owner
-   files at https://signpath.org/apply). Prereqs once approved:
-   - the repo must be accessible for their verification (currently PRIVATE -
-     likely needs to go public; owner decision);
-   - SignPath GitHub App installed on the repo + API token / org / project /
-     policy slugs wired into `.github/workflows/release-sign.yml` (skeleton
-     committed 2026-12-14; two-round signing: exe first, then the installer);
-   - release-signing policy with trusted-build-system + origin verification,
-     branch restricted to master. Until signing lands, artifacts stay unsigned
-     (SmartScreen prompts expected).
+1. **Code signing - DEFERRED by owner (2026-12-14): artifacts stay unsigned** (SmartScreen prompts expected). Chosen route if revisited: SignPath Foundation (free OSS signing; cert issued to the Foundation, they vouch for the repo-to-binary link). Prereqs when revisited: public repo (their verification needs it - visibility decision also pending), SignPath GitHub App + API token/org/project/policy slugs wired into `.github/workflows/release-sign.yml` (skeleton committed 2026-12-14; two-round signing: exe first, then the installer), release-signing policy with trusted-build-system + origin verification restricted to master. Application draft + eligibility notes: session 2026-12-14 (MIT, no proprietary components, released in signable form).
+
 2. **Scoop bucket repo** - the manifest is filled in for `Dashaiva/ngtm` v1.0.0
    but Scoop installs come from a bucket repository; needs the owner's decision
    on where that lives (e.g. `Dashaiva/scoop-bucket`).
