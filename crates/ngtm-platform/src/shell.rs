@@ -23,7 +23,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WAIT_FAILED};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, CreateDIBSection, DeleteObject, EndPaint, GetDC, InvalidateRect,
     ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, PAINTSTRUCT, DIB_RGB_COLORS,
@@ -42,7 +42,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetMessageW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PM_REMOVE, QS_ALLINPUT,
     GetCursorPos, GetWindowTextLengthW, GetWindowTextW, GetWindowLongPtrW, GetWindowRect,
     IsIconic, IsWindow, IsWindowVisible,
     LoadImageW, PostMessageW, PostQuitMessage,
@@ -54,7 +55,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOW, TPM_RIGHTBUTTON, WM_APP,
     WM_COMMAND,
     WM_DESTROY, WM_EXITSIZEMOVE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONUP, WM_SETICON, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WM_RBUTTONUP, WM_SETICON, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
 
@@ -170,6 +171,18 @@ impl ShellHandle {
 /// Set once the shell thread has finished its cleanup (NIM_DELETE, UnregisterHotKey,
 /// DestroyIcon) or exited for any reason.
 static SHELL_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Round 47: the "Minimize to tray" option, mirrored from the UI so the shell thread's
+/// 250 ms poll sees changes without a channel round-trip. Default off.
+static MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_minimize_to_tray(on: bool) {
+    MINIMIZE_TO_TRAY.store(on, Ordering::Relaxed);
+}
+
+pub fn minimize_to_tray_enabled() -> bool {
+    MINIMIZE_TO_TRAY.load(Ordering::Relaxed)
+}
 
 /// Retire the shell by raw HWND (for app-quit hooks that only carry the HWND): post the
 /// shutdown message, then wait — bounded — for the shell thread to finish cleanup.
@@ -766,15 +779,33 @@ fn shell_thread(
             }
         }
 
-        // Message loop (0 = WM_QUIT, -1 = error: retire quietly either way).
+        // Message loop (0 = WM_QUIT, -1 = error: retire quietly either way). Round 47:
+        // a 250 ms MsgWait tick replaces the blocking GetMessage so minimize-to-tray can
+        // poll IsIconic without a dedicated timer; queued messages still drain first.
         let mut msg = zeroed::<MSG>();
-        loop {
-            let r = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
-            if r <= 0 {
+        let mut quit = false;
+        while !quit {
+            let w = MsgWaitForMultipleObjectsEx(0, ptr::null(), 250, QS_ALLINPUT, 0);
+            if w == WAIT_FAILED {
                 break;
             }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
+                if msg.message == WM_QUIT {
+                    quit = true;
+                    break;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            // Minimize-to-tray (owner round 47): while the option is on, a window that
+            // goes iconic disappears to the tray instead of the taskbar; the tray/hotkey
+            // show path (SW_RESTORE + foreground) brings it back.
+            if MINIMIZE_TO_TRAY.load(Ordering::Relaxed)
+                && IsIconic(main_hwnd) != 0
+                && IsWindowVisible(main_hwnd) != 0
+            {
+                ShowWindow(main_hwnd, SW_HIDE);
+            }
         }
 
         // Cleanup (reverse order of setup).
@@ -1320,6 +1351,16 @@ mod tests {
     use windows_sys::Win32::System::DataExchange::GetClipboardData;
     use windows_sys::Win32::System::Memory::GlobalSize;
     use super::*;
+
+    /// Round 47: the minimize-to-tray mirror round-trips (process-global, but no test
+    /// spawns the shell thread, so there is no racing reader).
+    #[test]
+    fn minimize_to_tray_mirror_round_trips() {
+        set_minimize_to_tray(true);
+        assert!(minimize_to_tray_enabled());
+        set_minimize_to_tray(false);
+        assert!(!minimize_to_tray_enabled());
+    }
 
     #[test]
     fn icon_rgba_shape_and_colors() {

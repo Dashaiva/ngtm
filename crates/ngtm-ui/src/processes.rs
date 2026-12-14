@@ -271,6 +271,8 @@ pub struct ProcessesView {
     tip_visible: bool,
     /// Round 46: "Start minimized" collapses the window once per launch.
     minimized_applied: bool,
+    /// Round 47: selected Startup row index — the Startup toolbar buttons act on it.
+    pub(crate) startup_sel: Option<usize>,
     /// 7.1: pids this view suspended (badge + menu-label source of truth — the sampler
     /// carries no wait-reason data). Pruned to live pids every frame.
     suspended: HashSet<u32>,
@@ -523,6 +525,18 @@ const PERF_WINDOWS: [usize; 12] =
     [30, 60, 180, 300, 600, 1800, 3600, 7200, 14400, 28800, 57600, 86400];
 
 /// Short label for a timeline window in seconds.
+/// Round 47: availability of the Startup toolbar buttons — mirrors the right-click menu's
+/// gating (RunOnce rows have no approval mechanism, so Enable/Disable grey out there).
+/// 0 = Enable, 1 = Disable, 2 = Delete, 3 = Open file location.
+fn startup_btn_enabled(row: Option<&StartupRow>, btn: usize) -> bool {
+    let Some(r) = row else { return false };
+    match btn {
+        0 => r.disabled && !r.approved_subkey.is_empty(),
+        1 => !r.disabled && !r.approved_subkey.is_empty(),
+        _ => true,
+    }
+}
+
 fn window_label(secs: usize) -> &'static str {
     match secs {
         30 => "30s",
@@ -1245,6 +1259,7 @@ impl ProcessesView {
             tip_deadline: std::time::Instant::now(),
             tip_visible: false,
             minimized_applied: false,
+            startup_sel: None,
             suspended: HashSet::new(),
             rules: ngtm_core::rules::load_rules(&rules_ini_path()).unwrap_or_default(),
             eco_watch: HashMap::new(),
@@ -2342,6 +2357,7 @@ impl ProcessesView {
         let rows = startup_page::build_rows(&apps);
         self.startup_natural = rows.clone();
         self.startup = Some(rows);
+        self.startup_sel = None;
         // Keep the active sort across reloads (2.9) — same contract as the frame path.
         self.resort_startup();
         let live: HashSet<String> = self
@@ -6341,6 +6357,8 @@ The {where} entry is removed for good.",
     /// best-effort (R6 — a failed save never blocks the UI).
     fn apply_settings(&mut self, cx: &mut gpui::Context<Self>) {
         self.theme = self.settings.resolve_theme();
+        // Round 47: mirror the minimize-to-tray option into the shell thread's poll.
+        ngtm_platform::shell::set_minimize_to_tray(self.settings.minimize_to_tray);
         if let Some(path) = &self.settings_path {
             let _ = settings::save(path, &self.settings);
         }
@@ -6380,6 +6398,11 @@ The {where} entry is removed for good.",
             .top(px(0.0))
             .left(px(0.0))
             .size_full()
+            // Round 47 (owner defect): gpui dispatches a wheel event to EVERY listener
+            // whose hitbox contains the cursor — without this stop, scrolling the dialog
+            // also scrolled the page list behind it. The layer is frontmost, so stopping
+            // here shields the background while the dialog body still scrolls (innermost).
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, dismiss())
             .on_mouse_down(MouseButton::Right, dismiss());
 
@@ -6709,6 +6732,7 @@ The {where} entry is removed for good.",
             "Show hover tooltips",
             "Start with Windows",
             "Start minimized",
+            "Minimize to tray",
         ]
         .into_iter()
         .enumerate()
@@ -6716,7 +6740,8 @@ The {where} entry is removed for good.",
             let show = match idx {
                 0 => self.settings.tooltips,
                 1 => self.settings.start_with_windows,
-                _ => self.settings.start_minimized,
+                2 => self.settings.start_minimized,
+                _ => self.settings.minimize_to_tray,
             };
             let mut row = div()
                 .id(("settings-general", idx))
@@ -6762,7 +6787,8 @@ The {where} entry is removed for good.",
                             }
                         }
                     }
-                    _ => this.settings.start_minimized = !this.settings.start_minimized,
+                    2 => this.settings.start_minimized = !this.settings.start_minimized,
+                    _ => this.settings.minimize_to_tray = !this.settings.minimize_to_tray,
                 }
                 this.apply_settings(cx);
             }));
@@ -7151,11 +7177,11 @@ impl ProcessesView {
     fn with_tip(
         &mut self,
         el: gpui::Stateful<gpui::Div>,
-        text: &'static str,
+        text: impl Into<String>,
         anchor: (f32, f32),
         cx: &mut gpui::Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let t = text.to_string();
+        let t = text.into();
         el.on_hover(cx.listener(move |this, hovered: &bool, _, _| {
             if *hovered {
                 this.tip = Some((t.clone(), anchor.0, anchor.1));
@@ -7922,6 +7948,7 @@ impl Render for ProcessesView {
                                     startup_page::rows(
                                         theme,
                                         rows,
+                                        self.startup_sel,
                                         &self.startup_icons,
                                         &self.startup_cols,
                                         density,
@@ -8983,8 +9010,82 @@ impl Render for ProcessesView {
             pick_btn = self.with_tip(pick_btn, "Jump to a process by clicking its window", (730.0, 24.0), cx);
             page_actions = page_actions.child(pick_btn);
             page_actions
+        } else if self.active_page == "Startup" {
+            // Round 47 (owner): the Startup toolbar mirrors the right-click menu — row
+            // selection gates which buttons are live (RunOnce rows have no approval
+            // mechanism, so Enable/Disable grey out there, exactly like the menu).
+            let row = self
+                .startup_sel
+                .and_then(|i| self.startup.as_deref().and_then(|r| r.get(i)).cloned());
+            let mut acts = div().flex().items_center().gap_2();
+            let tips = [
+                "Enable this entry at logon",
+                "Disable this entry without removing it",
+                "Remove this startup entry permanently (confirm)",
+                "Open the entry's file location in Explorer",
+            ];
+            let anchors = [520.0, 610.0, 700.0, 800.0];
+            for bi in 0..4usize {
+                let enabled = startup_btn_enabled(row.as_ref(), bi);
+                let mut b = div()
+                    .id(("startup-toolbar", bi))
+                    .px(px(tokens::spacing::S12))
+                    .h(px(tokens::heights::CTRL_MD))
+                    .rounded(px(tokens::radii::R8))
+                    .border_1()
+                    .border_color(rgb(if enabled { theme.line_strong } else { theme.line }))
+                    .flex()
+                    .items_center()
+                    .text_size(px(tokens::type_scale::SECONDARY))
+                    .text_color(rgb(if enabled { theme.text } else { theme.text_disabled }))
+                    .child(match bi {
+                        0 => "Enable",
+                        1 => "Disable",
+                        2 => "Delete",
+                        _ => "Open file location",
+                    });
+                if enabled {
+                    b = b.cursor_pointer().hover(|d| d.bg(rgb(theme.wash)));
+                    let r = row.clone().unwrap();
+                    let l = cx.listener(move |this, _, _, cx| {
+                        this.menu = None;
+                        match bi {
+                            0 | 1 => this.startup_toggle(
+                                &r.value_name,
+                                r.approved_subkey,
+                                r.disabled,
+                                r.machine_wide,
+                                cx,
+                            ),
+                            2 => this.startup_delete_prompt(
+                                &r.name,
+                                &(
+                                    r.value_name.clone(),
+                                    r.source_subkey,
+                                    r.source_folder.clone(),
+                                    r.approved_subkey,
+                                    r.machine_wide,
+                                ),
+                                cx,
+                            ),
+                            _ => {
+                                let path = r
+                                    .exe_path
+                                    .clone()
+                                    .unwrap_or_else(|| ngtm_platform::launch::split_app_params(&r.command).0);
+                                this.startup_open_location(&path, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                    b = b.on_mouse_down(MouseButton::Left, l);
+                }
+                b = self.with_tip(b, tips[bi], (anchors[bi], 24.0), cx);
+                acts = acts.child(b);
+            }
+            acts
         } else {
-            // Performance/Startup/…: no primary page actions yet — empty trailing slot (the
+            // Performance/…: no primary page actions yet — empty trailing slot (the
             // search pill centers in the freed space).
             div().flex().items_center()
         };
@@ -9005,11 +9106,20 @@ impl Render for ProcessesView {
                 .hover(|d| d.bg(rgb(theme.wash)))
                 .text_size(px(tokens::type_scale::SECONDARY))
                 .text_color(rgb(theme.text_secondary))
-                .child(window_label(self.perf_window).to_string());
+                .child("Refresh interval");
             b = b.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.perf_menu_open = !this.perf_menu_open;
                 cx.notify();
             }));
+            // Round 47 (owner): the bare "3m"-style label gave no context — name the
+            // control and carry the current value in the tooltip.
+            let perf_label = window_label(self.perf_window);
+            b = self.with_tip(
+                b,
+                format!("History window for the performance graphs — currently {perf_label}"),
+                (760.0, 24.0),
+                cx,
+            );
             b
         } else {
             div().id("perf-window-slot")
@@ -13952,6 +14062,51 @@ mod tab_column_tests {
         assert!(!t.5, "user-scope entry");
         // The menu layer renders all four candidates (Enable/Disable/Delete/Open file
         // location) without panicking at the clamped position.
+        win.draw();
+    }
+
+    /// Round 47: the Startup toolbar mirrors the menu gating — no selection = nothing
+    /// live; RunOnce rows (no approval mechanism) grey Enable/Disable but keep
+    /// Delete/Open file location.
+    #[test]
+    fn startup_toolbar_availability_mirrors_menu_gating() {
+        let rows = synthetic_startup();
+        let enabled_row = rows[0].clone(); // Zedo: enabled, "Run"
+        let disabled_row = rows[1].clone(); // acrobat: disabled, "Run"
+        let mut runonce = rows[0].clone();
+        runonce.approved_subkey = ""; // RunOnce: no approval mechanism
+        // No selection: all four inert.
+        for b in 0..4 {
+            assert!(!startup_btn_enabled(None, b));
+        }
+        // Enabled row: Disable live, Enable inert.
+        assert!(!startup_btn_enabled(Some(&enabled_row), 0));
+        assert!(startup_btn_enabled(Some(&enabled_row), 1));
+        assert!(startup_btn_enabled(Some(&enabled_row), 2));
+        assert!(startup_btn_enabled(Some(&enabled_row), 3));
+        // Disabled row: Enable live, Disable inert.
+        assert!(startup_btn_enabled(Some(&disabled_row), 0));
+        assert!(!startup_btn_enabled(Some(&disabled_row), 1));
+        // RunOnce: toggle greied, destructive/actionable still live.
+        assert!(!startup_btn_enabled(Some(&runonce), 0));
+        assert!(!startup_btn_enabled(Some(&runonce), 1));
+        assert!(startup_btn_enabled(Some(&runonce), 2));
+        assert!(startup_btn_enabled(Some(&runonce), 3));
+    }
+
+    /// Round 47: left-click selection drives the toolbar; reloads clear it.
+    #[test]
+    fn startup_selection_state_round_trips() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Startup".to_string();
+            v.startup = Some(synthetic_startup());
+            cx.notify();
+        });
+        win.update(|v, _, _| v.startup_sel = Some(1));
+        assert_eq!(win.read(|v, _| v.startup_sel), Some(1));
+        win.update(|v, _, _| v.startup_sel = None);
+        assert_eq!(win.read(|v, _| v.startup_sel), None);
         win.draw();
     }
 

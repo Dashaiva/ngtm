@@ -299,6 +299,7 @@ fn col_handle(idx: usize, cx: &mut gpui::Context<ProcessesView>) -> gpui::Div {
 pub fn rows(
     theme: Theme,
     rows: &[StartupRow],
+    selected: Option<usize>,
     icons: &HashMap<String, Option<Arc<Image>>>,
     cols: &TabCols<3>,
     density: crate::settings::Density,
@@ -386,6 +387,10 @@ pub fn rows(
         inner = inner.child(div().w(px(cols::COL_GAP)).flex_shrink_0());
         inner = inner.child(div().w(px(cols::RIGHT_PAD)).flex_shrink_0());
 
+        // Round 47 (owner): left-click selects the row — the Startup toolbar buttons
+        // (Enable/Disable/Delete/Open file location) act on the selection, gated the
+        // same way as the right-click menu.
+        let is_sel = selected == Some(idx);
         let mut row_div = div()
             .id(("startup-row", idx))
             .w_full()
@@ -393,12 +398,19 @@ pub fn rows(
             .flex_shrink_0()
             .flex()
             .items_center();
+        if is_sel {
+            row_div = row_div.bg(rgb(theme.accent_wash));
+        }
         // Round 36 (owner visual pass): no hover wash on rows while a menu is open —
         // only the menu items highlight (same guard as the Ports page, round 33).
-        if !menu_open {
+        if !menu_open && !is_sel {
             row_div = row_div.hover(|d| d.bg(rgb(theme.wash)));
         }
         row_div = row_div
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.startup_sel = Some(idx);
+                cx.notify();
+            }))
             .on_mouse_down(MouseButton::Right, cx.listener(
                 move |this, event: &MouseDownEvent, _, cx| {
                     this.startup_menu_at(idx, event.position.x.as_f32(), event.position.y.as_f32());

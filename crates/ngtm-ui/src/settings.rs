@@ -343,6 +343,8 @@ pub struct Settings {
     pub start_with_windows: bool,
     /// Round 46: minimize the window on launch instead of showing it.
     pub start_minimized: bool,
+    /// Round 47: minimize button hides the window to the tray instead of the taskbar.
+    pub minimize_to_tray: bool,
     /// Remappable shortcuts (3.2), indexed by [`Action`] as usize; `None` = unassigned.
     pub bindings: [Option<KeyChord>; Action::COUNT],
 }
@@ -373,6 +375,7 @@ impl Default for Settings {
             tooltips: true,
             start_with_windows: false,
             start_minimized: false,
+            minimize_to_tray: false,
             bindings,
         }
     }
@@ -446,6 +449,7 @@ impl Settings {
                 "tooltips" => s.tooltips = parse_bool(value, true),
                 "start_with_windows" => s.start_with_windows = parse_bool(value, false),
                 "start_minimized" => s.start_minimized = parse_bool(value, false),
+                "minimize_to_tray" => s.minimize_to_tray = parse_bool(value, false),
                 "accent" => {
                     if let Some(color) = parse_hex(value) {
                         if tokens::accents::ALL.contains(&color) {
@@ -484,8 +488,8 @@ impl Settings {
             self.mini_clickthrough
         ));
         out.push_str(&format!(
-            "tooltips={}\nstart_with_windows={}\nstart_minimized={}\n",
-            self.tooltips, self.start_with_windows, self.start_minimized
+            "tooltips={}\nstart_with_windows={}\nstart_minimized={}\nminimize_to_tray={}\n",
+            self.tooltips, self.start_with_windows, self.start_minimized, self.minimize_to_tray
         ));
         for action in Action::ALL {
             let chord = self.bindings[action as usize]
@@ -755,12 +759,13 @@ mod tests {
     fn round46_settings_round_trip_and_degrade() {
         // Defaults: tooltips ON, autostart OFF, start-minimized OFF.
         let d = Settings::default();
-        assert!(d.tooltips && !d.start_with_windows && !d.start_minimized);
+        assert!(d.tooltips && !d.start_with_windows && !d.start_minimized && !d.minimize_to_tray);
         // All flipped round-trips.
         let on = Settings {
             tooltips: false,
             start_with_windows: true,
             start_minimized: true,
+            minimize_to_tray: true,
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&on.to_string_form()), on);

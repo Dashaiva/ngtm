@@ -122,6 +122,10 @@ that streams per-process network rates into the list.
   location**. RunOnce entries have no enable/disable mechanism, so those toggles are greyed;
   machine-wide (HKLM) rows also grey the toggle until acted on — editing them relaunches
   NGTM elevated via a UAC prompt.
+- Left-click selects a row (highlighted); the toolbar buttons right of the search pill —
+  **Enable / Disable / Delete / Open file location** — mirror the right-click menu and only
+  the ones relevant to the selected row light up (RunOnce greys Enable/Disable; no
+  selection greys everything).
 - There is deliberately no "startup impact" column: Task Manager's rating comes from
   proprietary Microsoft telemetry with no local data source, so NGTM does not fake one.
 
@@ -184,6 +188,9 @@ close. Everything persists to `settings.ini` immediately.
     at logon (default off).
   - **Start minimized** — collapse the window to the tray once on launch instead of
     showing it (default off).
+  - **Minimize to tray** — after this is on, pressing minimize sends the window to the
+    tray instead of the taskbar; click the tray icon (or use the hotkey) to bring it back
+    (default off).
 
 Hand-editing `settings.ini` is fine: unknown keys are ignored, bad values fall back to
 defaults, and a missing/corrupt file never prevents startup.
