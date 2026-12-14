@@ -10,10 +10,10 @@
 ; SmartScreen on first run — expected until then.
 
 #define MyAppName "NGTM"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "1.0.0"
 #define MyAppExeName "ngtm.exe"
 #define MyAppPublisher "NGTM contributors"
-#define MyAppURL "https://github.com/"
+#define MyAppURL "https://github.com/Dashaiva/ngtm"
 
 [Setup]
 ; NOTE: AppId is stable across releases (Inno's upgrade/match key). Do not change it.
@@ -52,9 +52,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\target\release\ngtm.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; Project docs + license ride along (MIT clean-room build).
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexists
-Source: "..\THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexists
-Source: "..\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion skipifsourcedoesntexists recursesubdirs
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion skipifsourcedoesntexist recursesubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
