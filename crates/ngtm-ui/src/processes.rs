@@ -29,7 +29,7 @@ use ngtm_platform::{
 };
 use ngtm_platform::startup::list_startup_apps;
 use ngtm_platform::users::list_sessions;
-use ngtm_platform::perf_data::PerfSnapshot;
+use ngtm_platform::perf_data::{PerfReply, PerfReq, PerfSnapshot, PerfStatics};
 
 /// Owner 2026-12-13: branded wordmark logo (106x35 PNG) replaces the "NGTM"
 /// text in the top bar. Embedded bytes; gpui's image asset decodes on first paint.
@@ -206,10 +206,13 @@ pub struct ProcessesView {
     /// scrollbar (`scrollbar_for`) reads geometry from it and thumb drags write through it,
     /// dispatched by active page (same pattern as the horizontal thumb).
     pub(crate) perf_scroll: ScrollHandle,
-    /// Performance tab (parity build): PDH data layer (lazy), latest snapshot, sidebar
-    /// selection, and per-component rolling history. Sampled once per frame while the tab
-    /// is active (see `apply_frame`).
-    perf_data: Option<ngtm_platform::PerfData>,
+    /// Performance tab (parity build): round 52 — the PDH/WMI layer (`PerfData`) lives on a
+    /// worker thread (`ngtm-perf`, spawned on first visit); the UI holds the latest reply
+    /// (snapshot + statics) plus the sidebar selection and per-component rolling history.
+    /// One sample is requested per frame while the tab is active (see `apply_frame`).
+    perf_req_tx: Option<std::sync::mpsc::Sender<PerfReq>>,
+    perf_mailbox: Option<std::sync::Arc<std::sync::Mutex<Option<PerfReply>>>>,
+    perf_statics: Option<PerfStatics>,
     perf_snap: Option<PerfSnapshot>,
     perf_sel: performance::PerfSel,
     perf_hist: performance::PerfHist,
@@ -1165,7 +1168,9 @@ impl ProcessesView {
             scroll_handle: ScrollHandle::new(),
         settings_dialog_scroll: ScrollHandle::new(),
             perf_scroll: ScrollHandle::new(),
-            perf_data: None,
+            perf_req_tx: None,
+            perf_mailbox: None,
+            perf_statics: None,
             perf_snap: None,
             perf_sel: performance::PerfSel::Cpu,
             perf_hist: performance::PerfHist::default(),
@@ -1513,23 +1518,60 @@ impl ProcessesView {
         // active (lazy-init on first visit; a counter this machine lacks degrades to zeros,
         // never a panic). Procs/threads totals come from this frame — no extra syscalls.
         if self.active_page == "Performance" {
-            if self.perf_data.is_none() {
-                // Round 51: Performance-tab-only probes (d3d11 feature-level + nvidia-smi
-                // poller) spawn here — idle/Processes launches never touch either.
+            // Round 51: Performance-tab-only probes (d3d11 feature-level + nvidia-smi
+            // poller) spawn here — idle/Processes launches never touch either.
+            // Round 52: the PDH/WMI layer itself builds + samples on a worker thread, so
+            // the first visit never blocks the UI thread (the old inline path ran WMI
+            // statics + PdhOpenQuery on the UI thread).
+            if self.perf_req_tx.is_none() {
                 ngtm_platform::perf_data::ensure_perf_probes();
-                self.perf_data = Some(ngtm_platform::PerfData::new());
+                let (tx, rx) = std::sync::mpsc::channel::<PerfReq>();
+                let mailbox = std::sync::Arc::new(std::sync::Mutex::new(None::<PerfReply>));
+                self.perf_req_tx = Some(tx);
+                self.perf_mailbox = Some(mailbox.clone());
+                std::thread::Builder::new()
+                    .name("ngtm-perf".into())
+                    .spawn(move || {
+                        // R6 crash isolation: a panic here stops sampling (the UI keeps the
+                        // last snapshot) — it never takes the app down.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut pd = ngtm_platform::PerfData::new();
+                            while let Ok(req) = rx.recv() {
+                                let snap = pd.sample(req.procs, req.threads);
+                                let reply = PerfReply {
+                                    snap,
+                                    statics: pd.statics(),
+                                };
+                                if let Ok(mut m) = mailbox.lock() {
+                                    *m = Some(reply); // latest wins
+                                }
+                            }
+                        }));
+                    })
+                    .expect("spawn perf worker");
             }
             let threads: u32 = frame.procs.iter().map(|p| p.threads).sum();
-            if let Some(pd) = self.perf_data.as_mut() {
-                let snap = pd.sample(frame.procs.len(), threads);
-                // Warmup frames (first PDH collect) carry a bogus spike — keep them out of
-                // the history graphs; the headline stats still show them.
-                if snap.valid {
-                    self.perf_hist.push(&snap);
-                    // 8.1: keep the attribution ring aligned with the graph buckets.
-                    self.perf_hist.push_attr(frame.attr.clone());
+            if let Some(tx) = self.perf_req_tx.as_ref() {
+                let _ = tx.send(PerfReq {
+                    procs: frame.procs.len(),
+                    threads,
+                });
+            }
+            // Drain the latest reply, if one landed since the last frame.
+            if let Some(m) = self.perf_mailbox.as_ref() {
+                if let Ok(mut g) = m.lock() {
+                    if let Some(reply) = g.take() {
+                        // Warmup frames (first PDH collect) carry a bogus spike — keep them
+                        // out of the history graphs; the headline stats still show them.
+                        if reply.snap.valid {
+                            self.perf_hist.push(&reply.snap);
+                            // 8.1: keep the attribution ring aligned with the graph buckets.
+                            self.perf_hist.push_attr(frame.attr.clone());
+                        }
+                        self.perf_statics = Some(reply.statics);
+                        self.perf_snap = Some(reply.snap);
+                    }
                 }
-                self.perf_snap = Some(snap);
             }
         }
         // 8.3 + 8.4a: refresh the user-mode sensor bridge every 2nd frame (P5 cadence)
@@ -7694,7 +7736,7 @@ impl Render for ProcessesView {
             // same slim-scrollbar pattern as the other tabs.
             let items = performance::sidebar_items(
                 self.perf_snap.as_ref(),
-                self.perf_data.as_ref(),
+                self.perf_statics.as_ref(),
                 &self.perf_hist,
             );
             let mut sidebar_rows = div()
@@ -8036,7 +8078,7 @@ impl Render for ProcessesView {
                                     self.perf_sel,
                                     self.perf_snap.as_ref(),
                                     &self.perf_hist,
-                                    self.perf_data.as_ref(),
+                                    self.perf_statics.as_ref(),
                                     &self.sensors_snap,
                                     self.cpu_view,
                                     &self.gpu_slots,
@@ -12806,7 +12848,7 @@ mod performance_tests {
             win.draw();
             d0 = win
                 .read(|v, _| {
-                    v.perf_data
+                    v.perf_statics
                         .as_ref()
                         .and_then(|d| d.disks.iter().find(|x| x.index == 0).cloned())
                 });
@@ -12835,18 +12877,22 @@ mod performance_tests {
             v.perf_hist.mem_total = 8.0e9 as u64;
             cx.notify();
         });
-        // perf_data is lazily constructed inside apply_frame while the tab is active.
-        for _ in 0..2 {
+        // perf statics arrive from the worker mailbox while the tab is active — pump
+        // frames until they land (bounded wait; round 52 worker handoff).
+        for _ in 0..30 {
             win.update(|v, _, cx| {
                 v.apply_frame(synthetic_frame(vec![sproc(999_102, 4, "perf-drive.exe", false)]));
                 cx.notify();
             });
-            std::thread::sleep(std::time::Duration::from_millis(1100));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if win.read(|v, _| v.perf_statics.is_some()) {
+                break;
+            }
         }
         win.draw();
         let hw = win
             .read(|v, _| {
-                v.perf_data.as_ref().map(|d| {
+                v.perf_statics.as_ref().map(|d| {
                     (
                         d.mem_hw.installed_bytes,
                         d.mem_hw.speed_mts,
@@ -13031,20 +13077,24 @@ mod performance_tests {
             v.active_page = "Performance".to_string();
             cx.notify();
         });
-        for _ in 0..2 {
+        // Round 52: the PDH layer builds + samples on the worker thread, so the first
+        // snapshot lands asynchronously — pump frames until both a snapshot and a valid
+        // history sample exist (bounded wait; R6: never hang the suite).
+        let (mut has_snap, mut hist_len) = (false, 0usize);
+        for _ in 0..30 {
             win.update(|v, _, cx| {
                 v.apply_frame(synthetic_frame(vec![sproc(999_101, 4, "perf-drive.exe", false)]));
                 cx.notify();
             });
-            std::thread::sleep(std::time::Duration::from_millis(1100));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            (has_snap, hist_len) = win.read(|v, _| (v.perf_snap.is_some(), v.perf_hist.cpu.len()));
+            if has_snap && hist_len >= 1 {
+                break;
+            }
         }
         win.draw();
-        let (has_snap, items, hist_len) = win.read(|v, _| {
-            (
-                v.perf_snap.is_some(),
-                performance::sidebar_items(v.perf_snap.as_ref(), v.perf_data.as_ref(), &v.perf_hist).len(),
-                v.perf_hist.cpu.len(),
-            )
+        let items = win.read(|v, _| {
+            performance::sidebar_items(v.perf_snap.as_ref(), v.perf_statics.as_ref(), &v.perf_hist).len()
         });
         assert!(has_snap, "perf snapshot never sampled");
         assert!(items >= 2, "sidebar has only {} items", items);

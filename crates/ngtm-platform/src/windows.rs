@@ -14,10 +14,11 @@
 //!   `GetProcessMemoryInfo`. Fully documented; processes that cannot be opened (protected,
 //!   SYSTEM) get zeroed counters there.
 //!
-//! Disk IO counters and friendly names are queried per process on both paths (`OpenProcess` +
-//! `GetProcessIoCounters`/`QueryFullProcessImageNameW` + `CloseHandle`); processes that cannot
-//! be opened get zeroed IO and fall back to the raw exe name — one bad PID never fails the tick
-//! (docs/risks.md R6).
+//! Disk IO counters come from the NT record itself (0xD0..0xF8, empirically verified against
+//! `GetProcessIoCounters` — round 52 removed the cross-tick `OpenProcess` handle cache); the
+//! Toolhelp fallback still opens per process. Friendly names are cached per (pid, create_time)
+//! and query a transient handle only on a miss; processes that cannot be opened fall back to
+//! the raw exe name — one bad PID never fails the tick (docs/risks.md R6).
 
 use ngtm_core::{ProcCounters, SystemCounters};
 use std::collections::{HashMap, HashSet};
@@ -123,6 +124,19 @@ struct NT_SYSTEM_PROCESS_INFORMATION {
     _opaque: [u64; 5],
     /// Verified 99/99 against `K32GetProcessMemoryInfo::WorkingSetSize` (build 26100).
     working_set_size: u64, // 0x90
+    /// 0x98..0xD0: pool/pagefile counters (undocumented region — deliberately not decoded).
+    _opaque2: [u64; 7],
+    /// IO-counter block — empirically verified on build 26100 (`nt_io_offset_discovery`):
+    /// six u64s matching the `IO_COUNTERS` tuple in order (read/write/other operation
+    /// counts, then read/write/other transfer bytes). Value-bracketed against
+    /// `GetProcessIoCounters` on a live process; this is what removed the per-tick
+    /// `OpenProcess` handle cache (round 52).
+    io_read_ops: u64,    // 0xD0
+    io_write_ops: u64,   // 0xD8
+    io_other_ops: u64,   // 0xE0
+    io_read_bytes: u64,  // 0xE8 ReadTransferCount
+    io_write_bytes: u64, // 0xF0 WriteTransferCount
+    io_other_bytes: u64, // 0xF8 OtherTransferCount
 }
 
 /// Bytes the last successful query actually needed (docs P4). The next buffer starts at the
@@ -192,135 +206,49 @@ fn nt_wide_to_string(s: &NT_UNICODE_STRING, base: *const u8, end: *const u8) -> 
     unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(s.buffer, chars)) }
 }
 
-/// Per-PID extras that still need an open handle: IO counters and the friendly name.
-/// Protected/SYSTEM processes refuse `OpenProcess` — they get zeroed IO and no friendly name
-/// (exe-name fallback), exactly like the Toolhelp path (R6/R7: graceful).
+/// Per-PID friendly-name path (round 52: the NT record now carries the IO counters, so the
+/// friendly name is the only thing that still needs a handle — and only on a per-pid cache
+/// miss: a transient open/query/close, no cross-tick cache).
+///
+/// Protected/SYSTEM processes refuse `OpenProcess` — they get no friendly name (exe-name
+/// fallback), exactly like the Toolhelp path (R6/R7: graceful).
 ///
 /// Private usage is deliberately NOT here: it moved to the on-demand Details handle
 /// (`process_details::details_of_pid`) — the per-tick `GetProcessMemoryInfo` ran for every
 /// process but displayed nowhere except the Details page (docs P2, ~0.45 ms/tick).
 ///
-/// IO handles are cached across ticks (S1, final sweep): the open+close syscall pair was
-/// ~0.18 ms/tick of the IO core; one handle per live pid turns the per-tick cost into a pure
-/// query. See `io_handle_for` for the safety argument.
-///
 /// `create_time` is the record-decoded creation time (FILETIME ticks), used as the pid-reuse
 /// guard for the per-pid friendly-name cache: a hit with a *different* creation time means the
 /// pid was recycled and the cache must be re-queried, not trusted (docs P1).
-fn per_process_extras(pid: u32, create_time: u64) -> (u64, u64, Option<String>) {
-    let h = io_handle_for(pid);
-    if bad_handle(h) {
-        return (0, 0, None);
+fn nt_friendly(pid: u32, create_time: u64) -> Option<String> {
+    // Cache-hit check first: a hit does no handle work at all.
+    if create_time != 0 {
+        if let Ok(cache) = friendly_by_pid().lock() {
+            if let Some((ct, name)) = cache.get(&pid) {
+                if *ct == create_time {
+                    return name.clone();
+                }
+            }
+        }
     }
-    // SAFETY: plain Win32 calls with documented contracts; the handle belongs to the cache
-    // (pruning owns its lifetime) and must NOT be closed here.
-    let mut io: IO_COUNTERS = unsafe { mem::zeroed() };
-    let io_ok = unsafe { GetProcessIoCounters(h, &mut io) } != 0;
-    if !io_ok {
-        // Process exited or access revoked mid-tick: retire the handle so a later tick opens
-        // fresh (the pid leaves the table anyway; pruning would catch it — this is belt-and-
-        // suspenders for the same-tick case).
-        drop_io_handle(pid);
-        // Audit C2: h is CLOSED now — never touch it again this tick (use-after-close on a
-        // recycled kernel handle is UB at the handle-table level).
-        return (0, 0, None);
-    }
-    // P1: friendly-cache hits need no handle work; a miss queries the path via this handle.
-    let friendly = friendly_cached(pid, create_time, h);
-    (
-        if io_ok { io.ReadTransferCount } else { 0 },
-        if io_ok { io.WriteTransferCount } else { 0 },
-        friendly,
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Cross-tick IO handle cache (S1, docs/telemetry-perf-review.md "Final sweep")
-// ---------------------------------------------------------------------------
-//
-// Measured: the per-tick IO core (open + GetProcessIoCounters + close x ~210 procs) cost
-// 0.384 ms, of which the open/close syscall pair alone was 0.178 ms. Holding one handle per
-// live pid cuts the tick cost to the pure query (~0.167 ms). Both safety questions were
-// probed empirically (telprof M10/Z) before building this:
-//
-// - Zombie check: an exited process whose handle we hold does NOT reappear in the NT table,
-//   so pruning against the live pid set releases it (CloseHandle) the moment it leaves.
-// - Pid reuse: the kernel keeps the process object (and its pid) alive until the last handle
-//   closes, so a pid cannot be recycled while its handle is cached — (pid -> handle) is
-//   exact by construction; no per-tick validation syscall needed.
-//
-// R6: every failure path degrades to zeros / a fresh open, never a failed tick.
-
-/// pid -> held process handle (IO counters; also serves the friendly-name path query).
-static IO_HANDLES: OnceLock<Mutex<HashMap<u32, SendHandle>>> = OnceLock::new();
-
-/// Raw `HANDLE`s are not `Send`/`Sync`. Sound here: the cache only ever moves a handle
-/// between lock sections on the sampler thread (one owner per entry; closes happen under
-/// the same lock or in the single-threaded prune).
-#[derive(Clone, Copy)]
-struct SendHandle(HANDLE);
-unsafe impl Send for SendHandle {}
-unsafe impl Sync for SendHandle {}
-
-fn io_handles() -> &'static Mutex<HashMap<u32, SendHandle>> {
-    IO_HANDLES.get_or_init(Default::default)
-}
-
-/// Lock with poison recovery: the critical sections below cannot panic mid-mutation, so a
-/// poisoned lock still holds consistent data (R6: degrade, never fail the tick).
-#[inline]
-fn io_lock() -> std::sync::MutexGuard<'static, HashMap<u32, SendHandle>> {
-    io_handles().lock().unwrap_or_else(|p| p.into_inner())
-}
-
-/// Peek without opening (test/diagnostic helper).
-#[cfg(test)]
-fn io_handle_cached(pid: u32) -> Option<HANDLE> {
-    io_lock().get(&pid).map(|h| h.0)
-}
-
-/// The cached handle for `pid`, opening + caching one on a miss. Null/invalid on open failure
-/// (protected processes — R6/R7 graceful). Callers must NOT close it; pruning owns lifetime.
-fn io_handle_for(pid: u32) -> HANDLE {
-    if let Some(&h) = io_lock().get(&pid) {
-        return h.0;
-    }
-    // SAFETY: OpenProcess with the documented contract; a failed open returns invalid and is
-    // never cached. The fresh handle goes straight into the cache (poison-recovering lock).
+    // Miss: transient handle, closed before returning (the old cross-tick IO_HANDLES cache
+    // existed only for the per-tick IO query, which the NT record now serves directly).
+    // SAFETY: OpenProcess with the documented contract; a failed open returns invalid.
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if bad_handle(h) {
-        return h;
+        return None;
     }
-    io_lock().insert(pid, SendHandle(h));
-    h
+    let name = friendly_cached(pid, create_time, h);
+    // SAFETY: this call opened the handle; closing it here is the only close path.
+    unsafe { CloseHandle(h) };
+    name
 }
 
-/// Remove + close one pid's handle (query failed: the process is gone or access revoked).
-fn drop_io_handle(pid: u32) {
-    if let Some(h) = io_lock().remove(&pid) {
-        // SAFETY: the cache owned this handle; closing it here is the only close path.
-        unsafe { CloseHandle(h.0); }
-    }
-}
-
-/// Close + evict handles for pids no longer in the snapshot (bounded ~pid-count growth).
-fn prune_io_handles(live: &HashSet<u32>) {
-    io_lock().retain(|pid, h| {
-        if live.contains(pid) {
-            true
-        } else {
-            // SAFETY: the cache owned this handle; the pid left the table, so the process is
-            // gone (or exiting) — closing releases the object and any retained memory.
-            unsafe { CloseHandle(h.0); }
-            false
-        }
-    });
-}
-
-/// Snapshot the whole process table with one NT call. Memory, CPU time and thread counts come
-/// from the record itself — which is why protected/SYSTEM processes (lsass, dwm, MsMpEng, ...)
-/// show real values here where the per-process Toolhelp reads cannot open them. IO counters,
-/// IO counters and friendly names still need `OpenProcess` per PID (R6/R7: graceful zeros).
+/// Snapshot the whole process table with one NT call. Memory, CPU time, thread counts and IO
+/// counters come from the record itself — which is why protected/SYSTEM processes (lsass, dwm,
+/// MsMpEng, ...) show real values here where the per-process Toolhelp reads cannot open them.
+/// Only the friendly name still needs a transient `OpenProcess` (cache miss only; R6/R7:
+/// graceful).
 /// Private usage is read on demand by the Details page instead (P2).
 /// `None` when NT refuses or the chain fails to decode — the caller falls back to Toolhelp.
 fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
@@ -351,8 +279,7 @@ fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
                 // "[System Process]" — match it so both paths are indistinguishable.
                 name = "[System Process]".to_string();
             }
-            let (read_bytes, write_bytes, friendly) =
-                per_process_extras(pid, rec.create_time.max(0) as u64);
+            let friendly = nt_friendly(pid, rec.create_time.max(0) as u64);
             out.push(ProcCounters {
                 pid,
                 ppid,
@@ -361,8 +288,8 @@ fn snapshot_processes_nt() -> Option<Vec<ProcCounters>> {
                 threads: rec.number_of_threads,
                 user_ticks: rec.user_time.max(0) as u64,
                 kernel_ticks: rec.kernel_time.max(0) as u64,
-                read_bytes,
-                write_bytes,
+                read_bytes: rec.io_read_bytes,
+                write_bytes: rec.io_write_bytes,
                 working_set: rec.working_set_size,
                 create_time: rec.create_time.max(0) as u64,
                 visible: false, // filled by snapshot_processes from the EnumWindows pass
@@ -680,7 +607,6 @@ pub fn snapshot_processes() -> Vec<ProcCounters> {
     }
     let live: HashSet<u32> = out.iter().map(|p| p.pid).collect();
     prune_friendly_by_pid(&live);
-    prune_io_handles(&live);
     out
 }
 
@@ -721,6 +647,10 @@ fn nt_records_pass(nt: &[ProcCounters], tl: &[ProcCounters]) -> bool {
     let mut ws_ok = 0usize;
     let mut ct_checked = 0usize;
     let mut ct_ok = 0usize;
+    // Round 52: the record-decoded IO block (0xD0..0xF8) is also gated — a future build that
+    // shifts it fails here and the session keeps the documented Toolhelp path (R3).
+    let mut io_checked = 0usize;
+    let mut io_ok = 0usize;
     for t in tl {
         if let Some(n) = nt_map.get(&t.pid) {
             overlap += 1;
@@ -739,6 +669,21 @@ fn nt_records_pass(nt: &[ProcCounters], tl: &[ProcCounters]) -> bool {
                     ct_ok += 1;
                 }
             }
+            // IO pairs Toolhelp could read (both sides are GetProcessIoCounters-class counters,
+            // monotonic; the NT snapshot runs second, so drift is one-directional). Protected
+            // processes read 0/0 on the Toolhelp side and are skipped (NT now reports real
+            // values for them — a correctness win, not a mismatch).
+            if t.read_bytes + t.write_bytes > 0 {
+                io_checked += 1;
+                let drift = n
+                    .read_bytes
+                    .saturating_sub(t.read_bytes)
+                    .saturating_add(n.write_bytes.saturating_sub(t.write_bytes));
+                let tol = (t.read_bytes + t.write_bytes).div_ceil(5).max(8 << 20);
+                if drift <= tol {
+                    io_ok += 1;
+                }
+            }
         }
     }
     if overlap * 10 < tl.len() * 9 {
@@ -749,6 +694,9 @@ fn nt_records_pass(nt: &[ProcCounters], tl: &[ProcCounters]) -> bool {
     }
     if ct_checked > 0 && ct_ok * 5 < ct_checked * 3 {
         return false; // <60% creation-time agreement: the 0x20 field is suspect
+    }
+    if io_checked >= 3 && io_ok * 5 < io_checked * 4 {
+        return false; // <80% IO agreement: the 0xD0..0xF8 block is suspect
     }
     true
 }
@@ -1400,6 +1348,93 @@ mod tests {
         }
     }
 
+    /// Round 52: empirical IO-counter offset discovery in the NT record (build 26100).
+    /// Dumps every u64 candidate after the verified 0x90 WorkingSetSize field for this
+    /// process's record and brackets each against `GetProcessIoCounters` taken before and
+    /// after the NT query (the test process is idle; any drift lands inside the bracket).
+    /// Read-only and bounds-checked throughout (R3/R6).
+    #[test]
+    #[ignore = "Round 52 NT IO offset discovery"]
+    fn nt_io_offset_discovery() {
+        let me = std::process::id();
+        let gt = |h: HANDLE| -> IO_COUNTERS {
+            let mut io: IO_COUNTERS = unsafe { mem::zeroed() };
+            assert_ne!(unsafe { GetProcessIoCounters(h, &mut io) }, 0);
+            io
+        };
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, me) };
+        assert!(!bad_handle(h), "cannot open self for IO ground truth");
+        let before = gt(h);
+        let buf = query_system_process_information().expect("NT query failed");
+        let after = gt(h);
+        unsafe { CloseHandle(h) };
+        let base = buf.as_ptr() as usize;
+        let end = base + buf.len();
+        let r_u32 = |o: usize| -> u32 {
+            if o + 4 <= buf.len() {
+                unsafe { ((base + o) as *const u32).read_unaligned() }
+            } else {
+                u32::MAX
+            }
+        };
+        let r_u64 = |o: usize| -> u64 {
+            if o + 8 <= buf.len() {
+                unsafe { ((base + o) as *const u64).read_unaligned() }
+            } else {
+                u64::MAX
+            }
+        };
+        println!(
+            "pid={me} before ro={} wo={} oo={} rt={} wt={} ot={} | after rt={} wt={}",
+            before.ReadOperationCount,
+            before.WriteOperationCount,
+            before.OtherOperationCount,
+            before.ReadTransferCount,
+            before.WriteTransferCount,
+            before.OtherTransferCount,
+            after.ReadTransferCount,
+            after.WriteTransferCount
+        );
+        let in_bracket = |v: u64, lo: u64, hi: u64| v >= lo && v <= hi;
+        // Walk the chain to this process's record.
+        let mut cur = base;
+        let mut found = false;
+        loop {
+            if cur + 0x60 > end {
+                break;
+            }
+            let pid = r_u32(cur - base + 0x50);
+            let off = r_u32(cur - base) as usize;
+            if pid == me {
+                found = true;
+                println!("rec_size={off}");
+                for o in (0x90..0x160).step_by(8) {
+                    let v = r_u64(cur - base + o);
+                    let mut tag = String::new();
+                    if in_bracket(v, before.ReadTransferCount, after.ReadTransferCount.max(before.ReadTransferCount)) {
+                        tag = " <== READ_TRANSFER?".into();
+                    } else if in_bracket(v, before.WriteTransferCount, after.WriteTransferCount.max(before.WriteTransferCount)) {
+                        tag = " <== WRITE_TRANSFER?".into();
+                    } else if in_bracket(v, before.ReadOperationCount, after.ReadOperationCount.max(before.ReadOperationCount)) {
+                        tag = " <== READ_OP?".into();
+                    } else if in_bracket(v, before.WriteOperationCount, after.WriteOperationCount.max(before.WriteOperationCount)) {
+                        tag = " <== WRITE_OP?".into();
+                    }
+                    println!("  +0x{o:03x}: {v:>20}{tag}");
+                }
+                break;
+            }
+            if off == 0 {
+                break;
+            }
+            match cur.checked_add(off) {
+                Some(n) if n < end => cur = n,
+                _ => break,
+            }
+        }
+        assert!(found, "self record not found in NT table");
+    }
+
     /// Compile-time guard: the record struct must reproduce the empirically verified offsets
     /// (build 26100, `nt_offset_discovery`). A refactor that shifts any field fails here
     /// before a wrong decode can ship.
@@ -1432,7 +1467,13 @@ mod tests {
         assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, handle_count), 0x60);
         assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, session_id), 0x64);
         assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, working_set_size), 0x90);
-        assert_eq!(mem::size_of::<NT_SYSTEM_PROCESS_INFORMATION>(), 0x98);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, io_read_ops), 0xD0);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, io_write_ops), 0xD8);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, io_other_ops), 0xE0);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, io_read_bytes), 0xE8);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, io_write_bytes), 0xF0);
+        assert_eq!(offset_of!(NT_SYSTEM_PROCESS_INFORMATION, io_other_bytes), 0xF8);
+        assert_eq!(mem::size_of::<NT_SYSTEM_PROCESS_INFORMATION>(), 0x100);
     }
 
     /// The pid-keyed friendly cache (P1): same creation time -> exact hit; pid reuse with a
@@ -1458,96 +1499,43 @@ mod tests {
         }
     }
 
-    /// S1: the IO handle cache reuses one open per pid; the handle provably refers to the
-    /// expected process; drop + re-open work.
+    /// Round 52: the NT record's IO block (0xD0..0xF8) decodes to the same counters as
+    /// `GetProcessIoCounters` for a live process. Counters are monotonic and the record walk
+    /// runs between the two bracketing reads, so the decoded values must land inside the
+    /// bracket. This is the live gate for the empirical offsets behind
+    /// `nt_io_offset_discovery` (which also dumps the raw candidate block for re-verification).
     #[test]
-    fn io_handle_cache_reuses_and_validates() {
-        // Verify the handle's pid via NtQueryInformationProcess(ProcessBasicInformation):
-        // windows-sys 0.61 exports neither GetProcessIdOfHandle (absent from the MSVC stub
-        // lib too) nor a basic-info helper here, and ntdll is already linked in this module.
-        // Layout is the WDK-documented PROCESS_BASIC_INFORMATION (note: ExitStatus leads —
-        // UniqueProcessId sits at offset 32, NOT 0; reading offset 0 was this test's first bug).
-        #[link(name = "ntdll")]
-        extern "system" {
-            fn NtQueryInformationProcess(
-                process_handle: HANDLE,
-                process_information_class: u32,
-                process_information: *mut c_void,
-                process_information_length: u32,
-                return_length: *mut u32,
-            ) -> i32;
-        }
-        #[repr(C)]
-        struct ProcessBasicInfo {
-            exit_status: i32,      // 0x00
-            peb_base_address: u64, // 0x08
-            affinity_mask: u64,    // 0x10
-            base_priority: i32,    // 0x18
-            unique_process_id: u64,// 0x20
-            inherited_from_unique_process_id: u64, // 0x28
-        }
-        const PROCESS_BASIC_INFORMATION: u32 = 0;
-        let pid_of = |h: HANDLE| -> u32 {
-            let mut info: ProcessBasicInfo = unsafe { mem::zeroed() };
-            let mut ret = 0u32;
-            // SAFETY: class 0 writes the struct above (48 bytes) into the live zeroed local;
-            // the buffer length matches its size exactly.
-            let status = unsafe {
-                NtQueryInformationProcess(
-                    h,
-                    PROCESS_BASIC_INFORMATION,
-                    &mut info as *mut ProcessBasicInfo as *mut c_void,
-                    mem::size_of::<ProcessBasicInfo>() as u32,
-                    &mut ret,
-                )
-            };
-            if status != 0 {
-                return 0;
-            }
-            info.unique_process_id as u32
-        };
-        let pid = std::process::id();
-        let h1 = io_handle_for(pid);
-        assert!(!bad_handle(h1), "self handle must open");
-        let h2 = io_handle_for(pid);
-        assert_eq!(h1, h2, "second call must reuse the cached handle");
-        // The cached handle really refers to this process (S1 exactness, live-checked).
-        assert_eq!(pid_of(h1), pid, "cached handle refers to the wrong process");
-        // Drop removes the entry; a later call opens fresh.
-        drop_io_handle(pid);
-        assert!(io_handle_cached(pid).is_none(), "dropped entry must be gone");
-        let h3 = io_handle_for(pid);
-        assert!(!bad_handle(h3), "re-open after drop must work");
-        // Cached query agrees with a fresh open+query on the same process (counters are
-        // cumulative: cached <= fresh, and the gap is one test's duration — tiny).
-        let q = |h: HANDLE| {
+    fn nt_io_block_matches_get_process_io_counters() {
+        let me = std::process::id();
+        let gt = |h: HANDLE| -> IO_COUNTERS {
             let mut io: IO_COUNTERS = unsafe { mem::zeroed() };
-            unsafe { GetProcessIoCounters(h, &mut io) };
-            (io.ReadTransferCount, io.WriteTransferCount)
+            assert_ne!(unsafe { GetProcessIoCounters(h, &mut io) }, 0);
+            io
         };
-        let cached = q(h3);
-        let h_fresh = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        assert!(!bad_handle(h_fresh));
-        let fresh = q(h_fresh);
-        unsafe { CloseHandle(h_fresh); }
-        drop_io_handle(pid); // tidy: leave no entry behind for parallel tests
-        assert!(fresh.0 >= cached.0 && fresh.0 - cached.0 < (64 << 20), "read counters diverged: {cached:?} vs {fresh:?}");
-        assert!(fresh.1 >= cached.1 && fresh.1 - cached.1 < (64 << 20), "write counters diverged: {cached:?} vs {fresh:?}");
-    }
-
-    /// S1: pruning against the live set evicts entries for pids no longer live. (The evicted
-    /// handle is closed inside the retain closure — deliberately not re-queried here: a closed
-    /// handle value could be reused by a parallel test's OpenProcess in the microsecond window,
-    /// making any post-close query flaky. The eviction contract is what the cache owns.)
-    #[test]
-    fn prune_io_handles_closes_evicted() {
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
-        assert!(!bad_handle(h));
-        let fake_pid = u32::MAX - 1;
-        io_lock().insert(fake_pid, SendHandle(h));
-        let live: HashSet<u32> = [std::process::id()].into_iter().collect();
-        prune_io_handles(&live);
-        assert!(io_handle_cached(fake_pid).is_none(), "evicted entry must be gone");
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, me) };
+        assert!(!bad_handle(h), "cannot open self");
+        let before = gt(h);
+        let snap = snapshot_processes_nt().expect("NT snapshot failed");
+        let after = gt(h);
+        // SAFETY: this call opened the handle; closing it here is the only close path.
+        unsafe { CloseHandle(h); }
+        let rec = snap.iter().find(|p| p.pid == me).expect("self missing from NT snapshot");
+        assert!(
+            rec.read_bytes >= before.ReadTransferCount
+                && rec.read_bytes <= after.ReadTransferCount.max(before.ReadTransferCount),
+            "read counters escaped the bracket: before={} rec={} after={}",
+            before.ReadTransferCount,
+            rec.read_bytes,
+            after.ReadTransferCount
+        );
+        assert!(
+            rec.write_bytes >= before.WriteTransferCount
+                && rec.write_bytes <= after.WriteTransferCount.max(before.WriteTransferCount),
+            "write counters escaped the bracket: before={} rec={} after={}",
+            before.WriteTransferCount,
+            rec.write_bytes,
+            after.WriteTransferCount
+        );
     }
 
     /// The P4 warm start: a successful query records its `ret_len`, and the next query starts

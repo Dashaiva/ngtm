@@ -194,3 +194,11 @@ Cross-tick IO handle cache landed: snapshot p50 1.22 -> 1.15 ms; --bench tick
 p50 1.19 -> 1.08-1.12 ms, p99 ~1.4; sampler tick 1.60 -> 1.55 ms. Suite 226/0/7.
 Footprint unchanged; handle count +~210 by design (pruned on pid exit).
 S2/S3 remain rejected as measured.
+
+**Round 52 (2026-12-14): S1 SUPERSEDED — handle cache REMOVED.** The NT record's IO block
+(0xD0..0xF8, empirically verified against `GetProcessIoCounters` — `nt_io_offset_discovery`
++ live bracket test) serves the IO counters with zero `OpenProcess` calls, so the +~210-
+handle cost is gone and protected processes gain real IO values. The layout self-check
+(gained an IO-agreement gate: <80% on Toolhelp-readable pairs flips the session to the
+Toolhelp path, R3). "PerfHist interning" stays rejected: the repo's own anatomy rates it
+pennies (~60-80 small Strings/s while the Performance tab is open).

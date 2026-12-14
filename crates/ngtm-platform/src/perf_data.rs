@@ -997,6 +997,31 @@ pub struct PerfSnapshot {
     pub valid: bool,
 }
 
+/// Round 52: the Performance tab's statics, cloned from the worker-owned [`PerfData`] and
+/// sent to the UI with every snapshot (the UI never touches PDH/WMI state).
+#[derive(Debug, Clone)]
+pub struct PerfStatics {
+    pub cpu: CpuInfo,
+    pub mem_hw: MemHardware,
+    pub disks: Vec<DiskInfo>,
+    pub nets: Vec<NetInfo>,
+    pub gpus: Vec<GpuInfo>,
+}
+
+/// One Performance-tab sampling request: the frame's totals only (no extra enumeration).
+#[derive(Clone, Copy)]
+pub struct PerfReq {
+    pub procs: usize,
+    pub threads: u32,
+}
+
+/// Worker → UI reply: one snapshot + the current statics. Latest-wins handoff: the worker
+/// overwrites the UI mailbox; the UI drains once per frame.
+pub struct PerfReply {
+    pub snap: PerfSnapshot,
+    pub statics: PerfStatics,
+}
+
 /// PDH item parse: stride 24 — szName PWSTR @0, u32 @8, pad, f64 @16 (empirical, see module
 /// docs). Returns `(name, value)` pairs; an unparseable buffer yields whatever parsed.
 unsafe fn read_pdh_array(h: PDH_HCOUNTER) -> Vec<(String, f64)> {
@@ -1256,7 +1281,9 @@ fn capacity_of(letter: char) -> u64 {
 }
 
 /// The Performance-tab data source: static device info + a long-lived PDH query.
-/// Single-threaded (UI view); one [`PerfData::sample`] per UI frame while the tab is open.
+/// Round 52: owned by the `ngtm-perf` worker thread (spawned on first tab visit) — the UI
+/// never touches PDH/WMI state; each [`PerfData::sample`] reply carries a [`PerfStatics`]
+/// clone for rendering.
 pub struct PerfData {
     pub cpu: CpuInfo,
     pub disks: Vec<DiskInfo>,
@@ -1276,6 +1303,7 @@ pub struct PerfData {
 /// Static memory-hardware facts (installed size, speed, slots, form factor),
 /// sourced from WMI once at startup. Any failed query degrades to zeros /
 /// "Unknown" — never a panic (R6/R7 rule).
+#[derive(Debug, Clone)]
 pub struct MemHardware {
     pub installed_bytes: u64,
     pub speed_mts: u32,
@@ -1719,6 +1747,17 @@ fn merge_gpu_extras(gpus: &mut [GpuInfo]) {
 }
 
 impl PerfData {
+    /// Round 52: clone the statics for the worker → UI handoff (sent with every snapshot).
+    pub fn statics(&self) -> PerfStatics {
+        PerfStatics {
+            cpu: self.cpu.clone(),
+            mem_hw: self.mem_hw.clone(),
+            disks: self.disks.clone(),
+            nets: self.nets.clone(),
+            gpus: self.gpus.clone(),
+        }
+    }
+
     pub fn new() -> PerfData {
         prewarm_disk_extras();
         let cpu = cpu_info();

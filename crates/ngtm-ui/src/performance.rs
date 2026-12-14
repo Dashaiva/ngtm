@@ -17,7 +17,7 @@ use gpui::{
 };
 use ngtm_core::flight::SpikeAttribution;
 use ngtm_core::sensors::{SensorKind, SensorSnapshot};
-use ngtm_platform::perf_data::{PerfData, PerfSnapshot};
+use ngtm_platform::perf_data::{PerfSnapshot, PerfStatics};
 use std::collections::{HashMap, VecDeque};
 
 use crate::tokens::{self, accents, Theme};
@@ -274,7 +274,7 @@ fn fmt_gb(bytes: u64) -> String {
 /// Sidebar rows in display order: CPU, Memory, disks (static list order), PDH NICs, GPUs.
 pub fn sidebar_items(
     snap: Option<&PerfSnapshot>,
-    data: Option<&PerfData>,
+    data: Option<&PerfStatics>,
     hist: &PerfHist,
 ) -> Vec<SidebarItem> {
     let mut out = Vec::new();
@@ -825,7 +825,7 @@ pub fn page(
     sel: PerfSel,
     snap: Option<&PerfSnapshot>,
     hist: &PerfHist,
-    data: Option<&PerfData>,
+    data: Option<&PerfStatics>,
     sensors: &SensorSnapshot,
     cpu_view: CpuView,
     gpu_slots: &[String; 4],
