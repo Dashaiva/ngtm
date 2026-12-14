@@ -1,0 +1,117 @@
+# NGTM release signing + publishing via SignPath Foundation (OSS free code signing).
+#
+# STATUS: skeleton — runs end-to-end for build/package; the SignPath steps activate
+# once the owner's SignPath Foundation application is approved. Then:
+#   1. Install the SignPath GitHub App (https://github.com/apps/signpath) on this repo.
+#   2. Create the repo secrets/vars (SignPath org -> project -> API token):
+#        secrets.SIGNPATH_API_TOKEN        (user with submitter permission)
+#        vars.SIGNPATH_ORGANIZATION_ID     (org name shown top-right in SignPath)
+#        vars.SIGNPATH_PROJECT_SLUG        (project slug, e.g. ngtm)
+#        vars.SIGNPATH_POLICY_SLUG         (release-signing policy slug)
+#   3. SignPath project: link the GitHub.com trusted build system; release-signing
+#      policy with trusted-build-system verification + origin verification,
+#      branch restricted to master.
+# Origin verification requires GitHub-hosted runners (runs-on: windows-latest ✓).
+
+name: release-sign
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-sign-release:
+    runs-on: windows-latest
+    permissions:
+      contents: write # create the GitHub release + upload assets
+      actions: read # artifact id handoff to the SignPath connector
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release exe
+        run: cargo build --release
+
+      # --- round 1: sign the exe itself, so the zip + installer carry a signed binary ---
+      - name: Upload exe for signing
+        id: upload-exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: ngtm-exe-unsigned
+          path: target/release/ngtm.exe
+
+      - name: Sign exe via SignPath
+        id: sign-exe
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Stage signed exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item signed/ngtm.exe dist/ngtm.exe
+
+      - name: Package portable zip + hashes
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}" -replace '^v', ''
+          if (-not $v) { $v = "0.0.0-dev" }
+          Compress-Archive -Path dist/ngtm.exe -DestinationPath "dist/NGTM-$v-portable.zip"
+          $h = (Get-FileHash "dist/NGTM-$v-portable.zip" -Algorithm SHA256).Hash
+          "$h  NGTM-$v-portable.zip" | Set-Content dist/SHA256SUMS.txt
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Compile installer (carries the signed exe)
+        shell: pwsh
+        run: & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer/NGTM.iss
+
+      # --- round 2: sign the installer itself ---
+      - name: Upload installer for signing
+        id: upload-setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: ngtm-setup-unsigned
+          path: dist/NGTM-*-setup.exe
+
+      - name: Sign installer via SignPath
+        id: sign-setup
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-setup
+
+      - name: Refresh hashes (installer changed after signing)
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem signed-setup -Filter "*setup*.exe" | Select-Object -First 1
+          Copy-Item $setup.FullName dist/
+          $h = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash
+          Add-Content dist/SHA256SUMS.txt "$h  $($setup.Name)"
+
+      - name: Create GitHub release with signed assets
+        shell: pwsh
+        env:
+          GH_TOKEN: *** github.token)
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag) { $tag = "v0.0.0-dev-$($env:GITHUB_RUN_ID)" }
+          gh release create $tag dist/NGTM-*-portable.zip dist/NGTM-*-setup.exe dist/SHA256SUMS.txt --title "NGTM $tag" --generate-notes

@@ -29,24 +29,32 @@ PATH (Inno Setup 6).
 - Per-user install (`{localappdata}\Programs\NGTM`) — **no admin rights**;
   the app only elevates on demand for service start/stop/restart (UAC retry, R7).
 - Desktop icon is an optional task; start-menu shortcut + uninstaller are standard.
-- The exe carries no version resource yet; the installer metadata carries the
-  version. Adding a Windows version resource to the exe is a planned refinement.
+- The exe carries a version resource (`crates\ngtm-app\ngtm.rc` VERSIONINFO,
+  1.0.0.0 — keep FILEVERSION/PRODUCTVERSION in lockstep with the release version).
 
 ## Owner blockers (surfaced, not guessed)
 
-1. **Code-signing certificate** — every artifact above is unsigned. Unsigned
-   installers/zips trigger SmartScreen warnings and some AV heuristics. Signing
-   needs a cert (OV or EV) from a CA; until then distribution stays informal.
-2. **Scoop bucket repo** — the manifest is ready but Scoop installs come from a
-   bucket repository (e.g. `OWNER_REPO/scoop-bucket`). Needs the owner's GitHub
-   (or other host) + push access; the manifest's `OWNER_REPO` placeholders and
-   the release-download URLs must then be filled in.
-3. **Update infrastructure** — Arke-style signed in-app updates need a release
+1. **Code signing - route chosen: SignPath Foundation (owner decision 2026-12-14).**
+   Free OSS signing: the cert is issued to SignPath Foundation (they vouch for the
+   repo-to-binary link; no personal ID needed). Status: application pending (owner
+   files at https://signpath.org/apply). Prereqs once approved:
+   - the repo must be accessible for their verification (currently PRIVATE -
+     likely needs to go public; owner decision);
+   - SignPath GitHub App installed on the repo + API token / org / project /
+     policy slugs wired into `.github/workflows/release-sign.yml` (skeleton
+     committed 2026-12-14; two-round signing: exe first, then the installer);
+   - release-signing policy with trusted-build-system + origin verification,
+     branch restricted to master. Until signing lands, artifacts stay unsigned
+     (SmartScreen prompts expected).
+2. **Scoop bucket repo** - the manifest is filled in for `Dashaiva/ngtm` v1.0.0
+   but Scoop installs come from a bucket repository; needs the owner's decision
+   on where that lives (e.g. `Dashaiva/scoop-bucket`).
+3. **Update infrastructure** - Arke-style signed in-app updates need a release
    feed (GitHub Releases or a static host) + a signing key the app trusts.
    Nothing in the app phones home today; this stays off until (1) and (2) land.
-4. **Inno Setup install decision** — compiling the installer requires installing
-   Inno Setup 6 on the build machine. Declined-by-default per owner policy
-   ("don't install" 2026-12-11): say the word and it goes in via winget.
+4. ~~**Inno Setup install decision**~~ - RESOLVED 2026-12-14: owner approved;
+   Inno Setup 6 installed via winget; `NGTM-1.0.0-setup.exe` built (iss flag
+   typo fixed: `skipifsourcedoesntexist`).
 
 ## Portable verification
 
