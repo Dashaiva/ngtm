@@ -362,6 +362,39 @@ temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metr
 - Suites: ui 257+1ign, platform 147+18ign, core 61+1ign, app 8. Release EXIT=0; deployed
   (pid 11024); owner visually confirmed the taskbar icon.
 
+## Round 47 (2026-12-14) — owner batch: quality review, minimize-to-tray, perf label, scroll-bleed, Startup toolbar
+
+- **LANDED (`27987f0`), all five owner items:**
+- **0. Quality review of round 46:** verdict solid; two accepted minor notes — fixed-buffer
+  (`PATH_BUF`) registry read degrades oversized values to "absent" (R6-safe, rare), and
+  tooltip anchors are hardcoded per control (fine for a fixed toolbar layout).
+- **1. Minimize to tray:** `settings.minimize_to_tray: bool` (default false; parse/to_string/
+  round-trip test), General toggle row #4. `shell.rs`: `MINIMIZE_TO_TRAY: AtomicBool` +
+  `set_minimize_to_tray`/`minimize_to_tray_enabled`; `apply_settings` mirrors the option in.
+  Shell msg loop switched from blocking `GetMessageW` to `MsgWaitForMultipleObjectsEx(250ms,
+  QS_ALLINPUT)` + `PeekMessageW(PM_REMOVE)` drain + iconic-poll: while on, `IsIconic &&
+  IsWindowVisible` → `ShowWindow(SW_HIDE)` (tray/hotkey `SW_RESTORE` path already existed).
+- **2. Perf refresh-interval button:** label now "Refresh interval" (was bare `window_label`),
+  tooltip "History window for the performance graphs — currently {label}" at (760,24).
+  `with_tip` generalized to `impl Into<String>`.
+- **3. Scroll-bleed defect (owner-reported):** gpui dispatches wheel to EVERY listener whose
+  hitbox contains the cursor (bubble phase) — the size-full settings layer caught it too.
+  Fix: `.on_scroll(|_,_,cx| cx.stop_propagation())` on the dialog layer; body still scrolls
+  (innermost-first). NOTE: gpui 0.3 name is `on_scroll` (`on_scroll_wheel` deprecated).
+- **4. Startup toolbar:** `pub(crate) startup_sel: Option<usize>`; rows take `selected` param,
+  left-click selects (accent wash, hover suppressed on selected), reload clears. Toolbar
+  (Startup page, right of pill): Enable/Disable/Delete/Open file location, ids
+  `("startup-toolbar", 0..4)`, tooltips, anchors 520/610/700/800 @ y=24. Gating via
+  `startup_btn_enabled(row, btn)` mirrors menu: no sel = all inert; RunOnce (empty
+  approved_subkey) greys Enable/Disable; Delete/Open always live when a row is selected.
+  Actions reuse `startup_toggle`/`startup_delete_prompt`/`startup_open_location`.
+- Tests added: `startup_toolbar_availability_mirrors_menu_gating`,
+  `startup_selection_state_round_trips`, `minimize_to_tray_mirror_round_trips`.
+  Suites: ui 259+1ign, platform 148+18ign, core 61+1ign, app 8. Release EXIT=0; deployed
+  (pid 19916). FLAKE NOTE: two parallel `cargo test -p ngtm-ui` runs died at ~175/260 with
+  no panic output ("test exited abnormally"); third parallel + full serial run green —
+  harness race, not logic; re-run serial if it recurs.
+
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
 - **7.1 suspend/resume LANDED (69e6863):** platform `suspend.rs` — dynamic ntdll
