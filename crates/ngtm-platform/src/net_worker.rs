@@ -8,9 +8,9 @@
 //! messages), so calling it inline from the click handler killed the gpui frame pump
 //! (owner freeze, 2026-12-12, heartbeat-proven). The child runs an ETW
 //! real-time session against `Microsoft-Windows-Kernel-Network`, aggregates per-pid byte
-//! counters, and appends cumulative `NET <pid> <sent> <recv>` lines to a temp file ~1 Hz.
-//! The parent tails that file on a background thread and turns the deltas into
-//! [`ngtm_core::NetRates`] snapshots for the UI.
+//! counters, and appends per-window `NET <pid> <sent> <recv>` delta lines (active pids
+//! only — audit C3) ~1 Hz. The parent tails that file on a background thread and turns
+//! the windows into [`ngtm_core::NetRates`] snapshots for the UI.
 //!
 //! Lifecycle guarantees:
 //! - **Orphan safety:** the child checks the parent's liveness every 500 ms and exits on
@@ -43,9 +43,6 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::Etw::*;
 use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject};
-
-/// `OpenProcess` right needed purely for the liveness check.
-const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
 // ---------------------------------------------------------------------------
 // Pure decode helpers (unit-tested; the child and any future harness share them)
@@ -102,9 +99,10 @@ pub fn net_event_delta(id: u16, payload: &[u8]) -> Option<(u32, u64, u64)> {
 /// One parsed line of the worker's output file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerLine {
-    /// Cumulative byte counters for a pid since the child started:
+    /// Per-window byte deltas for a pid (audit C3: the child emits only the pids that
+    /// moved in the window, never the full historical set):
     /// `NET <pid> <sent_bytes> <recv_bytes>`.
-    Cumulative(u32, u64, u64),
+    Window(u32, u64, u64),
     /// A human-readable status line (`NETERR <msg>`), for the status bar (R7).
     Status(String),
 }
@@ -118,7 +116,7 @@ pub fn parse_worker_line(line: &str) -> Option<WorkerLine> {
             let pid = it.next()?.parse().ok()?;
             let sent = it.next()?.parse().ok()?;
             let recv = it.next()?.parse().ok()?;
-            Some(WorkerLine::Cumulative(pid, sent, recv))
+            Some(WorkerLine::Window(pid, sent, recv))
         }
         "NETERR" => {
             let msg = line["NETERR".len()..].trim().to_string();
@@ -141,22 +139,14 @@ pub enum NetUpdate {
     Status(String),
 }
 
-/// Pure rate math for the tail thread: deltas of the cumulative maps over `secs`, with
-/// first-seen pids contributing a zero rate for this window (their baseline is unknown —
-/// honest zero, never a spike).
-pub fn rates_from_cumulative(
-    cur: &HashMap<u32, (u64, u64)>,
-    prev: &HashMap<u32, (u64, u64)>,
-    secs: f64,
-) -> Vec<(u32, NetRates)> {
+/// Pure rate math for the tail thread (audit C3/m2): per-window deltas straight to
+/// Mbps. The child emits per-second deltas of the ACTIVE pids only, so there is no
+/// cumulative baseline to subtract and no first-seen special case.
+pub fn window_rates(window: &HashMap<u32, (u64, u64)>, secs: f64) -> Vec<(u32, NetRates)> {
     let secs = if secs > 0.0 { secs } else { 1.0 };
-    cur.iter()
-        .map(|(pid, (s, r))| {
-            let (ps, pr) = prev.get(pid).copied().unwrap_or((*s, *r));
-            let ds = s.saturating_sub(ps) as f64;
-            let dr = r.saturating_sub(pr) as f64;
-            (*pid, NetRates::from_bytes_delta(ds as u64, dr as u64, secs))
-        })
+    window
+        .iter()
+        .map(|(pid, (s, r))| (*pid, NetRates::from_bytes_delta(*s, *r, secs)))
         .collect()
 }
 
@@ -270,8 +260,13 @@ pub fn start_net_worker() -> Result<NetWorker, String> {
         crate::launch::arg_quote(&stopflag.display().to_string())
     );
     let exe_s = exe.display().to_string();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (tx, launch_rx) = mpsc::channel::<LaunchResult>();
     let launch_outfile = outfile.clone();
+    // Audit M1: ONE stop flag shared by the worker and the launch thread — cancelling a
+    // pending launch (UAC dialog still up) must abort the launch cleanly instead of
+    // leaking a child handle + an endless tail thread.
+    let launch_stop = std::sync::Arc::clone(&stop);
     let launch = std::thread::Builder::new()
         .name("ngtm-net-launch".into())
         .spawn(move || {
@@ -289,7 +284,13 @@ pub fn start_net_worker() -> Result<NetWorker, String> {
                     return;
                 }
             };
-            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            // Audit M1: stop() fired while the dialog was up — abandon the launch.
+            if launch_stop.load(Ordering::Relaxed) {
+                // SAFETY: the handle came from this thread's shell call; nothing else owns it.
+                unsafe { CloseHandle(child) };
+                return;
+            }
+            let stop = launch_stop;
             let (tail_tx, tail_rx) = mpsc::channel::<NetUpdate>();
             let tail_outfile = launch_outfile;
             let tail_stop = std::sync::Arc::clone(&stop);
@@ -343,12 +344,12 @@ pub fn start_net_worker() -> Result<NetWorker, String> {
         outfile,
         rx: dead_rx,
         launch_rx: Some(launch_rx),
-        stop: std::sync::Arc::new(AtomicBool::new(false)),
+        stop,
         join: None,
     })
 }
 
-/// Tail the child's output file: parse cumulative lines, emit rate snapshots ~1 Hz.
+/// Tail the child's output file: parse per-window delta lines, emit rate snapshots ~1 Hz.
 /// Runs on the `ngtm-net-tail` thread; exits when `stop` is set or the file becomes
 /// unreadable (the latter reports a status line first — R6/R7).
 fn tail_worker_file(outfile: &Path, stop: &std::sync::Arc<AtomicBool>, tx: Sender<NetUpdate>) {
@@ -377,8 +378,9 @@ fn tail_worker_file(outfile: &Path, stop: &std::sync::Arc<AtomicBool>, tx: Sende
     let _ = file.seek(SeekFrom::Start(0));
     let mut reader = BufReader::new(file);
     let mut line = String::new();
-    let mut cum: HashMap<u32, (u64, u64)> = HashMap::new();
-    let mut prev: HashMap<u32, (u64, u64)> = HashMap::new();
+    // Audit C3: the child emits per-window deltas of active pids only — accumulate the
+    // window, flush rates, clear. No cumulative maps, no dead-pid retention.
+    let mut window: HashMap<u32, (u64, u64)> = HashMap::new();
     let mut last_flush = Instant::now();
     let tick = Duration::from_millis(250);
     while !stop.load(Ordering::Relaxed) {
@@ -389,8 +391,10 @@ fn tail_worker_file(outfile: &Path, stop: &std::sync::Arc<AtomicBool>, tx: Sende
             }
             Ok(_) => {
                 match parse_worker_line(line.trim()) {
-                    Some(WorkerLine::Cumulative(pid, s, r)) => {
-                        cum.insert(pid, (s, r));
+                    Some(WorkerLine::Window(pid, s, r)) => {
+                        let e = window.entry(pid).or_insert((0, 0));
+                        e.0 = e.0.saturating_add(s);
+                        e.1 = e.1.saturating_add(r);
                     }
                     Some(WorkerLine::Status(m)) => {
                         if tx.send(NetUpdate::Status(m)).is_err() {
@@ -409,10 +413,10 @@ fn tail_worker_file(outfile: &Path, stop: &std::sync::Arc<AtomicBool>, tx: Sende
                 return;
             }
         }
-        if last_flush.elapsed() >= Duration::from_secs(1) && !cum.is_empty() {
+        if last_flush.elapsed() >= Duration::from_secs(1) && !window.is_empty() {
             let secs = last_flush.elapsed().as_secs_f64();
-            let rates = rates_from_cumulative(&cum, &prev, secs);
-            prev = cum.clone();
+            let rates = window_rates(&window, secs);
+            window.clear();
             last_flush = Instant::now();
             if tx.send(NetUpdate::Rates(rates)).is_err() {
                 return; // view gone
@@ -458,13 +462,17 @@ impl NetWorker {
 /// Stop a running worker: graceful-stop the child (flag file; the child unwinds its ETW
 /// session itself), join the tail thread, close handles, remove the temp files. Never
 /// fails the caller: every step tolerates an already-dead counterpart (R6). A pending
-/// worker (launch still up in the UAC dialog) gets the flag file too - if the launch
-/// still completes, the child sees it and exits on its own.
+/// worker (launch still up in the UAC dialog) sets the shared stop flag — the launch
+/// thread aborts itself (closing a late child) — and the flag file covers an already-
+/// spawned child.
+/// Audit M1: the wait/join used to run INLINE on the UI thread (up to 4 s); they now run
+/// on a detached cleanup thread.
 pub fn stop_net_worker(mut worker: NetWorker) {
     worker.stop.store(true, Ordering::Relaxed);
     let stopflag = worker.outfile.with_extension("stop");
     if worker.launch_rx.take().is_some() {
-        // Pending: no handle to wait on yet; the flag file is the child's stop signal.
+        // Pending: the shared stop flag aborts the launch thread; the flag file is the
+        // stop signal for a child that was already spawned.
         let _ = std::fs::write(&stopflag, b"");
         let _ = std::fs::remove_file(&worker.outfile);
         return;
@@ -475,23 +483,32 @@ pub fn stop_net_worker(mut worker: NetWorker) {
         // machine-wide (observed 2026-12-11: silent until reboot), so TerminateProcess is
         // only the fallback when the child does not exit in time.
         let _ = std::fs::write(&stopflag, b"");
-        let exited = unsafe { WaitForSingleObject(worker.child, 3000) } == WAIT_OBJECT_0;
-        if !exited {
-            unsafe {
-                TerminateProcess(worker.child, 0);
-                WaitForSingleObject(worker.child, 1000);
+    }
+    let child = worker.child;
+    let join = worker.join.take();
+    worker.child = std::ptr::null_mut();
+    let outfile = worker.outfile.clone();
+    // HANDLE is not Send: the raw value crosses as usize (same trick as LaunchedWorker).
+    let child_raw = child as usize;
+    std::thread::spawn(move || {
+        if child_raw != 0 {
+            let child = child_raw as HANDLE;
+            // SAFETY: bounded wait on our own child handle; terminate only on timeout.
+            let exited = unsafe { WaitForSingleObject(child, 3000) } == WAIT_OBJECT_0;
+            if !exited {
+                unsafe {
+                    TerminateProcess(child, 0);
+                    WaitForSingleObject(child, 1000);
+                }
             }
+            unsafe { CloseHandle(child) };
         }
-        unsafe {
-            CloseHandle(worker.child);
+        if let Some(j) = join {
+            let _ = j.join();
         }
-        worker.child = std::ptr::null_mut();
-    }
-    if let Some(j) = worker.join.take() {
-        let _ = j.join();
-    }
-    let _ = std::fs::remove_file(&worker.outfile);
-    let _ = std::fs::remove_file(&stopflag);
+        let _ = std::fs::remove_file(&outfile);
+        let _ = std::fs::remove_file(&stopflag);
+    });
 }
 
 /// True when the child process has exited on its own (crash, denied child start, ...).
@@ -514,10 +531,9 @@ pub fn net_worker_exited(worker: &NetWorker) -> bool {
 // Child side: the elevated collector (`ngtm --net-worker <outfile> <parent-pid> [stopflag]`)
 // ---------------------------------------------------------------------------
 
-/// Per-pid cumulative byte counters in the child: (sent, recv).
+/// Per-pid byte counters in the child for the CURRENT window: (sent, recv). Drained
+/// (mem::take) at every ~1 Hz flush — the emitted lines are per-window deltas (audit C3).
 static NET_MAP: OnceLock<Mutex<HashMap<u32, (u64, u64)>>> = OnceLock::new();
-/// Total classified events seen (for the no-events status line).
-static EVENT_COUNT: OnceLock<AtomicU64Alias> = OnceLock::new();
 /// Raw (non-empty) event records seen by the consumer - counts EVERY record, classified or
 /// not, so the status line can distinguish "provider delivered nothing" from "events arrived
 /// but no id matched" (the R3 payload-layout signal).
@@ -527,10 +543,6 @@ type AtomicU64Alias = std::sync::atomic::AtomicU64;
 
 fn net_map() -> &'static Mutex<HashMap<u32, (u64, u64)>> {
     NET_MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn event_count() -> &'static AtomicU64Alias {
-    EVENT_COUNT.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
 }
 
 fn raw_count() -> &'static AtomicU64Alias {
@@ -566,7 +578,6 @@ unsafe extern "system" fn record_callback(rec: *mut EVENT_RECORD) {
     let payload = unsafe { std::slice::from_raw_parts(r.UserData as *const u8, n) };
     let id = r.EventHeader.EventDescriptor.Id;
     if let Some((pid, sent, recv)) = net_event_delta(id, payload) {
-        event_count().fetch_add(1, Ordering::Relaxed);
         let mut map = net_map().lock().unwrap_or_else(|e| e.into_inner());
         let e = map.entry(pid).or_insert((0, 0));
         e.0 = e.0.saturating_add(sent);
@@ -584,62 +595,66 @@ pub fn run_net_worker_child(
     limit: Option<Duration>,
     stopflag: Option<&Path>,
 ) -> i32 {
-    let self_pid = std::process::id();
     let started = Instant::now();
 
+    // -- 0. Parent liveness handle (audit M1: opened ONCE with SYNCHRONIZE and polled —
+    // the old re-OpenProcess every 500 ms could succeed on a recycled pid).
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let parent_h = unsafe { OpenProcess(SYNCHRONIZE, 0, parent_pid) };
+
     // -- 1. Start a dedicated real-time session (proven recipe from the 4.1 spike) -----
+    // Audit m3: a #[repr(C)] stack struct guarantees EVENT_TRACE_PROPERTIES alignment
+    // (the old Vec<u8> cast relied on allocator luck) and drops the heap buffer.
+    #[repr(C)]
+    struct TraceBuf {
+        props: EVENT_TRACE_PROPERTIES,
+        name: [u16; 64],
+    }
     let mut start_err = 0u32;
     let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
-    let mut buf: Vec<u8> = Vec::new();
-    let mut name_ptr: *const u16 = std::ptr::null();
+    let mut tbuf: Option<TraceBuf> = None;
     for attempt in 0..5 {
-        let name = format!("NGTM-Net-{self_pid}-{attempt}");
-        let base = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+        let name = format!("NGTM-Net-{parent_pid}-{attempt}");
+        let mut b = TraceBuf {
+            props: unsafe { std::mem::zeroed() },
+            name: [0u16; 64],
+        };
         let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let name_bytes = name_w.len() * 2;
-        let mut b = vec![0u8; base + name_bytes + 2];
-        for (i, ch) in name_w.iter().enumerate() {
-            b[base + i * 2] = (ch & 0xFF) as u8;
-            b[base + i * 2 + 1] = (ch >> 8) as u8;
+        for (i, ch) in name_w.iter().enumerate().take(64) {
+            b.name[i] = *ch;
         }
-        let mut props: EVENT_TRACE_PROPERTIES = unsafe { std::mem::zeroed() };
-        props.Wnode.BufferSize = (base + name_bytes + 2) as u32;
-        props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        props.Wnode.ClientContext = 1; // QPC timestamps
-        props.BufferSize = 64; // KB per buffer
-        props.MinimumBuffers = 8;
-        props.MaximumBuffers = 64;
-        props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        props.LoggerNameOffset = base as u32;
-        props.LogFileNameOffset = 0;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                &props as *const EVENT_TRACE_PROPERTIES as *const u8,
-                b.as_mut_ptr(),
-                std::mem::size_of::<EVENT_TRACE_PROPERTIES>(),
-            );
-        }
-        buf = b;
-        name_ptr = unsafe { buf.as_ptr().add(base) } as *const u16;
+        let name_off =
+            (&b.name as *const u16 as usize) - (&b as *const TraceBuf as usize);
+        b.props.Wnode.BufferSize = std::mem::size_of::<TraceBuf>() as u32;
+        b.props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        b.props.Wnode.ClientContext = 1; // QPC timestamps
+        b.props.BufferSize = 64; // KB per buffer
+        b.props.MinimumBuffers = 8;
+        b.props.MaximumBuffers = 64;
+        b.props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        b.props.LoggerNameOffset = name_off as u32;
+        b.props.LogFileNameOffset = 0;
         let err = unsafe {
             StartTraceW(
                 &mut handle,
-                name_ptr,
-                buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                b.name.as_ptr(),
+                &mut b.props,
             )
         };
         start_err = err;
         if err == 0 || err != ERROR_ALREADY_EXISTS {
+            tbuf = Some(b);
             break;
         }
     }
-    if start_err != 0 {
+    let Some(mut tbuf) = tbuf else {
         let _ = append_line(
             outfile,
             &format!("NETERR kernel-network session start failed (error {start_err})"),
         );
         return 1;
-    }
+    };
+    let name_ptr = tbuf.name.as_ptr() as *const u16;
 
     // -- 2. Enable the provider ---------------------------------------------------------
     let enable_err =
@@ -648,7 +663,7 @@ pub fn run_net_worker_child(
         let _ =
             append_line(outfile, &format!("NETERR provider enable failed (error {enable_err})"));
         unsafe {
-            StopTraceW(handle, name_ptr, buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
+            StopTraceW(handle, name_ptr, &mut tbuf.props);
         }
         return 1;
     }
@@ -659,10 +674,11 @@ pub fn run_net_worker_child(
     lf.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
     lf.Anonymous2.EventRecordCallback = Some(record_callback);
     let consumer = unsafe { OpenTraceW(&mut lf) };
-    if consumer.Value == 0 {
+    // Audit C2: OpenTraceW fails with INVALID_PROCESSTRACE_HANDLE (u64::MAX), not 0.
+    if consumer.Value == u64::MAX {
         let _ = append_line(outfile, "NETERR real-time consumer attach failed");
         unsafe {
-            StopTraceW(handle, name_ptr, buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
+            StopTraceW(handle, name_ptr, &mut tbuf.props);
         }
         return 1;
     }
@@ -686,7 +702,7 @@ pub fn run_net_worker_child(
         }
     });
 
-    // -- 4. Stream cumulative counters to the output file ~1 Hz ----------------------------
+    // -- 4. Stream per-window deltas to the output file ~1 Hz -----------------------------
     let mut last_write = Instant::now() - Duration::from_secs(1);
     let mut warned = false;
     let mut warned_idle = false;
@@ -697,8 +713,10 @@ pub fn run_net_worker_child(
                 break;
             }
         }
-        // Orphan safety: the parent is gone (crash/kill/logout) -> exit cleanly.
-        if !parent_alive(parent_pid) {
+        // Orphan safety (audit M1): poll the parent handle opened at startup.
+        if parent_h.is_null()
+            || unsafe { WaitForSingleObject(parent_h, 0) } == WAIT_OBJECT_0
+        {
             break;
         }
         // Graceful stop: the parent drops a flag file; unwinding the session here keeps
@@ -709,15 +727,17 @@ pub fn run_net_worker_child(
             }
         }
         if last_write.elapsed() >= Duration::from_secs(1) {
-            let map = net_map().lock().unwrap_or_else(|e| e.into_inner());
+            // Audit C3: drain the map under the lock (mem::take) and emit only pids that
+            // actually moved — the old loop cloned+sorted every historical pid every
+            // second and retained dead pids forever (file + RAM growth).
+            let drained =
+                std::mem::take(&mut *net_map().lock().unwrap_or_else(|e| e.into_inner()));
             let mut out = String::new();
-            let mut pids: Vec<u32> = map.keys().copied().collect();
-            pids.sort_unstable();
-            for pid in pids {
-                let (s, r) = map[&pid];
-                out.push_str(&format!("NET {pid} {s} {r}\n"));
+            for (pid, (s, r)) in drained {
+                if s > 0 || r > 0 {
+                    out.push_str(&format!("NET {pid} {s} {r}\n"));
+                }
             }
-            drop(map);
             if !out.is_empty() {
                 let _ = append_lines(outfile, &out);
             } else if started.elapsed() >= Duration::from_secs(15) {
@@ -750,12 +770,19 @@ pub fn run_net_worker_child(
     // From here the ProcessTrace return is expected: mark it so the consumer thread does
     // not report a false "stopped early".
     expected_exit.store(true, Ordering::Relaxed);
+    // Audit M1: StopTraceW FIRST — that is what releases ProcessTrace; the old
+    // CloseTrace+join-before-StopTrace order could stall on ETW flush timers and hit the
+    // parent's terminate fallback.
+    unsafe {
+        StopTraceW(handle, name_ptr, &mut tbuf.props);
+    }
     unsafe {
         CloseTrace(consumer);
     }
     let _ = trace_thread.join();
-    unsafe {
-        StopTraceW(handle, name_ptr, buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
+    if !parent_h.is_null() {
+        // SAFETY: opened by this function at startup.
+        unsafe { CloseHandle(parent_h) };
     }
     0
 }
@@ -770,17 +797,6 @@ fn append_lines(outfile: &Path, data: &str) -> std::io::Result<()> {
     let mut f = OpenOptions::new().append(true).create(true).open(outfile)?;
     f.write_all(data.as_bytes())?;
     f.flush()
-}
-
-/// True while the given pid names a live process (the liveness probe for orphan safety).
-fn parent_alive(pid: u32) -> bool {
-    // SAFETY: process-id handle query; the returned handle (if any) is closed immediately.
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if h.is_null() {
-        return false;
-    }
-    unsafe { CloseHandle(h) };
-    true
 }
 
 #[cfg(test)]
@@ -827,7 +843,7 @@ mod tests {
     fn parse_worker_lines() {
         assert_eq!(
             parse_worker_line("NET 4242 1500 300"),
-            Some(WorkerLine::Cumulative(4242, 1500, 300))
+            Some(WorkerLine::Window(4242, 1500, 300))
         );
         assert_eq!(
             parse_worker_line("NETERR session start failed (error 5)"),
@@ -839,26 +855,20 @@ mod tests {
         assert_eq!(parse_worker_line("NETERR"), None, "empty status drops");
     }
 
+    /// Audit C3/m2: per-window deltas go straight to Mbps — no cumulative baseline, no
+    /// first-seen special case.
     #[test]
-    fn rates_from_cumulative_deltas_and_first_seen_baselines() {
-        let mut cur = HashMap::new();
-        cur.insert(1u32, (2_000_000u64, 500_000u64));
-        cur.insert(2u32, (1_000_000u64, 0u64));
-        let mut prev = HashMap::new();
-        prev.insert(1u32, (1_000_000u64, 500_000u64));
-        // pid 2 is first-seen: zero rate this window (baseline unknown, honest zero).
-        let rates = rates_from_cumulative(&cur, &prev, 1.0);
+    fn window_rates_convert_deltas_to_mbps() {
+        let mut window = HashMap::new();
+        window.insert(1u32, (2_000_000u64, 500_000u64));
+        let rates = window_rates(&window, 1.0);
         let m: HashMap<u32, NetRates> = rates.into_iter().collect();
-        // pid 1: +1 MB over 1 s = 8 Mbps sent; recv unchanged = 0.
-        assert!((m[&1].sent_mbps - 8.0).abs() < 0.01, "got {}", m[&1].sent_mbps);
-        assert_eq!(m[&1].recv_mbps, 0.0);
-        // pid 2: first seen -> zeros.
-        assert_eq!(m[&2].sent_mbps, 0.0);
-        // Counter reset saturates (never negative).
-        let mut cur2 = HashMap::new();
-        cur2.insert(1u32, (10u64, 10u64));
-        let rates2 = rates_from_cumulative(&cur2, &prev, 1.0);
-        assert_eq!(rates2[0].1.sent_mbps, 0.0);
+        // +2 MB over 1 s = 16 Mbps sent; 500 KB recv = 4 Mbps.
+        assert!((m[&1].sent_mbps - 16.0).abs() < 0.01, "got {}", m[&1].sent_mbps);
+        assert!((m[&1].recv_mbps - 4.0).abs() < 0.01, "got {}", m[&1].recv_mbps);
+        // Zero secs degrades to 1.0 (never divides by zero).
+        let r2 = window_rates(&window, 0.0);
+        assert!((r2[0].1.sent_mbps - 16.0).abs() < 0.01);
     }
 
     #[test]

@@ -69,11 +69,12 @@ pub struct Rule {
 // Value parsers (names + numbers; all degrade to None on junk).
 // ---------------------------------------------------------------------------
 
-/// Win32 priority-class names → values (idle/below-normal/normal/high/realtime).
+/// Win32 priority-class names → values (idle/below/above-normal/normal/high/realtime).
 pub fn priority_class(name: &str) -> Option<u32> {
     match name.trim().to_ascii_lowercase().as_str() {
         "idle" => Some(0x0040),
         "below_normal" | "belownormal" => Some(0x4000),
+        "above_normal" | "abovenormal" => Some(0x8000),
         "normal" => Some(0x0020),
         "high" => Some(0x0080),
         "realtime" | "real_time" => Some(0x0100),
@@ -105,7 +106,9 @@ pub fn parse_cpu_sets(spec: &str) -> Option<Vec<u32>> {
             let (Ok(a), Ok(b)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) else {
                 continue;
             };
-            if a <= b {
+            // Audit M5: cap the range — `0-999999999` from a malformed line must not
+            // OOM the process. 1024 is far above any real CPU id.
+            if a <= b && b <= 1024 {
                 out.extend(a..=b);
             }
         } else if let Ok(v) = token.parse::<u32>() {
@@ -121,14 +124,16 @@ pub fn parse_cpu_sets(spec: &str) -> Option<Vec<u32>> {
     }
 }
 
-/// Affinity mask: `0x…` hex or plain decimal.
+/// Affinity mask: `0x…` hex or plain decimal. Zero degrades to None (audit M5: a zero
+/// mask always fails SetProcessAffinityMask — better to drop the action than to apply it).
 pub fn parse_mask(spec: &str) -> Option<u64> {
     let spec = spec.trim();
-    if let Some(hex) = spec.strip_prefix("0x").or_else(|| spec.strip_prefix("0X")) {
+    let m = if let Some(hex) = spec.strip_prefix("0x").or_else(|| spec.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).ok()
     } else {
         spec.parse::<u64>().ok()
-    }
+    };
+    m.filter(|&m| m != 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -165,12 +170,27 @@ pub fn glob_match(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Case-insensitive substring (ASCII fast path: no heap allocation per match; audit M5).
+fn ci_contains(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.bytes().all(|b| b.is_ascii()) {
+        hay.as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        hay.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+    }
+}
+
 /// Does one rule match this process? All present keys must match (AND); no keys = no match.
 pub fn rule_matches(rule: &Rule, name: &str, path: Option<&str>, cmdline: Option<&str>) -> bool {
     let mut any = false;
     if let Some(m) = &rule.match_name {
         any = true;
-        if m.trim().to_ascii_lowercase() != name.trim().to_ascii_lowercase() {
+        // Audit M5: eq_ignore_ascii_case skips the per-match to_ascii_lowercase clones.
+        if !m.trim().eq_ignore_ascii_case(name.trim()) {
             return false;
         }
     }
@@ -184,18 +204,19 @@ pub fn rule_matches(rule: &Rule, name: &str, path: Option<&str>, cmdline: Option
     if let Some(m) = &rule.match_cmdline {
         any = true;
         match cmdline {
-            Some(c) if c.to_ascii_lowercase().contains(&m.to_ascii_lowercase()) => {}
+            Some(c) if ci_contains(c, m.trim()) => {}
             _ => return false,
         }
     }
     any
 }
 
-/// Indices of matching rules, in file order, deduplicated.
+/// Indices of matching rules, in file order. (`enumerate()` indices are already unique —
+/// the old `!out.contains(&i)` re-scan was dead weight; audit m2.)
 pub fn matching_rules(rules: &[Rule], name: &str, path: Option<&str>, cmdline: Option<&str>) -> Vec<usize> {
     let mut out = Vec::new();
     for (i, r) in rules.iter().enumerate() {
-        if rule_matches(r, name, path, cmdline) && !out.contains(&i) {
+        if rule_matches(r, name, path, cmdline) {
             out.push(i);
         }
     }
@@ -211,6 +232,9 @@ pub fn matching_rules(rules: &[Rule], name: &str, path: Option<&str>, cmdline: O
 pub fn parse_rules(text: &str) -> Vec<Rule> {
     let mut rules: Vec<Rule> = Vec::new();
     let mut cur: Option<Rule> = None;
+    // Audit C4: the `[governor]` section is governor config, never a rule — skip it
+    // explicitly so its keys can never leak into the rule list.
+    let mut skip_section = false;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
@@ -218,9 +242,15 @@ pub fn parse_rules(text: &str) -> Vec<Rule> {
         }
         if let Some(rest) = line.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
             if let Some(r) = cur.take() {
-                if !r.actions.is_empty() {
+                // Audit C4: power-only rules (power_plan / keep_awake, no actions) are
+                // real rules — the old `!actions.is_empty()` flush silently dropped them.
+                if !r.actions.is_empty() || r.power_plan.is_some() || r.keep_awake {
                     rules.push(r);
                 }
+            }
+            skip_section = rest.trim().eq_ignore_ascii_case("governor");
+            if skip_section {
+                continue;
             }
             cur = Some(Rule {
                 name: rest.trim().to_string(),
@@ -231,6 +261,9 @@ pub fn parse_rules(text: &str) -> Vec<Rule> {
                 power_plan: None,
                 keep_awake: false,
             });
+            continue;
+        }
+        if skip_section {
             continue;
         }
         if let Some(r) = cur.as_mut() {
@@ -271,7 +304,11 @@ pub fn parse_rules(text: &str) -> Vec<Rule> {
                     }
                     "power_plan" => r.power_plan = Some(val.to_string()),
                     "keep_awake" => {
-                        r.keep_awake = matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+                        // Audit nit: "on" accepted here too (governor.rs parity).
+                        r.keep_awake = matches!(
+                            val.trim().to_ascii_lowercase().as_str(),
+                            "true" | "1" | "yes" | "on"
+                        )
                     }
                     _ => {} // unknown key: degrade silently
                 }
@@ -279,7 +316,7 @@ pub fn parse_rules(text: &str) -> Vec<Rule> {
         }
     }
     if let Some(r) = cur {
-        if !r.actions.is_empty() {
+        if !r.actions.is_empty() || r.power_plan.is_some() || r.keep_awake {
             rules.push(r);
         }
     }
@@ -311,6 +348,7 @@ pub fn render_rules(rules: &[Rule]) -> String {
                     let name = match *v {
                         0x0040 => "idle",
                         0x4000 => "below_normal",
+                        0x8000 => "above_normal",
                         0x0020 => "normal",
                         0x0080 => "high",
                         0x0100 => "realtime",
@@ -387,9 +425,15 @@ mod tests {
         assert_eq!(parse_cpu_sets("0-3,8"), Some(vec![0, 1, 2, 3, 8]));
         assert_eq!(parse_cpu_sets("5,5,5"), Some(vec![5]));
         assert_eq!(parse_cpu_sets("junk"), None);
+        // Audit M5: malformed huge ranges degrade, never OOM.
+        assert_eq!(parse_cpu_sets("0-999999999"), None);
         assert_eq!(parse_mask("0xFFFF"), Some(0xFFFF));
         assert_eq!(parse_mask("255"), Some(255));
+        assert_eq!(parse_mask("0"), None, "zero mask degrades (always fails SetProcessAffinityMask)");
         assert_eq!(parse_mask("junk"), None);
+        // Audit M5: above_normal parses.
+        assert_eq!(priority_class("above_normal"), Some(0x8000));
+        assert_eq!(priority_class("AboveNormal"), Some(0x8000));
     }
 
     #[test]
@@ -468,6 +512,34 @@ cpu_sets = ???
         // Round-trip: render -> parse yields the same rules.
         let rendered = render_rules(&rules);
         assert_eq!(parse_rules(&rendered), rules);
+    }
+
+    /// Audit C4: power-only rules survive the flush; the [governor] section is never
+    /// parsed as a rule; keep_awake accepts "on" (governor parity).
+    #[test]
+    fn power_only_rules_survive_and_governor_section_skipped() {
+        let text = "\
+[governor]
+enabled = true
+threshold_pct = 50
+
+[plan-switch]
+match_name = game.exe
+power_plan = {FECF727C-5E3F-4F1E-9B46-1E3F5A2B8F6C}
+
+[awake]
+match_name = backup.exe
+keep_awake = on
+";
+        let rules = parse_rules(text);
+        assert_eq!(rules.len(), 2, "governor section skipped, power-only rules kept");
+        assert_eq!(rules[0].name, "plan-switch");
+        assert!(rules[0].actions.is_empty());
+        assert!(rules[0].power_plan.is_some());
+        assert_eq!(rules[1].name, "awake");
+        assert!(rules[1].keep_awake);
+        // Round-trips.
+        assert_eq!(parse_rules(&render_rules(&rules)), rules);
     }
 
     #[test]

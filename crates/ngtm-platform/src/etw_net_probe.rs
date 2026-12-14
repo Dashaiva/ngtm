@@ -191,13 +191,14 @@ fn probe_kernel_network() {
     lf.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
     lf.Anonymous2.EventRecordCallback = Some(record_callback);
     let consumer = unsafe { OpenTraceW(&mut lf) };
-    let open_err = if consumer.Value == 0 {
+    // Audit C2: OpenTraceW fails with INVALID_PROCESSTRACE_HANDLE (u64::MAX), not 0.
+    let open_err = if consumer.Value == u64::MAX {
         unsafe { windows_sys::Win32::Foundation::GetLastError() }
     } else {
         0
     };
     println!("OpenTraceW -> handle {} (err {open_err})", consumer.Value);
-    if consumer.Value == 0 {
+    if consumer.Value == u64::MAX {
         stop_session(&mut buf, handle, name_ptr);
         return;
     }

@@ -1,15 +1,15 @@
-//! Phase 7.5 â€” the opt-in smart-restraint governor: a PURE state machine deciding when a
+//! Phase 7.5 — the opt-in smart-restraint governor: a PURE state machine deciding when a
 //! background CPU hog gets demoted one priority step (never below Below Normal) and when it
-//! is restored. Zero OS calls, zero dependencies â€” the platform layer applies the decisions
+//! is restored. Zero OS calls, zero dependencies — the platform layer applies the decisions
 //! (see `ngtm_platform::restraint`), and the UI feeds it one frame per sampler tick.
 //!
-//! Semantics (roadmap Â§6 chunk 7.5):
+//! Semantics (roadmap §6 chunk 7.5):
 //! - Disabled by default; `[governor]` section of rules.ini opts in.
 //! - Trigger: a non-foreground, non-whitelisted pid at/over `threshold_pct` CPU for
 //!   `consecutive` consecutive ticks is demoted ONE step down the priority ladder.
 //! - Restore: immediately when the pid's CPU drops back under the threshold, when it
 //!   gains focus (foreground), or when it is whitelisted.
-//! - `dry_run` observes and logs only â€” it never emits a mutation op.
+//! - `dry_run` observes and logs only — it never emits a mutation op.
 //! - A bounded ring buffer keeps the last `LOG_CAP` events for the audit view.
 
 use std::collections::{HashMap, VecDeque};
@@ -20,6 +20,7 @@ pub fn step_down(class: u32) -> Option<u32> {
     match class {
         0x0100 => Some(0x0080), // Realtime -> High
         0x0080 => Some(0x0020), // High -> Normal
+        0x8000 => Some(0x0020), // Above Normal -> Normal (audit M4: was silently exempt)
         0x0020 => Some(0x4000), // Normal -> Below Normal
         _ => None,              // Below Normal / Idle / unknown: floor reached
     }
@@ -47,7 +48,7 @@ pub struct GovEntry {
 /// Governor configuration (`[governor]` keys in rules.ini; all optional, defaults below).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GovernorConfig {
-    /// Master switch â€” OFF unless the user opts in (roadmap: "Disabled by default").
+    /// Master switch — OFF unless the user opts in (roadmap: "Disabled by default").
     pub enabled: bool,
     /// Observe-and-log only: no mutation ops are emitted while true.
     pub dry_run: bool,
@@ -72,7 +73,7 @@ impl Default for GovernorConfig {
 }
 
 /// Parse the `[governor]` section of rules.ini text. Junk values degrade to the default
-/// (R6) â€” the rest of the file still parses.
+/// (R6) — the rest of the file still parses.
 pub fn parse_governor_config(text: &str) -> GovernorConfig {
     let mut cfg = GovernorConfig::default();
     let mut in_section = false;
@@ -97,13 +98,19 @@ pub fn parse_governor_config(text: &str) -> GovernorConfig {
             "enabled" => cfg.enabled = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"),
             "dry_run" => cfg.dry_run = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"),
             "threshold_pct" => {
+                // Audit M4: junk degrades to the default — non-finite / out-of-range
+                // values would make every pid hot (or none) forever.
                 if let Ok(v) = val.parse::<f64>() {
-                    cfg.threshold_pct = v;
+                    if v.is_finite() && (1.0..=100.0).contains(&v) {
+                        cfg.threshold_pct = v;
+                    }
                 }
             }
             "consecutive" => {
                 if let Ok(v) = val.parse::<u32>() {
-                    cfg.consecutive = v;
+                    if v >= 1 {
+                        cfg.consecutive = v;
+                    }
                 }
             }
             "whitelist" => {
@@ -120,10 +127,11 @@ pub fn parse_governor_config(text: &str) -> GovernorConfig {
 }
 
 /// Per-pid input for one tick (the UI gathers these from the frame + the lazy class cache).
+/// `name` borrows the frame's string (audit M4: no per-tick clones).
 #[derive(Debug, Clone)]
-pub struct GovSample {
+pub struct GovSample<'a> {
     pub pid: u32,
-    pub name: String,
+    pub name: &'a str,
     pub cpu_pct: f64,
     /// Current priority class from the UI's lazy cache; `None` = not yet read (the
     /// governor then defers the decision instead of guessing).
@@ -159,11 +167,18 @@ impl Governor {
     }
 
     pub fn set_config(&mut self, cfg: GovernorConfig) {
+        // Audit m3: flipping dry_run (or enabled) invalidates any demotion bookkeeping —
+        // dry-run pids were never actually demoted, so a later real Restore for them
+        // would raise a priority nobody lowered.
+        if cfg.dry_run != self.cfg.dry_run || cfg.enabled != self.cfg.enabled {
+            self.hot.clear();
+            self.demoted.clear();
+        }
         self.cfg = cfg;
     }
 
     /// Feed one frame's samples; returns the mutation ops the UI must apply. Dry-run
-    /// never emits ops â€” it only logs. Foreground and whitelisted pids are never demoted
+    /// never emits ops — it only logs. Foreground and whitelisted pids are never demoted
     /// (and get restored if they were demoted before gaining focus/being whitelisted).
     pub fn tick(
         &mut self,
@@ -172,8 +187,9 @@ impl Governor {
     ) -> Vec<(u32, GovAction)> {
         let mut ops = Vec::new();
         for s in samples {
-            let name_l = s.name.to_ascii_lowercase();
-            let whitelisted = self.cfg.whitelist.iter().any(|w| w.eq_ignore_ascii_case(&name_l));
+            // Audit M4: eq_ignore_ascii_case is already case-insensitive — the old
+            // to_ascii_lowercase clone allocated ~300 Strings per tick for nothing.
+            let whitelisted = self.cfg.whitelist.iter().any(|w| w.eq_ignore_ascii_case(s.name));
             let is_fg = foreground_pid == Some(s.pid);
             let over = s.cpu_pct >= self.cfg.threshold_pct;
 
@@ -183,7 +199,7 @@ impl Governor {
                 self.hot.remove(&s.pid);
                 self.push_log(GovEntry {
                     pid: s.pid,
-                    name: s.name.clone(),
+                    name: s.name.to_string(),
                     action: GovAction::Restore { to },
                     dry_run: self.cfg.dry_run,
                 });
@@ -215,7 +231,7 @@ impl Governor {
             let action = GovAction::Demote { from, to };
             self.push_log(GovEntry {
                 pid: s.pid,
-                name: s.name.clone(),
+                name: s.name.to_string(),
                 action: action.clone(),
                 dry_run: self.cfg.dry_run,
             });
@@ -224,10 +240,13 @@ impl Governor {
             }
         }
         // Pids that vanished from the frame lose their counters (a restore is moot for a
-        // dead process: the demoted entry goes too).
-        let live: HashMap<u32, ()> = samples.iter().map(|s| (s.pid, ())).collect();
-        self.hot.retain(|pid, _| live.contains_key(pid));
-        self.demoted.retain(|pid, _| live.contains_key(pid));
+        // dead process: the demoted entry goes too). Audit M4: skipped entirely when
+        // there is nothing to retain — the idle governor allocates nothing per tick.
+        if !self.hot.is_empty() || !self.demoted.is_empty() {
+            let live: std::collections::HashSet<u32> = samples.iter().map(|s| s.pid).collect();
+            self.hot.retain(|pid, _| live.contains(pid));
+            self.demoted.retain(|pid, _| live.contains(pid));
+        }
         ops
     }
 
@@ -249,21 +268,14 @@ impl Governor {
     }
 }
 
-/// Placeholder to satisfy the borrow checker in the demote-path guard (the whitelist was
-/// already checked above; this helper only exists so the `continue` chain reads linearly).
-#[inline(always)]
-fn whitelised_guard(w: bool) -> bool {
-    !w
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample(pid: u32, name: &str, cpu: f64, class: Option<u32>) -> GovSample {
+    fn sample(pid: u32, name: &str, cpu: f64, class: Option<u32>) -> GovSample<'_> {
         GovSample {
             pid,
-            name: name.to_string(),
+            name,
             cpu_pct: cpu,
             class,
         }
@@ -286,6 +298,7 @@ mod tests {
         assert!(c.dry_run, "dry-run first");
         assert_eq!(step_down(0x0100), Some(0x0080));
         assert_eq!(step_down(0x0080), Some(0x0020));
+        assert_eq!(step_down(0x8000), Some(0x0020), "Above Normal demotes to Normal");
         assert_eq!(step_down(0x0020), Some(0x4000));
         assert_eq!(step_down(0x4000), None, "Below Normal is the floor");
         assert_eq!(step_down(0x0040), None, "Idle is below the floor");
@@ -377,8 +390,30 @@ mod tests {
         let c2 = parse_governor_config("[governor]\nenabled = yes\nthreshold_pct = junk\n");
         assert!(c2.enabled);
         assert_eq!(c2.threshold_pct, 70.0);
+        // Audit M4: non-finite / out-of-range / zero values also degrade.
+        let c3 = parse_governor_config("[governor]\nthreshold_pct = nan\nconsecutive = 0\n");
+        assert_eq!(c3.threshold_pct, 70.0);
+        assert_eq!(c3.consecutive, 5);
+        let c4 = parse_governor_config("[governor]\nthreshold_pct = 0\n");
+        assert_eq!(c4.threshold_pct, 70.0);
         // No section: defaults.
         assert_eq!(parse_governor_config("[rule]\nenabled = true\n"), GovernorConfig::default());
+    }
+
+    /// Audit m3: flipping dry_run (or enabled) clears demotion bookkeeping — a dry-run
+    /// pid must never later receive a real Restore.
+    #[test]
+    fn set_config_flip_clears_bookkeeping() {
+        let mut g = Governor::new(cfg(true, true));
+        let s = |cpu| sample(100, "miner.exe", cpu, Some(0x0080));
+        g.tick(None, &[s(90.0), s(90.0)]); // logged in dry-run, demoted map filled
+        assert!(g.restrained().any(|p| *p == 100));
+        let live = cfg(true, false);
+        g.set_config(live);
+        assert!(!g.restrained().any(|p| *p == 100), "dry-run pid cleared on flip");
+        // A subsequent drop must NOT emit a Restore for the never-demoted pid.
+        let ops = g.tick(None, &[sample(100, "miner.exe", 10.0, Some(0x0020))]);
+        assert!(ops.is_empty(), "no phantom restore after dry-run flip");
     }
 
     #[test]

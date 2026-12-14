@@ -155,6 +155,11 @@ fn parse_numeric(key: &str, value: &str) -> Option<Token> {
         _ => (rest, 1.0),
     };
     let base: f64 = num_str.trim().parse().ok()?;
+    // Audit M2: "nan"/"inf" parse fine as f64 — reject them so they degrade to a Text
+    // token instead of becoming a threshold nothing can ever satisfy.
+    if !base.is_finite() {
+        return None;
+    }
     Some(Token {
         kind: match key {
             "cpu" => TokenKind::Cpu,
@@ -198,29 +203,68 @@ pub fn matches(tokens: &[Token], ctx: &MatchCtx) -> bool {
     true
 }
 
+/// Zero-allocation ASCII case-insensitive substring test (audit M2: the old
+/// `to_lowercase().contains()` allocated two Strings per row per token, ~1,800 allocs
+/// per frame while searching). Non-ASCII needles fall back to the lowercased path.
+fn ci_contains(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.bytes().all(|b| b.is_ascii()) {
+        // Byte-window comparison: an ASCII needle can never match inside a multi-byte
+        // UTF-8 sequence (continuation bytes are >= 0x80), so this is exact.
+        hay.as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        hay.to_lowercase().contains(needle)
+    }
+}
+
 fn token_hit(t: &Token, ctx: &MatchCtx) -> bool {
     match t.kind {
         TokenKind::Text => {
-            ctx.name.to_lowercase().contains(&t.text)
-                || ctx
-                    .friendly
-                    .map_or(false, |f| f.to_lowercase().contains(&t.text))
-                || ctx.pid.to_string().contains(&t.text)
+            if ci_contains(ctx.name, &t.text) {
+                return true;
+            }
+            if ctx.friendly.map_or(false, |f| ci_contains(f, &t.text)) {
+                return true;
+            }
+            // Audit M2: only all-digit tokens can be a pid substring (a token with any
+            // non-digit can never appear inside the decimal pid); format on the stack.
+            if t.text.bytes().all(|b| b.is_ascii_digit()) {
+                let mut pid_buf = [0u8; 10];
+                let s = pid_digits(ctx.pid, &mut pid_buf);
+                return s.contains(t.text.as_str());
+            }
+            false
         }
         TokenKind::Pid => (ctx.pid as f64) == t.num,
         TokenKind::Cpu => cmp(t.op, ctx.cpu, t.num),
         TokenKind::Mem => cmp(t.op, ctx.mem_mib, t.num),
         TokenKind::Disk => cmp(t.op, ctx.disk, t.num),
-        TokenKind::Svc => ctx
-            .svc
-            .map_or(false, |s| s.to_lowercase().contains(&t.text)),
-        TokenKind::Cmd => ctx
-            .cmd
-            .map_or(false, |s| s.to_lowercase().contains(&t.text)),
-        TokenKind::State => ctx
-            .state
-            .map_or(false, |s| s.to_lowercase().contains(&t.text)),
+        TokenKind::Svc => ctx.svc.map_or(false, |s| ci_contains(s, &t.text)),
+        TokenKind::Cmd => ctx.cmd.map_or(false, |c| ci_contains(c, &t.text)),
+        TokenKind::State => ctx.state.map_or(false, |s| ci_contains(s, &t.text)),
     }
+}
+
+/// Minimal decimal formatter into a caller's stack buffer (no heap). Returns the digit
+/// slice as a &str borrowed from the buffer.
+fn pid_digits(n: u32, buf: &mut [u8; 10]) -> &str {
+    let mut i = 10usize;
+    if n == 0 {
+        buf[9] = b'0';
+    } else {
+        let mut v = n;
+        while v > 0 && i > 0 {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    // SAFETY-free: the bytes written above are all ASCII digits (or the single '0').
+    std::str::from_utf8(&buf[i..10]).unwrap_or("")
 }
 
 #[inline]
@@ -298,6 +342,24 @@ mod tests {
         // Bad number degrades to text.
         let t = parse_query("cpu:>abc");
         assert_eq!(t[0].kind, TokenKind::Text);
+        // Audit M2: nan/inf parse as f64 — they must degrade to Text, not become
+        // thresholds nothing satisfies.
+        assert_eq!(parse_query("cpu:nan")[0].kind, TokenKind::Text);
+        assert_eq!(parse_query("mem:>inf")[0].kind, TokenKind::Text);
+        assert_eq!(parse_query("disk:-nan")[0].kind, TokenKind::Text);
+    }
+
+    /// Audit M2: pid-substring matching stays exact with the digit-gated stack path.
+    #[test]
+    fn text_pid_substring_and_ascii_ci() {
+        let c = ctx("ChRoMe.exe", 4242);
+        assert!(matches(&parse_query("424"), &c), "pid substring");
+        assert!(!matches(&parse_query("42424"), &c));
+        // Mixed-case name via the ASCII fast path.
+        assert!(matches(&parse_query("chrome"), &c));
+        assert!(matches(&parse_query("CHROME"), &c));
+        // A token with non-digits never matches the pid digits alone.
+        assert!(!matches(&parse_query("4a2"), &c));
     }
 
     #[test]

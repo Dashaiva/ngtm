@@ -34,11 +34,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::Etw::*;
-use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject};
 
-const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
 /// Microsoft-Windows-Kernel-File (verified via `logman query providers`, 2026-12-13).
@@ -244,6 +243,10 @@ pub fn start_disk_worker() -> Result<DiskWorker, String> {
         crate::launch::arg_quote(&stopflag.display().to_string())
     );
     let exe_s = exe.display().to_string();
+    // Audit M1 (mirrors net_worker): ONE stop flag shared by the worker and the launch
+    // thread — cancelling a pending launch aborts it cleanly (late child closed, no tail).
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let launch_stop = std::sync::Arc::clone(&stop);
     let (tx, launch_rx) = mpsc::channel::<LaunchResult>();
     let launch_outfile = outfile.clone();
     let launch = std::thread::Builder::new()
@@ -262,7 +265,13 @@ pub fn start_disk_worker() -> Result<DiskWorker, String> {
                     return;
                 }
             };
-            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            // Audit M1: stop() fired while the dialog was up — abandon the launch.
+            if launch_stop.load(Ordering::Relaxed) {
+                // SAFETY: the handle came from this thread's shell call; nothing else owns it.
+                unsafe { CloseHandle(child) };
+                return;
+            }
+            let stop = launch_stop;
             let (tail_tx, tail_rx) = mpsc::channel::<DiskUpdate>();
             let tail_outfile = launch_outfile;
             let tail_stop = std::sync::Arc::clone(&stop);
@@ -298,7 +307,7 @@ pub fn start_disk_worker() -> Result<DiskWorker, String> {
         outfile,
         rx: dead_rx,
         launch_rx: Some(launch_rx),
-        stop: std::sync::Arc::new(AtomicBool::new(false)),
+        stop,
         join: None,
     })
 }
@@ -327,7 +336,9 @@ fn tail_worker_file(outfile: &Path, stop: &std::sync::Arc<AtomicBool>, tx: Sende
     let _ = file.seek(SeekFrom::Start(0));
     let mut reader = BufReader::new(file);
     let mut line = String::new();
-    let mut window: Vec<(u32, String, u64, u64)> = Vec::new();
+    // Audit m2: the old Vec + linear aggregate_window scan was O(N^2) per second —
+    // hash the window instead (same (pid, path) merge semantics).
+    let mut window: HashMap<(u32, String), (u64, u64)> = HashMap::new();
     let mut last_flush = Instant::now();
     let tick = Duration::from_millis(250);
     while !stop.load(Ordering::Relaxed) {
@@ -337,7 +348,9 @@ fn tail_worker_file(outfile: &Path, stop: &std::sync::Arc<AtomicBool>, tx: Sende
             Ok(_) => {
                 match parse_worker_line(line.trim()) {
                     Some(WorkerLine::FileIo(pid, r, w, path)) => {
-                        aggregate_window(&mut window, pid, &path, r, w);
+                        let e = window.entry((pid, path)).or_insert((0, 0));
+                        e.0 = e.0.saturating_add(r);
+                        e.1 = e.1.saturating_add(w);
                     }
                     Some(WorkerLine::Status(m)) => {
                         if tx.send(DiskUpdate::Status(m)).is_err() {
@@ -356,7 +369,11 @@ fn tail_worker_file(outfile: &Path, stop: &std::sync::Arc<AtomicBool>, tx: Sende
             }
         }
         if last_flush.elapsed() >= Duration::from_secs(1) && !window.is_empty() {
-            let snap = std::mem::take(&mut window);
+            let snap: Vec<(u32, String, u64, u64)> = window
+                .iter()
+                .map(|((pid, path), (r, w))| (*pid, path.clone(), *r, *w))
+                .collect();
+            window.clear();
             last_flush = Instant::now();
             if tx.send(DiskUpdate::Files(snap)).is_err() {
                 return;
@@ -383,21 +400,50 @@ impl DiskWorker {
     }
 }
 
-/// Stop the worker: drop the stop-flag file (graceful child unwind), then the
-/// child handle. Tolerates a null/pending child.
+/// Stop the worker (audit C1 — the old version leaked the elevated ETW child AND the
+/// tail thread every time the panel closed): set the shared stop flag, drop the stop-flag
+/// file (the child unwinds its ETW session itself — graceful, never hard-kill first),
+/// then on a DETACHED thread wait for the child (bounded, TerminateProcess only on
+/// timeout), join the tail, and only then remove the temp files. A pending launch gets
+/// the flag file + shared abort (the launch thread closes a late child).
 pub fn stop_disk_worker(mut worker: DiskWorker) {
+    worker.stop.store(true, Ordering::Relaxed);
     let flag = worker.outfile.with_extension("stop");
-    if let Ok(f) = File::create(&flag) {
-        let _ = f;
+    if worker.launch_rx.take().is_some() {
+        // Pending: the shared stop flag aborts the launch thread; the flag file covers an
+        // already-spawned child.
+        let _ = std::fs::write(&flag, b"");
+        let _ = std::fs::remove_file(&worker.outfile);
+        return;
     }
     if !worker.child.is_null() {
-        unsafe {
-            CloseHandle(worker.child);
-        }
+        let _ = std::fs::write(&flag, b"");
     }
-    let _ = std::fs::remove_file(&worker.outfile);
-    let _ = std::fs::remove_file(&flag);
-    worker.join = None;
+    let child = worker.child;
+    let join = worker.join.take();
+    worker.child = std::ptr::null_mut();
+    let outfile = worker.outfile.clone();
+    // HANDLE is not Send: the raw value crosses as usize (same trick as LaunchedWorker).
+    let child_raw = child as usize;
+    std::thread::spawn(move || {
+        if child_raw != 0 {
+            let child = child_raw as HANDLE;
+            // SAFETY: bounded wait on our own child handle; terminate only on timeout.
+            let exited = unsafe { WaitForSingleObject(child, 3000) } == WAIT_OBJECT_0;
+            if !exited {
+                unsafe {
+                    TerminateProcess(child, 0);
+                    WaitForSingleObject(child, 1000);
+                }
+            }
+            unsafe { CloseHandle(child) };
+        }
+        if let Some(j) = join {
+            let _ = j.join();
+        }
+        let _ = std::fs::remove_file(&outfile);
+        let _ = std::fs::remove_file(&flag);
+    });
 }
 
 /// True when the child has exited (null child = pending launch, never "exited").
@@ -406,7 +452,7 @@ pub fn disk_worker_exited(worker: &DiskWorker) -> bool {
         return false;
     }
     // SAFETY: the handle came from this process's shell call.
-    unsafe { WaitForSingleObject(worker.child, 0) == windows_sys::Win32::Foundation::WAIT_OBJECT_0 }
+    unsafe { WaitForSingleObject(worker.child, 0) == WAIT_OBJECT_0 }
 }
 
 // ---------------------------------------------------------------------------
@@ -428,21 +474,30 @@ unsafe extern "system" fn record_callback(rec: *mut EVENT_RECORD) {
         return;
     }
     let r = unsafe { &*rec };
-    raw_count().fetch_add(1, Ordering::Relaxed);
     let h = &r.EventHeader;
-    let len = r.UserDataLength as usize;
-    let payload = if len > 0 && !r.UserData.is_null() {
-        unsafe { std::slice::from_raw_parts(r.UserData as *const u8, len) }.to_vec()
-    } else {
-        Vec::new()
-    };
+    // Audit C3: only Kernel-File events carry the (pid, bytes, UTF-16 path) layout —
+    // KERNEL_DISK events have a different payload and no path; feeding them to the
+    // decoder corrupted Disk Activity rows.
+    if !guid_eq(&h.ProviderId, &KERNEL_FILE) {
+        return;
+    }
+    // Audit C3: classify BEFORE touching UserData — no per-event Vec<u8> copy on the
+    // system-wide firehose (borrow the slice; non-matching ids cost nothing).
     let Some(is_write) = classify_file_event(h.EventDescriptor.Id) else {
         return;
     };
-    let Some((pid, bytes)) = decode_file_payload(&payload) else {
+    let len = r.UserDataLength as usize;
+    if len == 0 || r.UserData.is_null() {
+        return;
+    }
+    raw_count().fetch_add(1, Ordering::Relaxed);
+    // Sanity cap: file-event payloads are tiny; the cap only guards a corrupt length.
+    let n = len.min(8192);
+    let payload = unsafe { std::slice::from_raw_parts(r.UserData as *const u8, n) };
+    let Some((pid, bytes)) = decode_file_payload(payload) else {
         return;
     };
-    let path = decode_file_path(&payload).unwrap_or_else(|| "<unknown>".to_string());
+    let path = decode_file_path(payload).unwrap_or_else(|| "<unknown>".to_string());
     let mut map = file_map().lock().unwrap_or_else(|e| e.into_inner());
     let e = map.entry((pid, path)).or_insert((0, 0));
     if is_write {
@@ -460,75 +515,68 @@ pub fn run_disk_worker_child(
     limit: Option<Duration>,
     stopflag: Option<&Path>,
 ) -> i32 {
-    let self_pid = std::process::id();
     let started = Instant::now();
 
+    // -- 0. Parent liveness handle (audit M1: opened ONCE with SYNCHRONIZE and polled).
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let parent_h = unsafe { OpenProcess(SYNCHRONIZE, 0, parent_pid) };
+
     // -- 1. Start a dedicated real-time session (net_worker's proven recipe) -----
+    // Audit m3: a #[repr(C)] stack struct guarantees EVENT_TRACE_PROPERTIES alignment
+    // (the old Vec<u8> cast relied on allocator luck) and drops the heap buffer.
+    #[repr(C)]
+    struct TraceBuf {
+        props: EVENT_TRACE_PROPERTIES,
+        name: [u16; 64],
+    }
     let mut start_err = 0u32;
     let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
-    let mut buf: Vec<u8> = Vec::new();
-    let mut name_ptr: *const u16 = std::ptr::null();
+    let mut tbuf: Option<TraceBuf> = None;
     for attempt in 0..5 {
-        let name = format!("NGTM-Disk-{self_pid}-{attempt}");
-        let base = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-        let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let name_bytes = name_w.len() * 2;
-        let mut b = vec![0u8; base + name_bytes + 2];
-        for (i, ch) in name_w.iter().enumerate() {
-            b[base + i * 2] = (ch & 0xFF) as u8;
-            b[base + i * 2 + 1] = (ch >> 8) as u8;
-        }
-        let mut props: EVENT_TRACE_PROPERTIES = unsafe { std::mem::zeroed() };
-        props.Wnode.BufferSize = (base + name_bytes + 2) as u32;
-        props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        props.Wnode.ClientContext = 1;
-        props.BufferSize = 64;
-        props.MinimumBuffers = 8;
-        props.MaximumBuffers = 64;
-        props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        props.LoggerNameOffset = base as u32;
-        props.LogFileNameOffset = 0;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                &props as *const EVENT_TRACE_PROPERTIES as *const u8,
-                b.as_mut_ptr(),
-                std::mem::size_of::<EVENT_TRACE_PROPERTIES>(),
-            );
-        }
-        buf = b;
-        name_ptr = unsafe { buf.as_ptr().add(base) } as *const u16;
-        let err = unsafe {
-            StartTraceW(
-                &mut handle,
-                name_ptr,
-                buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
-            )
+        let name = format!("NGTM-Disk-{parent_pid}-{attempt}");
+        let mut b = TraceBuf {
+            props: unsafe { std::mem::zeroed() },
+            name: [0u16; 64],
         };
+        let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        for (i, ch) in name_w.iter().enumerate().take(64) {
+            b.name[i] = *ch;
+        }
+        let name_off = (&b.name as *const u16 as usize) - (&b as *const TraceBuf as usize);
+        b.props.Wnode.BufferSize = std::mem::size_of::<TraceBuf>() as u32;
+        b.props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        b.props.Wnode.ClientContext = 1;
+        b.props.BufferSize = 64;
+        b.props.MinimumBuffers = 8;
+        b.props.MaximumBuffers = 64;
+        b.props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        b.props.LoggerNameOffset = name_off as u32;
+        b.props.LogFileNameOffset = 0;
+        let err = unsafe { StartTraceW(&mut handle, b.name.as_ptr(), &mut b.props) };
         start_err = err;
         if err == 0 || err != ERROR_ALREADY_EXISTS {
+            tbuf = Some(b);
             break;
         }
     }
-    if start_err != 0 {
+    let Some(mut tbuf) = tbuf else {
         let _ = append_line(outfile, &format!("DISKERR session start failed (error {start_err})"));
         return 1;
-    }
+    };
+    let name_ptr = tbuf.name.as_ptr() as *const u16;
 
     // -- 2. Enable BOTH providers --------------------------------------------------
-    let mut enabled = 0u32;
     for guid in [&KERNEL_FILE, &KERNEL_DISK] {
         let err =
             unsafe { EnableTraceEx2(handle, guid, 1, 5, u64::MAX, 0, 5000, std::ptr::null()) };
         if err != 0 {
             let _ = append_line(outfile, &format!("DISKERR provider enable failed (error {err})"));
             unsafe {
-                StopTraceW(handle, name_ptr, buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
+                StopTraceW(handle, name_ptr, &mut tbuf.props);
             }
             return 1;
         }
-        enabled += 1;
     }
-    let _ = enabled;
 
     // -- 3. Attach the real-time consumer -------------------------------------------
     let mut lf: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
@@ -536,10 +584,11 @@ pub fn run_disk_worker_child(
     lf.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
     lf.Anonymous2.EventRecordCallback = Some(record_callback);
     let consumer = unsafe { OpenTraceW(&mut lf) };
-    if consumer.Value == 0 {
+    // Audit C2: OpenTraceW fails with INVALID_PROCESSTRACE_HANDLE (u64::MAX), not 0.
+    if consumer.Value == u64::MAX {
         let _ = append_line(outfile, "DISKERR real-time consumer attach failed");
         unsafe {
-            StopTraceW(handle, name_ptr, buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
+            StopTraceW(handle, name_ptr, &mut tbuf.props);
         }
         return 1;
     }
@@ -566,7 +615,8 @@ pub fn run_disk_worker_child(
                 break;
             }
         }
-        if !parent_alive(parent_pid) {
+        // Orphan safety (audit M1): poll the parent handle opened at startup.
+        if parent_h.is_null() || unsafe { WaitForSingleObject(parent_h, 0) } == WAIT_OBJECT_0 {
             break;
         }
         if let Some(flag) = stopflag {
@@ -575,19 +625,17 @@ pub fn run_disk_worker_child(
             }
         }
         if last_write.elapsed() >= Duration::from_secs(1) {
-            let mut map = file_map().lock().unwrap_or_else(|e| e.into_inner());
+            // Audit C3: drain under the lock (mem::take) and emit only active deltas —
+            // the old loop cloned+sorted every historical key and retained idle keys
+            // forever (unbounded RAM).
+            let drained =
+                std::mem::take(&mut *file_map().lock().unwrap_or_else(|e| e.into_inner()));
             let mut out = String::new();
-            let mut keys: Vec<(u32, String)> = map.keys().cloned().collect();
-            keys.sort();
-            for k in &keys {
-                let (r, w) = map[k];
-                // Emit the window delta and reset (the child owns the cumulative map).
-                map.insert(k.clone(), (0, 0));
+            for ((pid, path), (r, w)) in drained {
                 if r > 0 || w > 0 {
-                    out.push_str(&format!("FILEIO {} {} {} {}\n", k.0, r, w, k.1));
+                    out.push_str(&format!("FILEIO {pid} {r} {w} {path}\n"));
                 }
             }
-            drop(map);
             if !out.is_empty() {
                 let _ = append_lines(outfile, &out);
             } else if !warned && started.elapsed() >= Duration::from_secs(15) {
@@ -606,12 +654,17 @@ pub fn run_disk_worker_child(
 
     // -- 5. Cleanup ------------------------------------------------------------------
     expected_exit.store(true, Ordering::Relaxed);
+    // Audit M1: StopTraceW FIRST — that is what releases ProcessTrace.
+    unsafe {
+        StopTraceW(handle, name_ptr, &mut tbuf.props);
+    }
     unsafe {
         CloseTrace(consumer);
     }
     let _ = trace_thread.join();
-    unsafe {
-        StopTraceW(handle, name_ptr, buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
+    if !parent_h.is_null() {
+        // SAFETY: opened by this function at startup.
+        unsafe { CloseHandle(parent_h) };
     }
     0
 }
@@ -626,14 +679,12 @@ fn append_lines(outfile: &Path, data: &str) -> std::io::Result<()> {
     f.flush()
 }
 
-fn parent_alive(pid: u32) -> bool {
-    // SAFETY: process-id handle query; the returned handle (if any) is closed immediately.
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if h.is_null() {
-        return false;
-    }
-    unsafe { CloseHandle(h) };
-    true
+/// GUID equality (windows-sys GUID does not impl PartialEq; audit C3 provider filter).
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1
+        && a.data2 == b.data2
+        && a.data3 == b.data3
+        && a.data4 == b.data4
 }
 
 #[cfg(test)]

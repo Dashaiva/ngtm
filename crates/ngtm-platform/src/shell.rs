@@ -18,12 +18,13 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WAIT_FAILED};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WAIT_FAILED, GlobalFree};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, CreateDIBSection, DeleteObject, EndPaint, GetDC, InvalidateRect,
     ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, PAINTSTRUCT, DIB_RGB_COLORS,
@@ -33,6 +34,7 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_T,
 };
@@ -45,7 +47,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
     MsgWaitForMultipleObjectsEx, PeekMessageW, PM_REMOVE, QS_ALLINPUT,
     GetCursorPos, GetWindowTextLengthW, GetWindowTextW, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindow, IsWindowVisible,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
     LoadImageW, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW,
     SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
@@ -173,11 +175,24 @@ impl ShellHandle {
 static SHELL_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Round 47: the "Minimize to tray" option, mirrored from the UI so the shell thread's
-/// 250 ms poll sees changes without a channel round-trip. Default off.
+/// poll sees changes without a channel round-trip. Default off.
+/// Audit M3: while OFF the message loop waits INFINITE (zero idle wakeups); flipping the
+/// flag posts WM_NULL to the shell window so the loop re-evaluates immediately.
 static MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(false);
+/// The shell window's HWND (set by the shell thread; 0 until then). Used only to wake
+/// the message loop when [`set_minimize_to_tray`] flips.
+static SHELL_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub fn set_minimize_to_tray(on: bool) {
     MINIMIZE_TO_TRAY.store(on, Ordering::Relaxed);
+    // Wake the shell loop so it switches between INFINITE and the 250 ms poll now.
+    let hwnd = SHELL_HWND.load(Ordering::Relaxed) as HWND;
+    if !hwnd.is_null() {
+        // SAFETY: PostMessageW to our own shell window; a dead window just fails the post.
+        unsafe {
+            PostMessageW(hwnd, 0, 0, 0); // WM_NULL
+        }
+    }
 }
 
 pub fn minimize_to_tray_enabled() -> bool {
@@ -205,7 +220,8 @@ pub fn shutdown_shell_blocking(shell_hwnd: isize) {
     }
     let deadline = Instant::now() + Duration::from_millis(250);
     while !SHELL_CLEANUP_DONE.load(Ordering::SeqCst) && Instant::now() < deadline {
-        thread::yield_now();
+        // Audit M3: the old yield_now() spin burned a core for up to 250 ms.
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -272,13 +288,16 @@ pub fn open_in_terminal(dir: &str) -> Result<(), String> {
     if (wt as isize) > 32 {
         return Ok(());
     }
+    // Audit M3: the classic-cmd fallback passes the directory through lpDirectory —
+    // the old `/k cd /d "{dir}"` interpolation let shell metacharacters in `dir`
+    // (`&`, `|`, ...) execute unintended commands.
     let cmd = unsafe {
         ShellExecuteW(
             ptr::null_mut::<c_void>() as HWND,
             wide("open").as_ptr(),
             wide("cmd.exe").as_ptr(),
-            wide(&format!("/k cd /d \"{dir}\"")).as_ptr(),
-            ptr::null(),
+            wide("/k").as_ptr(),
+            wide(dir).as_ptr(),
             1,
         )
     };
@@ -292,7 +311,7 @@ pub fn open_in_terminal(dir: &str) -> Result<(), String> {
 /// 6.6: copy text to the Windows clipboard (CF_UNICODETEXT). Direct Win32 because
 /// gpui 0.3's clipboard is reachable only from `App`, not from entity listeners.
 /// The HGLOBAL is handed to the clipboard on success (system-owned, never freed);
-/// on failure the small allocation is leaked rather than freed via a missing binding.
+/// every failure path frees it (audit M3: no more leaked allocations).
 /// Err only when the clipboard is locked by another app.
 pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     const CF_UNICODETEXT: u32 = 13;
@@ -306,6 +325,8 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     }
     let ptr = unsafe { GlobalLock(hmem) };
     if ptr.is_null() {
+        // SAFETY: GlobalFree on our own allocation.
+        unsafe { GlobalFree(hmem) };
         return Err("GlobalLock failed".to_string());
     }
     unsafe {
@@ -314,6 +335,8 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     }
     // SAFETY: NULL = open the clipboard for this operation; close before returning.
     if unsafe { OpenClipboard(ptr::null_mut::<c_void>() as HWND) } == 0 {
+        // SAFETY: GlobalFree on our own allocation (never handed to the clipboard).
+        unsafe { GlobalFree(hmem) };
         return Err("clipboard busy".to_string());
     }
     let ok = unsafe {
@@ -325,6 +348,8 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     if ok {
         Ok(())
     } else {
+        // SAFETY: SetClipboardData failed — the handle is still ours to free.
+        unsafe { GlobalFree(hmem) };
         Err("SetClipboardData failed".to_string())
     }
 }
@@ -391,6 +416,9 @@ struct ShellState {
     /// 8.4a: per-slot icon handles (null = not built/failed) + tray-added flags.
     metric_icons: [HICON; tray_metrics::METRIC_COUNT],
     metric_added: [bool; tray_metrics::METRIC_COUNT],
+    /// 8.4a (audit m1): last quantized bar-fill height per slot (-1 = none/n-a). When a
+    /// value change leaves the bar pixel-identical, only the tooltip needs NIM_MODIFY.
+    last_bar: [i32; tray_metrics::METRIC_COUNT],
     /// 8.4a: the brand icon handle (owned by the thread body's cleanup; read here for the
     /// TaskbarCreated re-add) + whether it made it into the tray.
     brand_icon: HICON,
@@ -612,7 +640,7 @@ fn show_tray_menu(shell_hwnd: HWND, state: &mut ShellState) {
         let exit_text = wide("Exit");
         AppendMenuW(menu, MF_STRING, MENU_SHOW, show_text.as_ptr());
         // 8.4a: metric toggles in a submenu (popup parent = the submenu's HMENU).
-        let sub = CreatePopupMenu();
+        let mut sub = CreatePopupMenu();
         if !sub.is_null() {
             for (slot, kind) in MetricKind::ALL.iter().enumerate() {
                 let checked = state.tray_mask & (1 << slot) != 0;
@@ -625,7 +653,15 @@ fn show_tray_menu(shell_hwnd: HWND, state: &mut ShellState) {
                 );
             }
             let metrics_text = wide("Tray metrics");
-            AppendMenuW(menu, MF_POPUP, sub as usize, metrics_text.as_ptr());
+            // Audit C5: a successful MF_POPUP attach transfers ownership of `sub` to
+            // `menu` — DestroyMenu(menu) destroys the submenu recursively, so the old
+            // unconditional DestroyMenu(sub) below double-destroyed a freed HMENU. Only
+            // free `sub` when the attach failed (then it is still ours).
+            let attached = AppendMenuW(menu, MF_POPUP, sub as usize, metrics_text.as_ptr()) != 0;
+            if !attached {
+                DestroyMenu(sub);
+                sub = ptr::null_mut();
+            }
         }
         // 8.4b: mini graph + click-through toggles (checkable), then Exit last.
         let mini_text = wide("Mini graph");
@@ -649,9 +685,6 @@ fn show_tray_menu(shell_hwnd: HWND, state: &mut ShellState) {
         SetForegroundWindow(shell_hwnd);
         TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, shell_hwnd, ptr::null());
         DestroyMenu(menu);
-        if !sub.is_null() {
-            DestroyMenu(sub);
-        }
     }
 }
 
@@ -696,6 +729,8 @@ fn shell_thread(
         if shell_hwnd.is_null() {
             return; // R6: no window -> no shell
         }
+        // Audit M3: publish the HWND so set_minimize_to_tray can wake the loop.
+        SHELL_HWND.store(shell_hwnd as isize, Ordering::Relaxed);
         let state = Box::new(ShellState {
             tx,
             main_hwnd,
@@ -704,6 +739,7 @@ fn shell_thread(
             last_tips: Default::default(),
             metric_icons: [ptr::null_mut(); tray_metrics::METRIC_COUNT],
             metric_added: [false; tray_metrics::METRIC_COUNT],
+            last_bar: [-1; tray_metrics::METRIC_COUNT],
             brand_icon: ptr::null_mut(),
             tray_added: false,
             // 8.4a: explorer posts this atom message when the notification area restarts;
@@ -727,8 +763,11 @@ fn shell_thread(
         // Owner 2026-12-13: branded icon from the exe's resource section (compiled by
         // ngtm-app's build.rs); the code-drawn tile stays as the fallback for contexts
         // without the resource (headless tests run outside the app exe).
-        let hicon =
-            load_resource_icon(TRAY_ICON_RES_ID).unwrap_or_else(|| build_tray_icon(ICON_SIZE));
+        // Audit M3: a LoadImageW(LR_SHARED) handle is borrowed, never DestroyIcon'd.
+        let (hicon, hicon_shared) = match load_resource_icon(TRAY_ICON_RES_ID) {
+            Some(h) => (h, true),
+            None => (build_tray_icon(ICON_SIZE), false),
+        };
         let mut tray_added = false;
         if !hicon.is_null() {
             let tip = wide("NGTM — press Ctrl+Alt+T to open");
@@ -779,13 +818,14 @@ fn shell_thread(
             }
         }
 
-        // Message loop (0 = WM_QUIT, -1 = error: retire quietly either way). Round 47:
-        // a 250 ms MsgWait tick replaces the blocking GetMessage so minimize-to-tray can
-        // poll IsIconic without a dedicated timer; queued messages still drain first.
+        // Message loop. Round 47: the tick replaced the blocking GetMessage so
+        // minimize-to-tray can poll IsIconic. Audit M3: while the option is OFF the wait
+        // is INFINITE (zero idle wakeups); set_minimize_to_tray posts WM_NULL to re-evaluate.
         let mut msg = zeroed::<MSG>();
         let mut quit = false;
         while !quit {
-            let w = MsgWaitForMultipleObjectsEx(0, ptr::null(), 250, QS_ALLINPUT, 0);
+            let timeout = if MINIMIZE_TO_TRAY.load(Ordering::Relaxed) { 250 } else { INFINITE };
+            let w = MsgWaitForMultipleObjectsEx(0, ptr::null(), timeout, QS_ALLINPUT, 0);
             if w == WAIT_FAILED {
                 break;
             }
@@ -820,9 +860,12 @@ fn shell_thread(
         if hotkey_registered {
             UnregisterHotKey(shell_hwnd, HOTKEY_ID);
         }
-        if !hicon.is_null() {
-            DestroyIcon(hicon);
+        if !hicon.is_null() && !hicon_shared {
+            // SAFETY: the code-drawn icon is ours (CreateIconIndirect copy); the shared
+            // resource handle is the system's and must not be destroyed.
+            unsafe { DestroyIcon(hicon) };
         }
+        SHELL_HWND.store(0, Ordering::Relaxed);
         // Signal any shutdown_shell_blocking waiter: cleanup is complete.
         SHELL_CLEANUP_DONE.store(true, Ordering::SeqCst);
     }
@@ -929,6 +972,13 @@ pub fn set_main_window_icon() -> bool {
         if IsWindowVisible(hwnd) == 0 {
             return 1;
         }
+        // Audit C5: only ever touch OUR windows — a browser/editor/terminal whose title
+        // happens to contain "NGTM" must not get its taskbar icon hijacked.
+        let mut owner_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut owner_pid);
+        if owner_pid != std::process::id() {
+            return 1;
+        }
         let len = GetWindowTextLengthW(hwnd);
         if len == 0 {
             return 1;
@@ -983,15 +1033,18 @@ fn build_tray_icon(size: usize) -> HICON {
 }
 
 /// 8.4a: metric-slot icon from the pure pixel functions (same GDI assembly as the brand).
-fn build_metric_icon(slot: usize, frac: Option<f64>) -> HICON {
-    build_icon(ICON_SIZE, &metric_icon_rgba(ICON_SIZE, frac), &metric_icon_mask(ICON_SIZE))
+fn build_metric_icon(_slot: usize, frac: Option<f64>) -> HICON {
+    build_icon(ICON_SIZE, &metric_icon_rgba(ICON_SIZE, frac), metric_mask_cached())
 }
 
 /// Shared GDI assembly: 32bpp top-down DIB (pixels) + 1bpp mask → CreateIconIndirect.
 /// Source bitmaps are deleted (the icon owns copies). Null on any GDI failure (R6).
+/// Audit C5: a 32bpp BI_RGB DIB is BGRA in memory — the pure painters emit RGBA, so
+/// swap R/B on the copy (otherwise the warm-orange brand renders blue).
 fn build_icon(size: usize, rgba: &[u8], mask_bits: &[u8]) -> HICON {
+    let bgra = rgba_to_bgra(rgba);
     // SAFETY: GDI calls documented; every handle checked before use; the DIB bits pointer
-    // is written exactly `rgba.len()` bytes into an allocation of that exact size.
+    // is written exactly `bgra.len()` bytes into an allocation of that exact size.
     unsafe {
         let mut bmi: BITMAPINFO = zeroed();
         bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -1007,7 +1060,7 @@ fn build_icon(size: usize, rgba: &[u8], mask_bits: &[u8]) -> HICON {
         if hbm_color.is_null() || bits.is_null() {
             return ptr::null_mut();
         }
-        ptr::copy_nonoverlapping(rgba.as_ptr() as *const u8, bits as *mut u8, rgba.len());
+        ptr::copy_nonoverlapping(bgra.as_ptr() as *const u8, bits as *mut u8, bgra.len());
         let hbm_mask = CreateBitmap(size as i32, size as i32, 1, 1, mask_bits.as_ptr() as *const c_void);
         if hbm_mask.is_null() {
             DeleteObject(hbm_color);
@@ -1028,9 +1081,26 @@ fn build_icon(size: usize, rgba: &[u8], mask_bits: &[u8]) -> HICON {
     }
 }
 
+/// Pure RGBA → BGRA byte swap for the DIB copy (audit C5). Unit-tested.
+fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    for px in out.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // 8.4a: metric icon lifecycle (shell thread only)
 // ---------------------------------------------------------------------------
+
+/// Audit m1: the 32px metric AND mask is identical on every 1 Hz rebuild — compute it
+/// once (the painters are pure; the geometry never changes at runtime).
+static METRIC_MASK_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn metric_mask_cached() -> &'static [u8] {
+    METRIC_MASK_CACHE.get_or_init(|| metric_icon_mask(ICON_SIZE))
+}
 
 /// Add the tray icon for one metric slot (no-op when already added). Builds the icon
 /// from the current values; R6: GDI/tray failure just leaves the slot absent.
@@ -1064,6 +1134,7 @@ fn add_metric_icon(st: &mut ShellState, shell_hwnd: HWND, slot: usize) {
         st.metric_icons[slot] = hicon;
         st.metric_added[slot] = true;
         st.last_tips[slot] = tip;
+        st.last_bar[slot] = bar_height(frac);
     } else {
         // SAFETY: hicon came from our own build_metric_icon; the tray refused it.
         unsafe { DestroyIcon(hicon) };
@@ -1090,8 +1161,22 @@ fn remove_metric_icon(st: &mut ShellState, shell_hwnd: HWND, slot: usize) {
     st.last_tips[slot].clear();
 }
 
+/// Quantized bar-fill height in px for a fraction (-1 = n/a). Two fracs with the same
+/// height render pixel-identical bars (audit m1).
+fn bar_height(frac: Option<f64>) -> i32 {
+    match frac {
+        None => -1,
+        Some(f) => {
+            let (_bx0, by0, _bx1, by1) = tray_metrics::bar_rect(ICON_SIZE);
+            ((by1 - by0) * f.clamp(0.0, 1.0)).round() as i32
+        }
+    }
+}
+
 /// Repaint enabled metric slots whose tooltip (hence value) changed since last paint.
 /// Called on WM_METRICS; tray ops are skipped when nothing moved (1 Hz cadence).
+/// Audit m1: when only the tooltip text moved but the bar fill is pixel-identical, a
+/// NIF_TIP-only NIM_MODIFY replaces the full icon rebuild.
 fn refresh_metric_icons(st: &mut ShellState, shell_hwnd: HWND) {
     for slot in 0..tray_metrics::METRIC_COUNT {
         if st.tray_mask & (1 << slot) == 0 {
@@ -1107,6 +1192,27 @@ fn refresh_metric_icons(st: &mut ShellState, shell_hwnd: HWND) {
             continue;
         }
         let frac = tray_metrics::fraction(kind, &st.values);
+        let bar = bar_height(frac);
+        if bar == st.last_bar[slot] {
+            // Bar unchanged: swap the tooltip only (no GDI rebuild).
+            // SAFETY: documented tray call (NIM_MODIFY with NIF_TIP updates the tooltip).
+            let ok = unsafe {
+                let mut nid: NOTIFYICONDATAW = zeroed();
+                nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = shell_hwnd;
+                nid.uID = metric_uid(kind);
+                nid.uFlags = NIF_TIP;
+                let tipw = wide(&tip);
+                for (i, &ch) in tipw.iter().enumerate().take(128) {
+                    nid.szTip[i] = ch;
+                }
+                Shell_NotifyIconW(NIM_MODIFY, &nid) != 0
+            };
+            if ok {
+                st.last_tips[slot] = tip;
+            }
+            continue;
+        }
         let hicon = build_metric_icon(slot, frac);
         if hicon.is_null() {
             st.last_tips[slot] = tip;
@@ -1135,6 +1241,7 @@ fn refresh_metric_icons(st: &mut ShellState, shell_hwnd: HWND) {
             }
             st.metric_icons[slot] = hicon;
             st.last_tips[slot] = tip;
+            st.last_bar[slot] = bar;
         } else {
             // SAFETY: hicon came from our own build_metric_icon; the tray refused the swap.
             unsafe { DestroyIcon(hicon) };
@@ -1171,7 +1278,9 @@ fn mini_flags(st: &ShellState) -> u8 {
 }
 
 /// Apply/clear the click-through extended style (WS_EX_TRANSPARENT; the window is always
-/// WS_EX_LAYERED for opacity). No-op on a null handle (R6).
+/// WS_EX_LAYERED for opacity). No-op on a null handle (R6). Audit M3: the mini window's
+/// WM_NCHITTEST reads MiniState.clickthrough from GWLP_USERDATA — sync it here too, or
+/// toggling click-through off leaves the window undraggable (HTCLIENT forever).
 fn apply_clickthrough(hwnd: HWND, on: bool) {
     if hwnd.is_null() {
         return;
@@ -1181,6 +1290,11 @@ fn apply_clickthrough(hwnd: HWND, on: bool) {
         let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         ex = (ex & !WS_EX_TRANSPARENT) | if on { WS_EX_TRANSPARENT } else { 0 };
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if raw != 0 {
+            // SAFETY: live MiniState for the window's working life (this thread owns both).
+            (&mut *(raw as *mut MiniState)).clickthrough = on;
+        }
     }
 }
 
@@ -1211,7 +1325,9 @@ fn create_mini_window(tx: &Sender<ShellEvent>, boot: MiniBoot, clickthrough: boo
             return ptr::null_mut();
         }
         // Layered opacity (always layered so the toggle can flip transparency freely).
-        let alpha = boot.opacity.clamp(10, 100);
+        // Audit C5: LWA_ALPHA takes 0..=255, not a percentage — the old clamp(10,100)
+        // rendered the default 85% at ~33%.
+        let alpha = ((boot.opacity.clamp(10, 100) as u16 * 255) / 100) as u8;
         SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
         let st = Box::new(MiniState { tx: tx.clone(), ring: MiniRing::default(), clickthrough });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
@@ -1247,7 +1363,9 @@ unsafe extern "system" fn mini_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isiz
     match msg {
         WM_MINI_DATA => {
             st.ring.push(wp as f32 / 100.0);
-            InvalidateRect(hwnd, ptr::null(), 1);
+            // Audit m1: WM_PAINT blits the full client area — no background erase needed
+            // (bErase TRUE caused a redundant flicker frame every sample).
+            InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
         WM_PAINT => {
@@ -1569,5 +1687,15 @@ mod tests {
         // 6.6: the guard path is hermetic (no window spawned for an empty dir).
         assert!(open_in_terminal("").is_err());
         assert!(open_in_terminal("   ").is_err());
+    }
+
+    /// Audit C5: the DIB copy swaps R/B (32bpp BI_RGB is BGRA in memory).
+    #[test]
+    fn rgba_to_bgra_swaps_red_and_blue() {
+        let rgba = [0xE0u8, 0x8A, 0x3C, 0xFF];
+        assert_eq!(rgba_to_bgra(&rgba), vec![0x3C, 0x8A, 0xE0, 0xFF]);
+        // Alpha is untouched; multi-pixel buffers swap per pixel.
+        let two = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(rgba_to_bgra(&two), vec![3, 2, 1, 4, 7, 6, 5, 8]);
     }
 }

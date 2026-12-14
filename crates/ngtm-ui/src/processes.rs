@@ -165,6 +165,10 @@ pub struct ProcessesView {
     sampler: Sampler,
     focus_handle: FocusHandle,
     query: String,
+    /// Audit M2: parsed-query token cache — `display_rows` runs every frame (scroll,
+    /// hover, 1 Hz tick); re-parsing the query each time allocated per row per token.
+    /// The query changes rarely, so re-parse only when it differs.
+    tok_cache: std::cell::RefCell<(String, Vec<ngtm_core::filter::Token>)>,
     /// Round 46: search activation is pill-scoped — caret/border/typed-text state lives
     /// only while the pill was clicked (or typing is in flight). Any click outside the
     /// pill resets it so the bar returns to the "Process Search" placeholder, even though
@@ -1207,6 +1211,7 @@ impl ProcessesView {
             focus_handle: cx.focus_handle(),
             sampler,
             query: String::new(),
+            tok_cache: std::cell::RefCell::new((String::new(), Vec::new())),
             pill_focused: false,
             selected: None,
             sel_set: HashSet::new(),
@@ -1716,6 +1721,7 @@ impl ProcessesView {
                 .as_ref()
                 .map(ngtm_platform::disk_worker::disk_worker_exited)
                 .unwrap_or(false);
+            let mut disk_tail_done = false;
             if let Some(w) = self.disk_worker.as_mut() {
                 let resolved = w.launch_rx.as_ref().and_then(|lrx| lrx.try_recv().ok());
                 if let Some(launch) = resolved {
@@ -1756,6 +1762,19 @@ impl ProcessesView {
                         }
                     }
                 }
+                // Audit m2 (mirror of net): the tail thread finishing while the child
+                // lives means the stream broke — surface it instead of freezing the
+                // panel behind an open toggle.
+                disk_tail_done = ngtm_platform::disk_worker::disk_tail_finished(w);
+            }
+            if disk_tail_done && !disk_died {
+                if let Some(w) = self.disk_worker.take() {
+                    ngtm_platform::disk_worker::stop_disk_worker(w);
+                }
+                self.disk_rows.clear();
+                self.disk_status = Some(
+                    "disk worker: the tail stream ended; close and reopen the panel".to_string(),
+                );
             }
         }
         // 2.c3: the svchost display map is built once, lazily, on the first frame that
@@ -1930,7 +1949,8 @@ impl ProcessesView {
                 };
                 samples.push(ngtm_core::governor::GovSample {
                     pid: p.pid,
-                    name: p.name.clone(),
+                    // Audit M4: borrow the frame's name — no per-tick clone.
+                    name: &p.name,
                     cpu_pct: cpu,
                     class,
                 });
@@ -3950,7 +3970,19 @@ The {where} entry is removed for good.",
         let q_empty = self.query.is_empty();
         // 5.4: structured tokens (pid:/cpu:/mem:/disk:/svc:/cmd:/state:, `-negation`) on
         // top of plain substring matching; anything unparseable degrades to text.
-        let tokens = ngtm_core::filter::parse_query(&self.query);
+        // Audit M2: cached — re-parse only when the query text changes.
+        let tokens: Vec<ngtm_core::filter::Token> = {
+            let mut cache = self.tok_cache.borrow_mut();
+            if cache.0 != self.query {
+                cache.0 = self.query.clone();
+                cache.1 = ngtm_core::filter::parse_query(&self.query);
+            }
+            if q_empty {
+                Vec::new()
+            } else {
+                cache.1.clone()
+            }
+        };
         let m = |r: &Row| {
             if q_empty {
                 return true;

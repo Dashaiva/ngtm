@@ -362,6 +362,49 @@ temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metr
 - Suites: ui 257+1ign, platform 147+18ign, core 61+1ign, app 8. Release EXIT=0; deployed
   (pid 11024); owner visually confirmed the taskbar icon.
 
+## Round 49 (2026-12-14) — Batch-3 external audit (owner-supplied) — workers/shell/rules/governor/filter fix sweep
+
+- **Criticals fixed:** C1 `stop_disk_worker` leak (stop flag set first, detached cleanup
+  thread: bounded child wait + TerminateProcess fallback + tail join, files removed only
+  after both exits; pending-launch abort via shared stop flag) · C2 `OpenTraceW` failure is
+  `INVALID_PROCESSTRACE_HANDLE` (u64::MAX), not 0 — all three consumers · C3 ETW child
+  rework: `ProviderId == KERNEL_FILE` filter + zero-copy slice parsing (no per-event Vec
+  copy), `mem::take` delta drains (no clone+sort of historical keys, no dead-pid retention),
+  net protocol switched to per-window deltas of ACTIVE pids only (file growth O(activity),
+  tail accumulates a window — `window_rates` replaces `rates_from_cumulative`) · C4 power-only
+  rules survive `parse_rules` flush (`power_plan`/`keep_awake` count); `[governor]` section
+  explicitly skipped · C5 shell: no double `DestroyMenu(sub)` (ownership follows a successful
+  MF_POPUP attach), `LWA_ALPHA` scaled to 0..255, RGBA→BGRA swap on the DIB copy (`rgba_to_bgra`,
+  unit-tested), `set_main_window_icon` guarded by `GetWindowThreadProcessId == own pid`.
+- **Majors fixed:** M1 `stop_net_worker`/`stop_disk_worker` waits off the UI thread; shared
+  `Arc<AtomicBool>` aborts a pending launch (late child closed, no endless tail); child
+  cleanup order StopTraceW → CloseTrace → join; parent liveness = one SYNCHRONIZE handle
+  polled (no recycled-pid re-OpenProcess) · M2 filter zero-alloc ASCII ci matcher + digit-gated
+  stack pid formatting + `nan`/`inf` rejected in `parse_numeric`; query tokens cached on the
+  view (`tok_cache`) · M3 shell loop INFINITE when minimize-to-tray off (WM_NULL wake on flip),
+  `MiniState.clickthrough` synced on toggle, LR_SHARED icon never DestroyIcon'd, shutdown spin
+  sleeps 5 ms, `open_in_terminal` cmd fallback passes dir via lpDirectory (no metachar
+  injection), clipboard HGLOBAL freed on every error path · M4 governor: Above Normal (0x8000)
+  demotes, no per-tick name clones (`GovSample<'a>` borrows), `live` map skipped when idle,
+  config validation (finite 1..100 threshold, consecutive >= 1) · M5 rules: `above_normal`
+  0x8000 in parse+render, cpu_sets range cap 1024 (OOM guard), `parse_mask` rejects 0,
+  `eq_ignore_ascii_case` match_name + `ci_contains` cmdline, dead `!out.contains` dropped ·
+  M6 already gated (`#[cfg(test)] mod etw_net_probe` — audit read an older revision).
+- **Minors/nits fixed:** metric mask OnceLock cache + NIF_TIP-only modify when the bar height
+  is unchanged + `InvalidateRect` bErase 0; disk tail window HashMap (was O(N^2) scan);
+  dead `EVENT_COUNT`/`whitelised_guard`/`enabled`/`slot` param dropped; `disk_tail_finished`
+  wired into the panel pump (mirrors net); `EVENT_TRACE_PROPERTIES` in a repr(C) stack struct
+  (alignment guaranteed); governor dry_run/enabled flip clears demotion bookkeeping;
+  governor mojibake (â€”/Â§ → —/§); keep_awake accepts "on" (governor parity).
+- **Deferred (flagged):** ETW keyword narrowing (u64::MAX at level 5 kept — provider keywords
+  are undocumented, narrowing risks silent data loss); shared `etw_session` helper extraction
+  (~250 lines duplicated between the two children — bundle with the next ETW round);
+  net/disk temp-file keep-open optimization (open/close per 1 Hz flush kept — negligible).
+- **Suites at landing:** ui 259+1ign, platform 150+18ign, core 64+1ign, app 4+4+3+0+0+0,
+  0 failures. New tests: rgba_to_bgra, window_rates, set_config_flip_clears_bookkeeping,
+  power_only_rules_survive_and_governor_section_skipped, text_pid_substring_and_ascii_ci,
+  governor Above Normal + config-validation assertions.
+
 ## Round 48 (2026-12-14) — external perf/memory/correctness audit (owner-supplied) — fix sweep
 
 - **Criticals fixed:** C1 translation-table parse (`len>=4` + `chunks_exact(2)` slice of the
