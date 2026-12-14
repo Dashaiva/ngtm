@@ -198,10 +198,11 @@ pub struct DiskWorker {
 
 /// The child command line (pure, for tests).
 pub fn disk_worker_command(exe: &Path, outfile: &Path, parent_pid: u32) -> String {
+    // Audit C3: escaper-wrapped arguments (see net_worker_command).
     format!(
-        "\"{}\" --disk-worker \"{}\" {parent_pid}",
-        exe.display(),
-        outfile.display()
+        "{} --disk-worker {} {parent_pid}",
+        crate::launch::arg_quote(&exe.display().to_string()),
+        crate::launch::arg_quote(&outfile.display().to_string())
     )
 }
 
@@ -237,10 +238,10 @@ pub fn start_disk_worker() -> Result<DiskWorker, String> {
     File::create(&outfile).map_err(|e| format!("Cannot create the disk data file: {e}"))?;
     let stopflag = outfile.with_extension("stop");
     let params = format!(
-        "--disk-worker \"{}\" {} \"{}\"",
-        outfile.display(),
+        "--disk-worker {} {} {}",
+        crate::launch::arg_quote(&outfile.display().to_string()),
         std::process::id(),
-        stopflag.display()
+        crate::launch::arg_quote(&stopflag.display().to_string())
     );
     let exe_s = exe.display().to_string();
     let (tx, launch_rx) = mpsc::channel::<LaunchResult>();

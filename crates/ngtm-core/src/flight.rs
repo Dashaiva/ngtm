@@ -93,6 +93,11 @@ fn pair_map<'a>(prev: &'a [ProcCounters], cur: &'a [ProcCounters]) -> Vec<(u32, 
     let mut out = Vec::with_capacity(cur.len());
     for c in cur {
         if let Some(p) = prev_map.get(&c.pid) {
+            // Audit M2: a recycled pid (create_time mismatch, both known) has no valid
+            // delta baseline — skip it instead of reporting a corrupted spike.
+            if p.create_time != 0 && c.create_time != 0 && p.create_time != c.create_time {
+                continue;
+            }
             out.push((c.pid, *p, c));
         }
     }

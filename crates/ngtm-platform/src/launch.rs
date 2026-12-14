@@ -35,6 +35,43 @@ pub struct LaunchResult {
     pub elevated: bool,
 }
 
+/// Audit C3: quote ONE argument for a Windows command line the way `CommandLineToArgvW`
+/// expects it to be parsed back — the argument is wrapped in quotes; every `"` becomes
+/// `\"`; runs of backslashes are doubled when they immediately precede a `"` or end the
+/// argument (otherwise a trailing `\` would escape the closing quote and merge tokens).
+/// Used for every elevated child argument (registry names, folder paths, temp files).
+pub fn arg_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 3);
+    out.push('"');
+    let mut bs = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '\\' => bs += 1,
+            '"' => {
+                for _ in 0..bs * 2 {
+                    out.push('\\');
+                }
+                bs = 0;
+                out.push('\\');
+                out.push('"');
+            }
+            _ => {
+                for _ in 0..bs {
+                    out.push('\\');
+                }
+                bs = 0;
+                out.push(ch);
+            }
+        }
+    }
+    // Trailing backslashes precede the closing quote -> double them.
+    for _ in 0..bs * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 /// Split a command line into `(application, parameters)`.
 ///
 /// Handles a quoted first token (`"C:\Program Files\x\x.exe" -a`) and bare tokens
@@ -344,6 +381,19 @@ fn dump_error(what: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit C3: the escaper must round-trip through CommandLineToArgvW rules — trailing
+    /// backslashes doubled before the closing quote, embedded quotes escaped.
+    #[test]
+    fn arg_quote_escapes_backslashes_and_quotes() {
+        assert_eq!(arg_quote("plain"), "\"plain\"");
+        assert_eq!(arg_quote(r"C:\app\x.exe"), r#""C:\app\x.exe""#);
+        // Trailing backslash must be doubled or it would escape the closing quote.
+        assert_eq!(arg_quote(r"C:\folder\"), r#""C:\folder\\""#);
+        // Embedded quote becomes \" (with backslash run doubled before it).
+        assert_eq!(arg_quote(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(arg_quote(r#"a\"b"#), r#""a\\\"b""#);
+    }
 
     #[test]
     fn split_app_params_bare_token() {

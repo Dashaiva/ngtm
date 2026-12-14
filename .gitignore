@@ -11,7 +11,11 @@ Thumbs.db
 
 # Local scratch
 .openclaw/tmp/
+scratch/
 *.log
+
+# Debug archives
+*.zip
 
 # Distribution outputs (3.3)
 /dist/

@@ -101,6 +101,8 @@ fn list(json: bool) {
 
 /// Measure raw snapshot cost back-to-back (the per-tick enumeration cost, no sleep).
 fn bench(n: usize) {
+    // Audit m8: n=0 panicked on times[0] / len()-1 underflow.
+    let n = n.max(1);
     let mut times = Vec::with_capacity(n);
     let mut last_count = 0;
     for _ in 0..n {
@@ -213,6 +215,61 @@ fn ui() {
     ngtm_ui::run();
 }
 
+/// Audit C3: the elevated children run with admin rights, so their argv is validated,
+/// not just quoted. Worker outfile/stopflag must be an `ngtm-*` file DIRECTLY under
+/// %TEMP% (that is where the parent constructs them).
+fn temp_path_ok(p: &str) -> bool {
+    let path = std::path::Path::new(p);
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !name.starts_with("ngtm-") {
+        return false;
+    }
+    let Some(par) = path.parent() else {
+        return false;
+    };
+    let Ok(t) = std::env::temp_dir().canonicalize() else {
+        return false;
+    };
+    matches!(par.canonicalize(), Ok(pc) if pc == t)
+}
+
+/// Audit C3: registry value names for startup entries are plain names — never paths.
+fn safe_value_name(n: &str) -> bool {
+    !n.is_empty() && !n.contains('\\') && !n.contains('/') && !n.contains("..")
+}
+
+/// Audit C3: the exact StartupApproved subkeys the UI can legitimately target.
+const APPROVED_SUBKEYS: [&str; 3] = ["Run", "Run32", "StartupFolder"];
+
+/// Audit C3: the exact source subkeys run_sources() emits (plus "" for folder entries).
+const SOURCE_SUBKEYS: [&str; 5] = [
+    "",
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+    "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+    "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+    "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+];
+
+/// Audit C3: a folder target must be exactly the user or common Startup folder.
+fn startup_folder_ok(f: &str) -> bool {
+    if f.is_empty() {
+        return true;
+    }
+    let norm = |s: &str| s.trim_end_matches(['\\', '/']).to_lowercase();
+    let f_n = norm(f);
+    for base in [std::env::var("APPDATA"), std::env::var("ProgramData")] {
+        if let Ok(b) = base {
+            let known = norm(&format!("{b}\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"));
+            if f_n == known {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Headless net-collection mode (4.1b on-demand UAC): `ngtm --net-worker <outfile> <parent-pid>`.
 /// The elevated child that streams per-pid network counters to `outfile` for the parent UI.
 /// Like [`svc_cli`]: never a window, never the single-instance mutex; 0 = clean stop,
@@ -222,13 +279,20 @@ fn net_worker_cli(args: &[String]) {
     // old callers) is the graceful-stop signal: the child unwinds its ETW session itself
     // instead of being hard-killed while attached (a wedged kernel provider is unrecoverable).
     let code = match (args.get(2), args.get(3)) {
-        (Some(out), Some(pid)) => match pid.parse::<u32>() {
-            Ok(p) => ngtm_platform::net_worker::run_net_worker_child(
-                std::path::Path::new(out),
-                p,
-                None,
-                args.get(4).map(std::path::Path::new),
-            ),
+        (Some(out), Some(pid)) if temp_path_ok(out) => match pid.parse::<u32>() {
+            Ok(p) => {
+                let stop = args.get(4);
+                if stop.is_some_and(|s| !temp_path_ok(s)) {
+                    2
+                } else {
+                    ngtm_platform::net_worker::run_net_worker_child(
+                        std::path::Path::new(out),
+                        p,
+                        None,
+                        stop.map(std::path::Path::new),
+                    )
+                }
+            }
             Err(_) => 2,
         },
         _ => 2,
@@ -242,13 +306,20 @@ fn net_worker_cli(args: &[String]) {
 /// 0 = clean stop, 1 = ETW session could not start (DISKERR line in the file), 2 = usage.
 fn disk_worker_cli(args: &[String]) {
     let code = match (args.get(2), args.get(3)) {
-        (Some(out), Some(pid)) => match pid.parse::<u32>() {
-            Ok(p) => ngtm_platform::disk_worker::run_disk_worker_child(
-                std::path::Path::new(out),
-                p,
-                None,
-                args.get(4).map(std::path::Path::new),
-            ),
+        (Some(out), Some(pid)) if temp_path_ok(out) => match pid.parse::<u32>() {
+            Ok(p) => {
+                let stop = args.get(4);
+                if stop.is_some_and(|s| !temp_path_ok(s)) {
+                    2
+                } else {
+                    ngtm_platform::disk_worker::run_disk_worker_child(
+                        std::path::Path::new(out),
+                        p,
+                        None,
+                        stop.map(std::path::Path::new),
+                    )
+                }
+            }
             Err(_) => 2,
         },
         _ => 2,
@@ -300,6 +371,16 @@ fn set_run_action(args: &[String]) -> (i32, Option<String>) {
         "off" => false,
         _ => return (2, Some(format!("unknown state: {state}"))),
     };
+    // Audit C3: elevated child — allowlist the hive, subkey, and value name.
+    if hive != "hkcu" && hive != "hklm" {
+        return (2, Some(format!("hive rejected: {hive}")));
+    }
+    if !APPROVED_SUBKEYS.contains(&subkey) {
+        return (2, Some(format!("subkey rejected: {subkey}")));
+    }
+    if !safe_value_name(name) {
+        return (2, Some(format!("value name rejected: {name}")));
+    }
     match ngtm_platform::startup::set_startup_enabled(hive, subkey, name, enable) {
         Ok(()) => (0, None),
         Err(e) => (1, Some(e)),
@@ -331,6 +412,20 @@ fn del_run_action(args: &[String]) -> (i32, Option<String>) {
             )
         }
     };
+    // Audit C3: elevated child — allowlist subkeys, verify the folder is a real Startup
+    // folder, and reject path-shaped value names.
+    if !SOURCE_SUBKEYS.contains(&subkey) {
+        return (2, Some(format!("source subkey rejected: {subkey}")));
+    }
+    if !APPROVED_SUBKEYS.contains(&approved) && !approved.is_empty() {
+        return (2, Some(format!("approved subkey rejected: {approved}")));
+    }
+    if !startup_folder_ok(folder) {
+        return (2, Some(format!("folder rejected: {folder}")));
+    }
+    if !name.is_empty() && !safe_value_name(name) {
+        return (2, Some(format!("value name rejected: {name}")));
+    }
     match ngtm_platform::startup::delete_startup_entry("hklm", subkey, folder, name, approved) {
         Ok(()) => (0, None),
         Err(e) => (1, Some(e)),
@@ -472,7 +567,8 @@ mod tests {
             "maybe".to_string(),
         ]);
         assert_eq!(code, 2);
-        // Unknown hive -> platform error (1), no write attempted.
+        // Unknown hive -> validation reject (2, audit C3: the elevated child allowlists
+        // the hive before the platform layer ever sees it), no write attempted.
         let (code, msg) = set_run_action(&[
             "ngtm".to_string(),
             "--set-run".to_string(),
@@ -481,8 +577,8 @@ mod tests {
             "X".to_string(),
             "on".to_string(),
         ]);
-        assert_eq!(code, 1);
-        assert!(msg.unwrap().contains("unknown hive"));
+        assert_eq!(code, 2);
+        assert!(msg.unwrap().contains("hive rejected"));
     }
 }
 

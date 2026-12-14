@@ -25,7 +25,9 @@ use std::ffi::c_void;
 use std::mem;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
 };
@@ -219,6 +221,9 @@ fn per_process_extras(pid: u32, create_time: u64) -> (u64, u64, Option<String>) 
         // fresh (the pid leaves the table anyway; pruning would catch it — this is belt-and-
         // suspenders for the same-tick case).
         drop_io_handle(pid);
+        // Audit C2: h is CLOSED now — never touch it again this tick (use-after-close on a
+        // recycled kernel handle is UB at the handle-table level).
+        return (0, 0, None);
     }
     // P1: friendly-cache hits need no handle work; a miss queries the path via this handle.
     let friendly = friendly_cached(pid, create_time, h);
@@ -561,14 +566,15 @@ fn file_description_of(path_w: &[u16]) -> Option<String> {
             .chain(std::iter::once(0))
             .collect();
         if VerQueryValueW(buf.as_ptr() as *const c_void, sub.as_ptr(), &mut p, &mut len) != 0
-            && len >= 8
+            && len >= 4
         {
-            let pairs = &*(p as *const [u16; 4]);
-            langs.push((pairs[0], pairs[1]));
-            let mut i = 2;
-            while i + 1 < len as usize / 2 {
-                langs.push((pairs[i], pairs[i + 1]));
-                i += 2;
+            // Audit C1: slice to the ACTUAL returned length (a single-language PE has one
+            // pair = 4 bytes; multilingual PEs can have many) and read pairs with
+            // chunks_exact — the old fixed [u16; 4] cast panicked on 3+ pairs.
+            let n = (len as usize) / 2;
+            let pairs = unsafe { std::slice::from_raw_parts(p as *const u16, n) };
+            for chunk in pairs.chunks_exact(2) {
+                langs.push((chunk[0], chunk[1]));
             }
         }
         if langs.is_empty() {
@@ -620,12 +626,22 @@ fn process_image_path(h: HANDLE) -> Option<String> {
     // SAFETY: QueryFullProcessImageNameW writes at most `buf.len()` wide chars and reports
     // the needed length on failure; a too-small buffer just means None (R6 graceful).
     unsafe {
-        let mut buf = vec![0u16; 2048];
-        let mut len = buf.len() as u32;
-        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0 {
-            return None;
+        // Audit m6: stack-first — the 4 KB heap Vec churned on every call; only genuinely
+        // long (extended-length) paths pay the allocation.
+        let mut small = [0u16; 512];
+        let mut len = small.len() as u32;
+        if QueryFullProcessImageNameW(h, 0, small.as_mut_ptr(), &mut len) == 0 {
+            if GetLastError() != 122 /* ERROR_INSUFFICIENT_BUFFER */ || len == 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; len as usize];
+            len = buf.len() as u32;
+            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0 {
+                return None;
+            }
+            return Some(String::from_utf16_lossy(&buf[..len as usize]));
         }
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
+        Some(String::from_utf16_lossy(&small[..len as usize]))
     }
 }
 
@@ -830,26 +846,10 @@ pub fn sample_system_core() -> SystemCounters {
 /// Network octets summed across all interfaces — the `GetIfTable2` slice of [`sample_system`]
 /// (~0.5 ms; the sampler calls this every other tick, docs P5). Zeroes on failure (R6).
 pub fn sample_net() -> (u64, u64) {
-    // SAFETY: GetIfTable2 fills the table pointer on success; FreeMibTable releases it. The
-    // row walk stays inside NumEntries, which the API itself writes.
-    unsafe {
-        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
-        if GetIfTable2(&mut table) == 0 && !table.is_null() {
-            let t = &*table;
-            let rows = t.Table.as_ptr();
-            let mut rx = 0u64;
-            let mut tx = 0u64;
-            for i in 0..t.NumEntries as usize {
-                let row = &*rows.add(i);
-                rx = rx.saturating_add(row.InOctets);
-                tx = tx.saturating_add(row.OutOctets);
-            }
-            FreeMibTable(table as *const c_void);
-            (rx, tx)
-        } else {
-            (0, 0)
-        }
-    }
+    // Audit nit (dead code): the old body duplicated sample_net_split's GetIfTable2 walk;
+    // delegate and take the all-interface pair.
+    let (rx, tx, _, _) = sample_net_split();
+    (rx, tx)
 }
 
 /// One `GetIfTable2` walk: (all-interface rx, tx, physical-NIC rx, tx).
@@ -904,8 +904,21 @@ fn is_physical_nic(row: &MIB_IF_ROW2) -> bool {
     if row.Type != 6 && row.Type != 71 {
         return false;
     }
-    let desc = if_row_desc(row);
-    !desc.ends_with("-0000") && !desc.contains("Virtual")
+    // Audit m6: scan the UTF-16 description in place — the old code allocated a
+    // Vec<u16> + String per row per tick just for two substring checks.
+    let end = row
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(row.Description.len());
+    let d = &row.Description[..end];
+    let tail: Vec<u16> = "-0000".encode_utf16().collect();
+    let ends_0000 = d.len() >= tail.len() && d[d.len() - tail.len()..] == tail[..];
+    if ends_0000 {
+        return false;
+    }
+    let virt: Vec<u16> = "Virtual".encode_utf16().collect();
+    !d.windows(virt.len()).any(|w| *w == virt[..])
 }
 
 #[cfg(test)]

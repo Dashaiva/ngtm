@@ -287,7 +287,18 @@ fn cpu_info() -> CpuInfo {
         }
     }
     let logical = unsafe { GetActiveProcessorCount(0xffff) } as usize;
-    let virtualization = (core::arch::x86_64::__cpuid_count(1, 0).ecx >> 31) & 1 == 1;
+    // Audit m5: the CPUID hypervisor bit (ecx>>31) means "a hypervisor is ACTIVE" (VBS/
+    // WSL2/VM), not "firmware VT-x/AMD-V is enabled" — TM parity wants the firmware state.
+    // PF_VIRT_FIRMWARE_ENABLED (21) answers it; fall back to the hypervisor bit for guests
+    // where the firmware feature reads false inside a VM.
+    let virt_firmware = unsafe {
+        use windows_sys::Win32::System::Threading::{
+            IsProcessorFeaturePresent, PF_VIRT_FIRMWARE_ENABLED,
+        };
+        IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED)
+    };
+    let virtualization = virt_firmware != 0
+        || (core::arch::x86_64::__cpuid_count(1, 0).ecx >> 31) & 1 == 1;
     CpuInfo {
         model,
         base_mhz,
@@ -627,6 +638,9 @@ fn nets_static() -> Vec<NetInfo> {
         let mut size = 15_000u32;
         let mut buf = vec![0u8; size as usize];
         let mut rc;
+        // Audit C5: cap the buffer-growth retry loop (pathological 122 responses must not
+        // spin forever — R6) and never deref a zero-size buffer.
+        let mut tries = 0u32;
         loop {
             rc = GetAdaptersAddresses(
                 0,
@@ -638,9 +652,13 @@ fn nets_static() -> Vec<NetInfo> {
             if rc != 122 {
                 break;
             }
+            tries += 1;
+            if tries >= 4 || size == 0 {
+                break;
+            }
             buf = vec![0u8; size as usize];
         }
-        if rc == 0 {
+        if rc == 0 && size > 0 {
             let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
             loop {
                 let a = &*cur;
@@ -651,20 +669,23 @@ fn nets_static() -> Vec<NetInfo> {
                 let mut u = a.FirstUnicastAddress;
                 while !u.is_null() {
                     let ua = &*u;
-                    let sa = ua.Address.lpSockaddr as *const SAProbe;
-                    if !sa.is_null() {
-                        let sa = &*sa;
-                        let fam = sa.family;
-                        if fam == 2 {
+                    // Audit C5: read through the raw pointer guarded by the ACTUAL
+                    // sockaddr length (iSockaddrLength) — the old code built a 28-byte
+                    // &SAProbe reference even for 16-byte sockaddr_in (UB on page edges).
+                    let lp = ua.Address.lpSockaddr;
+                    let sock_len = ua.Address.iSockaddrLength;
+                    if !lp.is_null() && sock_len >= 2 {
+                        let fam = *(lp as *const u16);
+                        if fam == 2 && sock_len >= 16 {
                             // AF_INET - skip APIPA (169.254/16)
-                            let o = &sa.v4;
+                            let o = std::slice::from_raw_parts((lp as *const u8).add(4), 4);
                             if !(o[0] == 169 && o[1] == 254) && v4.is_none() {
                                 v4 = Some(format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]));
                             }
-                        } else if fam == 23 {
+                        } else if fam == 23 && sock_len >= 24 {
                             // AF_INET6 - prefer the global 2000::/3 address (TM shows
                             // the public one, not ULA/link-local); fallback skips those.
-                            let b = &sa.v6[0..16];
+                            let b = std::slice::from_raw_parts((lp as *const u8).add(8), 16);
                             let s = ipv6_str(b);
                             if b[0] & 0xE0 == 0x20 {
                                 if g6.is_none() {
@@ -738,16 +759,6 @@ fn nets_static() -> Vec<NetInfo> {
         }
     }
     out
-}
-
-/// Minimal sockaddr probe: family at 0, IPv4 bytes at 4 (sockaddr_in), IPv6 bytes at
-/// 8 (sockaddr_in6); sized to sockaddr_in6 so no read leaves the allocation.
-#[repr(C)]
-struct SAProbe {
-    family: u16,
-    _port: u16,
-    v4: [u8; 4],
-    v6: [u8; 20],
 }
 
 fn ipv6_str(b: &[u8]) -> String {
@@ -1231,11 +1242,13 @@ fn fmt_cim_date(s: &str) -> String {
 
 fn capacity_of(letter: char) -> u64 {
     let root = pw(&format!("{letter}:\\"));
-    let mut free = 0u64;
-    // SAFETY: null total/free pointers are legal; only the capacity out-param is read.
+    let mut total = 0u64;
+    // SAFETY: null pointers are legal; only the total-bytes out-param (3rd arg) is read.
+    // Audit C4: the old code passed &mut free as the 4th param (TOTAL FREE bytes) and
+    // reported it as capacity — that is free space, not capacity (R7 violation).
     unsafe {
-        if GetDiskFreeSpaceExW(root.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &mut free) != 0 {
-            free
+        if GetDiskFreeSpaceExW(root.as_ptr(), std::ptr::null_mut(), &mut total, std::ptr::null_mut()) != 0 {
+            total
         } else {
             0
         }
@@ -1454,7 +1467,9 @@ fn gpu_location(pnp: &str) -> String {
                 0,
             );
             if hr == 0 {
-                if ptype == 1 /* DEVPROP_TYPE_STRING */ && !buf.is_empty() {
+                // Audit M9: DEVPROP_TYPE_STRING is 0x12 in devpropdef.h (1 is
+                // DEVPROP_TYPE_NULL) — the old check made this field always empty.
+                if ptype == 0x12 && !buf.is_empty() {
                     let mut words: Vec<u16> = buf
                         .chunks_exact(2)
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))

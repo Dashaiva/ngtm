@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
 use windows_sys::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, DIB_RGB_COLORS,
 };
@@ -56,14 +56,25 @@ pub fn exe_path_of_pid(pid: u32) -> Option<String> {
         if h.is_null() {
             return None;
         }
-        let mut buf = vec![0u16; 2048];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        // Audit m6: stack-first; only extended-length paths pay a heap allocation.
+        let mut small = [0u16; 512];
+        let mut len = small.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, small.as_mut_ptr(), &mut len);
+        if ok == 0 && GetLastError() == 122 /* ERROR_INSUFFICIENT_BUFFER */ && len > 0 {
+            let mut buf = vec![0u16; len as usize];
+            len = buf.len() as u32;
+            let ok2 = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(h);
+            if ok2 == 0 || len == 0 {
+                return None;
+            }
+            return Some(String::from_utf16_lossy(&buf[..len as usize]));
+        }
         CloseHandle(h);
         if ok == 0 || len == 0 {
             return None;
         }
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
+        Some(String::from_utf16_lossy(&small[..len as usize]))
     }
 }
 

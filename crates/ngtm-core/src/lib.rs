@@ -276,6 +276,10 @@ pub fn total_disk_mbps(prev: &[ProcCounters], cur: &[ProcCounters], wall_ns: u64
     let mut bytes = 0f64;
     for p in cur {
         if let Some(pp) = prev_map.get(&p.pid) {
+            // Audit M2: recycled pids have no valid baseline (same guard as pair_map).
+            if pp.create_time != 0 && p.create_time != 0 && pp.create_time != p.create_time {
+                continue;
+            }
             bytes += p.read_bytes.saturating_sub(pp.read_bytes) as f64;
             bytes += p.write_bytes.saturating_sub(pp.write_bytes) as f64;
         }
@@ -315,10 +319,15 @@ pub struct HistoryBuffer {
 
 impl HistoryBuffer {
     pub fn new(cap: usize) -> Self {
-        HistoryBuffer { cap: cap.max(1), samples: VecDeque::with_capacity(cap.max(1)) }
+        // Audit m7: cap 0 now means truly disabled (no storage, no per-tick work) — the
+        // GUI never reads the history, so it runs with 0; CLI --hist/tests keep real caps.
+        HistoryBuffer { cap, samples: VecDeque::with_capacity(cap) }
     }
 
     pub fn push(&mut self, s: HistorySample) {
+        if self.cap == 0 {
+            return;
+        }
         if self.samples.len() == self.cap {
             self.samples.pop_front();
         }

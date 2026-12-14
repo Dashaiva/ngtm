@@ -204,10 +204,12 @@ pub struct NetWorker {
 /// The child command line (pure, for tests): exe quoted (paths may contain spaces), then
 /// `--net-worker`, the quoted output file, and the parent pid.
 pub fn net_worker_command(exe: &Path, outfile: &Path, parent_pid: u32) -> String {
+    // Audit C3: every interpolated argument goes through the CommandLineToArgvW-safe
+    // escaper (trailing backslashes / embedded quotes can no longer merge tokens).
     format!(
-        "\"{}\" --net-worker \"{}\" {parent_pid}",
-        exe.display(),
-        outfile.display()
+        "{} --net-worker {} {parent_pid}",
+        crate::launch::arg_quote(&exe.display().to_string()),
+        crate::launch::arg_quote(&outfile.display().to_string())
     )
 }
 
@@ -262,10 +264,10 @@ pub fn start_net_worker() -> Result<NetWorker, String> {
     File::create(&outfile).map_err(|e| format!("Cannot create the net data file: {e}"))?;
     let stopflag = outfile.with_extension("stop");
     let params = format!(
-        "--net-worker \"{}\" {} \"{}\"",
-        outfile.display(),
+        "--net-worker {} {} {}",
+        crate::launch::arg_quote(&outfile.display().to_string()),
         std::process::id(),
-        stopflag.display()
+        crate::launch::arg_quote(&stopflag.display().to_string())
     );
     let exe_s = exe.display().to_string();
     let (tx, launch_rx) = mpsc::channel::<LaunchResult>();

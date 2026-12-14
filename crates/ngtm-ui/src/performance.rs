@@ -93,6 +93,11 @@ pub fn set_cap(h: &mut PerfHist, cap: usize) {
         while q.len() > cap {
             q.pop_front();
         }
+        // Audit C6: pop_front never returns memory — a 24h->60s window switch would
+        // otherwise leak the peak capacity until exit.
+        if q.capacity() > cap.saturating_mul(2) {
+            q.shrink_to_fit();
+        }
     }
     h.cap = cap;
     trim(&mut h.cpu, cap);
@@ -171,6 +176,14 @@ impl PerfHist {
             self.gpu_shared.push(VecDeque::new());
         }
         for (i, g) in s.gpu.iter().enumerate() {
+            // Audit m8: a known engine missing from this tick still advances one slot
+            // (0.0) — otherwise its ring drifts off the shared time axis.
+            for pos in 0..self.gpu_engines[i].len() {
+                let known = self.gpu_engines[i][pos].0;
+                if !g.engines.iter().any(|(l, _)| *l == known) {
+                    push_cap(&mut self.gpu_engines[i][pos].1, 0.0, cap);
+                }
+            }
             for (label, v) in &g.engines {
                 if let Some(pos) = self.gpu_engines[i].iter().position(|(l, _)| l == label) {
                     push_cap(&mut self.gpu_engines[i][pos].1, *v, cap);

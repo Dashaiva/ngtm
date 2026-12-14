@@ -716,7 +716,13 @@ fn elevated_service_retry(verb: &str, name: &str) -> Result<(), String> {
 /// contain spaces) and so is the service name (names may contain spaces; the child's
 /// argument parsing honors quotes).
 fn svc_retry_command(exe: &std::path::Path, verb: &str, name: &str) -> String {
-    format!("\"{}\" --svc {verb} \"{name}\"", exe.display())
+    // Audit C3: escaper-wrapped arguments (trailing backslash / embedded quote safe).
+    format!(
+        "{} --svc {} {}",
+        ngtm_platform::launch::arg_quote(&exe.display().to_string()),
+        verb,
+        ngtm_platform::launch::arg_quote(name)
+    )
 }
 
 /// Status-bar line for a resolved service action (pure, for tests). `Elevated` outcomes
@@ -1079,7 +1085,9 @@ fn row_h(kind: RowKind, density: Density) -> f32 {
 
 impl ProcessesView {
     pub fn new(cx: &mut gpui::Context<Self>) -> Self {
-        let sampler = Sampler::start_with(1000, 5000, 120);
+        // Audit m7: the GUI renders from PerfHist, never Sampler::history_snapshot —
+        // run the history buffer disabled (cap 0) so no per-tick lock+push happens.
+        let sampler = Sampler::start_with(1000, 5000, 0);
         // App identity icon worker (chunk 2.4c): one background thread owns all GDI
         // shell-icon extraction. Requests: pids; replies: encoded BMP bytes (None = no
         // icon). If the thread ever dies, requests silently stop arriving and rows keep
@@ -1191,6 +1199,8 @@ impl ProcessesView {
             .as_ref()
             .map(|p| settings::load(p))
             .unwrap_or_default();
+        // Audit m8: read rules.ini ONCE — rules and governor config both parse from it.
+        let rules_text = std::fs::read_to_string(rules_ini_path()).unwrap_or_default();
         ProcessesView {
             theme: settings.resolve_theme(),
             active_page: "Processes".to_string(),
@@ -1261,16 +1271,16 @@ impl ProcessesView {
             minimized_applied: false,
             startup_sel: None,
             suspended: HashSet::new(),
-            rules: ngtm_core::rules::load_rules(&rules_ini_path()).unwrap_or_default(),
+            // Audit m8: read rules.ini ONCE — the old code read it twice (load_rules +
+            // the governor parse below).
+            rules: ngtm_core::rules::parse_rules(&rules_text),
             eco_watch: HashMap::new(),
             last_eco_reassert: std::time::Instant::now(),
             last_ppid_map: HashMap::new(),
             power_tracker: ngtm_core::power::PowerTracker::default(),
             power_watch: HashMap::new(),
             governor: ngtm_core::governor::Governor::new(
-                ngtm_core::governor::parse_governor_config(
-                    &std::fs::read_to_string(rules_ini_path()).unwrap_or_default(),
-                ),
+                ngtm_core::governor::parse_governor_config(&rules_text),
             ),
             gov_class_cache: HashMap::new(),
             gov_log_open: false,
@@ -1804,6 +1814,11 @@ impl ProcessesView {
             None => HashMap::new(),
         };
         let wall = frame.wall_ns;
+        // Audit M2: a recycled pid (create_time mismatch, both known) has no valid delta
+        // baseline — show 0 instead of a corrupted spike (same guard as flight::pair_map).
+        let baseline_ok = |pp: &ProcCounters, p: &ProcCounters| -> bool {
+            pp.create_time == 0 || p.create_time == 0 || pp.create_time == p.create_time
+        };
         let cpu_map: HashMap<u32, f64> = frame
             .procs
             .iter()
@@ -1812,6 +1827,7 @@ impl ProcessesView {
                     p.pid,
                     prev_map
                         .get(&p.pid)
+                        .filter(|pp| baseline_ok(pp, p))
                         .map(|pp| cpu_pct(pp, p, wall, self.num_cpus))
                         .unwrap_or(0.0),
                 )
@@ -1826,6 +1842,7 @@ impl ProcessesView {
                     p.pid,
                     prev_map
                         .get(&p.pid)
+                        .filter(|pp| baseline_ok(pp, p))
                         .map(|pp| disk_mbps(pp, p, wall))
                         .unwrap_or(0.0),
                 )
@@ -2489,9 +2506,13 @@ impl ProcessesView {
         let exe = std::env::current_exe()
             .map_err(|_| "Elevation unavailable: the app path cannot be resolved.".to_string())?;
         let state = if enable { "on" } else { "off" };
+        // Audit C3: escaper-wrapped arguments.
         let command = format!(
-            "\"{}\" --set-run hklm \"{subkey}\" \"{value_name}\" {state}",
-            exe.display()
+            "{} --set-run hklm {} {} {}",
+            ngtm_platform::launch::arg_quote(&exe.display().to_string()),
+            ngtm_platform::launch::arg_quote(subkey),
+            ngtm_platform::launch::arg_quote(value_name),
+            state
         );
         ngtm_platform::run_elevated_wait(&command, std::time::Duration::from_secs(20))
     }
@@ -2546,13 +2567,14 @@ The {where} entry is removed for good.",
     ) -> Result<(), String> {
         let exe = std::env::current_exe()
             .map_err(|_| "Elevation unavailable: the app path cannot be resolved.".to_string())?;
+        // Audit C3: escaper-wrapped arguments.
         let command = format!(
-            "\"{}\" --del-run \"{}\" \"{}\" \"{}\" \"{}\"",
-            exe.display(),
-            source_subkey,
-            source_folder,
-            value_name,
-            approved_subkey
+            "{} --del-run {} {} {} {}",
+            ngtm_platform::launch::arg_quote(&exe.display().to_string()),
+            ngtm_platform::launch::arg_quote(source_subkey),
+            ngtm_platform::launch::arg_quote(source_folder),
+            ngtm_platform::launch::arg_quote(value_name),
+            ngtm_platform::launch::arg_quote(approved_subkey)
         );
         ngtm_platform::run_elevated_wait(&command, std::time::Duration::from_secs(20))
     }
@@ -3334,24 +3356,20 @@ The {where} entry is removed for good.",
         if self.active_page != "Processes" {
             return;
         }
-        let nav: Vec<usize> = self
-            .rows
+        // Audit M10: navigate the DISPLAYED rows, not the raw table — collapsed app
+        // members and filtered-out processes must not be arrow-selectable.
+        let nav: Vec<u32> = self
+            .display_rows()
             .iter()
-            .enumerate()
-            .filter(|(_, r)| !matches!(r.kind, RowKind::AppsHeader | RowKind::BackgroundHeader))
-            .map(|(i, _)| i)
+            .filter(|r| !matches!(r.kind, RowKind::AppsHeader | RowKind::BackgroundHeader))
+            .map(|r| r.pid)
             .collect();
         if nav.is_empty() {
             return;
         }
-        let current = self
-            .selected
-            .and_then(|pid| nav.iter().position(|&i| self.rows[i].pid == pid));
-        let next = match current {
-            Some(c) => {
-                let t = (c as isize + delta).clamp(0, nav.len() as isize - 1);
-                nav[t as usize]
-            }
+        let current = self.selected.and_then(|pid| nav.iter().position(|&p| p == pid));
+        let next_pid = match current {
+            Some(c) => nav[(c as isize + delta).clamp(0, nav.len() as isize - 1) as usize],
             None => {
                 if delta >= 0 {
                     nav[0]
@@ -3360,7 +3378,7 @@ The {where} entry is removed for good.",
                 }
             }
         };
-        self.select_only(self.rows[next].pid);
+        self.select_only(next_pid);
     }
 
     /// End task: app rows end the whole tree (TM semantics), others end just the process.
@@ -3695,7 +3713,8 @@ The {where} entry is removed for good.",
             if gone > 0 {
                 parts.push(format!("{gone} already gone"));
             }
-            Some(format!("Batch end ({} of {}): {}", total, total, parts.join(", ")))
+            // Audit m8: the first number is the SUCCEEDED count, not total-of-total.
+            Some(format!("Batch end ({ok} of {total}): {}", parts.join(", ")))
         };
         self.sel_set.clear();
         self.selected = None;
@@ -4009,8 +4028,12 @@ The {where} entry is removed for good.",
                     i += 1; // handled under its root
                 }
                 RowKind::Proc => {
-                    // Background section collapsed while browsing: hide the row.
-                    if !(q_empty && self.collapsed_bg) && m(row) {
+                    // Background section collapsed while browsing: hide the row. Audit M10:
+                    // the collapse only applies in Grouped mode — Flat/Tree have no section
+                    // headers, so a stale collapsed_bg must not blank those views.
+                    let bg_hidden =
+                        q_empty && self.collapsed_bg && self.settings.view_mode == ViewMode::Grouped;
+                    if !bg_hidden && m(row) {
                         out.push(row);
                     }
                     i += 1;
@@ -4096,7 +4119,9 @@ The {where} entry is removed for good.",
             .filter(|(j, _)| *j != idx)
             .map(|(_, &w)| w)
             .sum();
-        (viewport_w - LEFT_PAD - CARET_W - RIGHT_PAD - COL_GAP * 5.0 - others_min)
+        // Audit m8: match the COL_GAP * 6.0 chrome used by content_w/refit_columns/tests
+        // (the old 5.0 disagreed by one gap per resize computation).
+        (viewport_w - LEFT_PAD - CARET_W - RIGHT_PAD - COL_GAP * 6.0 - others_min)
             .max(MIN_COL_W[idx])
     }
 
@@ -4464,6 +4489,11 @@ The {where} entry is removed for good.",
                         "Services" => &this.services_scroll,
                         "Details" => &this.details_scroll,
                         "Users" => &this.users_scroll,
+                        // Audit M10: the outer match had these arms but the drag closure
+                        // did not — Ports/Settings thumbs read the Processes handle and
+                        // scrolled the wrong view.
+                        "Ports" => &this.ports_scroll,
+                        "SettingsDialog" => &this.settings_dialog_scroll,
                         _ => &this.scroll_handle,
                     };
                     let track_h = handle.bounds().size.height.as_f32();
@@ -5103,6 +5133,26 @@ The {where} entry is removed for good.",
                     "Copy command line".to_string(),
                     "Copy PID".to_string(),
                     "Open Folder in Terminal".to_string(),
+                    // Audit m8: the width-measurement list omitted the 7.x/8.x items —
+                    // long labels could run past the panel edge.
+                    if multi {
+                        format!(
+                            "{} {sel_n} processes",
+                            if self.suspended.contains(pid) {
+                                "Resume"
+                            } else {
+                                "Suspend"
+                            }
+                        )
+                    } else if self.suspended.contains(pid) {
+                        "Resume".to_string()
+                    } else {
+                        "Suspend".to_string()
+                    },
+                    "Apply rules to tree".to_string(),
+                    "Trim working set".to_string(),
+                    "Smart restraint log...".to_string(),
+                    "Disk Activity...".to_string(),
                 ]
             }
             MenuTarget::Service { .. } => vec![
@@ -5847,10 +5897,16 @@ The {where} entry is removed for good.",
 
         // Path input (card surface, focused look, caret, placeholder).
         let input_inner_w = W - 2.0 * DLG_PAD - 2.0;
-        let text_w = if lf.text.is_empty() {
+        // Audit M10: the caret must sit after the text BEFORE the cursor, not after the
+        // whole string — otherwise Left/Right/Home/End never move the caret visually.
+        let mut cut = lf.cursor.min(lf.text.len());
+        while cut > 0 && !lf.text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let text_w = if cut == 0 {
             0.0
         } else {
-            measure_text(window, &lf.text, tokens::type_scale::BODY)
+            measure_text(window, &lf.text[..cut], tokens::type_scale::BODY)
         };
         let caret_x = (tokens::spacing::S12 + text_w).min(input_inner_w - tokens::spacing::S12 - 2.0);
         let display = if lf.text.is_empty() { "File path…".to_string() } else { lf.text.clone() };
@@ -6186,10 +6242,15 @@ The {where} entry is removed for good.",
         // Command line: card surface with the focused look (the dialog owns the keyboard),
         // a placeholder when empty, and a measured caret so mid-string edits read right.
         let input_inner_w = RUN_DLG_W - 2.0 * DLG_PAD - 2.0; // panel padding + 1px borders
-        let text_w = if dlg.text.is_empty() {
+        // Audit M10: measure up to the cursor (see lock-finder twin above).
+        let mut cut = dlg.cursor.min(dlg.text.len());
+        while cut > 0 && !dlg.text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let text_w = if cut == 0 {
             0.0
         } else {
-            measure_text(window, &dlg.text, tokens::type_scale::BODY)
+            measure_text(window, &dlg.text[..cut], tokens::type_scale::BODY)
         };
         let caret_x = (tokens::spacing::S12 + text_w).min(input_inner_w - tokens::spacing::S12 - 2.0);
         let display = if dlg.text.is_empty() {
@@ -6333,7 +6394,10 @@ The {where} entry is removed for good.",
                 } else {
                     theme.on_accent
                 },
-            ));
+            ))
+            // Audit M10: the primary button never got a label — it rendered as a blank
+            // accent rectangle.
+            .child("Run");
         if !blank {
             run = run.cursor_pointer().hover(|d| d.bg(rgb(theme.accent_hover)));
             run = run.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -7182,13 +7246,18 @@ impl ProcessesView {
         cx: &mut gpui::Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let t = text.into();
-        el.on_hover(cx.listener(move |this, hovered: &bool, _, _| {
+        el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             if *hovered {
                 this.tip = Some((t.clone(), anchor.0, anchor.1));
                 this.tip_visible = false;
                 this.tip_deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
             } else if this.tip.as_ref().map(|(s, _, _)| *s == *t).unwrap_or(false) {
                 this.tip = None;
+                // Audit m1: repaint on leave — without notify the cleared tooltip stays
+                // on screen until the next unrelated frame.
+                if this.tip_visible {
+                    cx.notify();
+                }
                 this.tip_visible = false;
             }
         }))
@@ -7197,7 +7266,10 @@ impl ProcessesView {
     /// Round 36: toggle the search caret when its 530 ms deadline passes and the view
     /// owns the keyboard (no modal open). Returns true when the caret state changed.
     fn pump_caret_blink(&mut self) -> bool {
+        // Audit m1: the caret only renders inside the pill — blinking while the pill is
+        // inactive repaints the whole window ~2 Hz for nothing.
         if !self.view_focused
+            || !self.pill_focused
             || self.menu.is_some()
             || self.run_dialog.is_some()
             || self.lock_finder.is_some()
@@ -7448,7 +7520,14 @@ impl Render for ProcessesView {
             .flex()
             .flex_col();
 
-        let vis = self.display_rows();
+        // Audit M4: the row build (display_rows + virtualized proc_row calls) only feeds
+        // the Processes page — on every other tab it was constructed and dropped each
+        // frame. Gate the expensive part; the empty wrapper div stays cheap.
+        let vis: Vec<&Row> = if self.active_page == "Processes" {
+            self.display_rows()
+        } else {
+            Vec::new()
+        };
         let track_h = self.scroll_handle.bounds().size.height.as_f32();
         let view_top = -self.scroll_handle.offset().y.as_f32();
         // Visible slice + overscan; spacers keep the total content height exact so the
@@ -9992,9 +10071,11 @@ mod keyboard_tests {
         win.update(|v, _, _| v.caret_deadline = past);
         assert!(!win.update(|v, _, _| v.pump_caret_blink()));
         assert!(win.read(|v, _| v.caret_on));
-        // Focused + deadline passed: the caret toggles.
+        // Focused + deadline passed: the caret toggles. (Audit m1: the caret only
+        // renders inside the pill, so the blink is gated on pill_focused too.)
         win.update(|v, _, _| {
             v.view_focused = true;
+            v.pill_focused = true;
             v.caret_deadline = past;
         });
         assert!(win.update(|v, _, _| v.pump_caret_blink()));
@@ -10435,10 +10516,10 @@ mod keyboard_tests {
             ]));
             v.selected = None;
         });
-        // Navigable sequence = non-header rows in display order. Grouping decides the order;
-        // the test follows whatever it produced rather than hard-coding it.
+        // Navigable sequence = non-header rows in DISPLAY order (audit M10: keyboard
+        // nav must not land on collapsed/filtered-out rows).
         let nav: Vec<u32> = win.read(|v, _| {
-            v.rows
+            v.display_rows()
                 .iter()
                 .filter(|r| !matches!(r.kind, RowKind::AppsHeader | RowKind::BackgroundHeader))
                 .map(|r| r.pid)
@@ -12568,8 +12649,9 @@ mod performance_tests {
 
     /// The Performance page must render both with empty history (em-dash headlines, flat
     /// graphs) and with populated history — and the nav switch itself must not panic. The
-    /// sampler thread fills its ring buffer on its own schedule, so history accumulates even
-    /// though the test harness never pumps frames into the view.
+    /// sampler thread deposits frames on its own schedule, so PerfHist accumulates even
+    /// though the test harness never pumps frames into the view (audit m7: the GUI keeps
+    /// PerfHist, not the Sampler ring buffer).
     #[test]
     fn performance_page_renders_empty_then_populated() {
         let (_app, mut win) = open_view();
@@ -12588,18 +12670,23 @@ mod performance_tests {
         // First render: history may well be empty (first frame carries no delta).
         win.draw();
 
-        // Wait for the sampler's 1 Hz tick to deposit at least one history point, then render
-        // again with real data.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        // Wait for the Performance tab to accumulate history (audit m7: the GUI sampler
+        // no longer keeps the Sampler ring buffer — PerfHist is the retained history).
+        // The harness only pumped one frame at open, so pump here like production does;
+        // the first PDH collect is a warmup (excluded), so two valid frames are needed.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         while std::time::Instant::now() < deadline {
-            let n = win.read(|v, _| v.sampler.history_snapshot().len());
-            if n > 0 {
+            if let Some(frame) = win.update(|v, _, _| {
+                v.sampler.recv_timeout(std::time::Duration::from_millis(200))
+            }) {
+                win.update(|v, _, _| v.apply_frame(frame));
+            }
+            if win.read(|v, _| v.perf_hist.cpu.len()) > 0 {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        let n = win.read(|v, _| v.sampler.history_snapshot().len());
-        assert!(n > 0, "sampler ring buffer stayed empty for 4s");
+        let n = win.read(|v, _| v.perf_hist.cpu.len());
+        assert!(n > 0, "perf history stayed empty for 8s");
         win.draw();
     }
 

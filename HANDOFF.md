@@ -362,6 +362,43 @@ temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metr
 - Suites: ui 257+1ign, platform 147+18ign, core 61+1ign, app 8. Release EXIT=0; deployed
   (pid 11024); owner visually confirmed the taskbar icon.
 
+## Round 48 (2026-12-14) — external perf/memory/correctness audit (owner-supplied) — fix sweep
+
+- **Criticals fixed:** C1 translation-table parse (`len>=4` + `chunks_exact(2)` slice of the
+  ACTUAL length; old fixed `[u16;4]` cast panicked on 3+ pairs and skipped 1-pair PEs);
+  C2 use-after-close in `per_process_extras` (early return after `drop_io_handle`);
+  C3 UAC boundary hardened — `launch::arg_quote` (CommandLineToArgvW rules: trailing/quote
+  backslash runs doubled, `"` escaped) on every elevated arg (svc/set-run/del-run/net/disk),
+  plus main.rs validation: worker outfile/stopflag must be `ngtm-*` directly under %TEMP%,
+  set-run hive/subkey/value allowlists, del-run source/approved subkey allowlists +
+  `startup_folder_ok` (user/common Startup only) + path-shaped value-name rejection;
+  C4 `capacity_of` read the 4th param (free bytes) — now 3rd (`total`);
+  C5 `nets_static` reads sockaddr through raw ptr guarded by `iSockaddrLength` (no 28-byte
+  ref over 16-byte alloc), retry loop capped at 4 + `size>0` check;
+  C6 partial: `set_cap` trim now `shrink_to_fit`s when `capacity > cap*2`.
+- **Majors fixed:** M4 `display_rows`/proc-row build gated behind `active_page == "Processes"`;
+  M9 `gpu_location` ptype `0x12` (DEVPROP_TYPE_STRING); M10 six UI bugs (Run label, Ports/
+  SettingsDialog thumb-drag arms, `collapsed_bg` Grouped-only guard, `move_selection` over
+  `display_rows()`, both modal carets measure `text[..cursor]` w/ char-boundary walk);
+  M2 create_time equality guards on `pair_map`, `total_disk_mbps`, apply_frame cpu/disk maps.
+- **Minors fixed:** m1 caret-blink `!pill_focused` early-out + tooltip-leave notify; m5
+  `IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED)` (Threading mod, const 21) w/ hypervisor-bit
+  fallback; m6 stack `[0u16;512]` path buffers (heap fallback on 122) + in-place UTF-16 NIC scan;
+  m7 HistoryBuffer cap 0 = truly disabled, GUI sampler runs 0; m8 bench `n.max(1)`, rules.ini
+  read once, menu candidates +5 labels, `max_col_w` COL_GAP*6.0, `Batch end ({ok} of {total})`,
+  GPU engine rings advance 0.0 for unreported engines; nit `sample_net` delegates
+  `sample_net_split`; workspace version 1.0.0.
+- **DEFERRED (flagged to owner, high regression risk bundled):** M1 NT-buffer IO counters
+  (undocumented offsets — needs the empirical probe pass like past rounds), M2 full single-pass
+  + `Arc<[ProcCounters]>`, M3 PerfData off UI thread (architecture), M6 sparkline decimation +
+  hover repaint gating, M7 condvar sampler + bounded channel, M8 icon dedup by exe path,
+  C6 full NameInterner wiring + f32 rings, m2/m3/m4 allocation churn, processes.rs split.
+- **Suites at landing:** ui 259+1ign, platform 149+18ign, core 61+1ign, app 4+4+3+0+0+0,
+  0 failures. Test contracts updated for intentional behavior changes: set_run bad-hive path
+  now exits 2 "hive rejected" (main.rs validation before platform), caret blink gated on
+  `pill_focused`, arrow-key nav over `display_rows()`, perf test pumps frames (GUI no longer
+  keeps the Sampler ring — m7).
+
 ## Round 47 (2026-12-14) — owner batch: quality review, minimize-to-tray, perf label, scroll-bleed, Startup toolbar
 
 - **LANDED (`27987f0`), all five owner items:**
