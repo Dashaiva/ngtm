@@ -295,6 +295,39 @@ temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metr
 - **Remaining follow-ups (none blocking):** per-process cam/mic badge (store maps devices,
   not processes), Task Scheduler enable/disable (COM + elevation), installer/packaging.
 
+## Round 45 (2026-12-14) — owner UI batch: search pill, icons, sidebar Settings, Startup Delete
+
+- **LANDED (`d8b2b29`), all four owner items:**
+  1. Search pill: `"Process Search"` placeholder shows only when unfocused
+     (`widgets::top_bar`); X handler clears query, sets `view_focused=false`, calls
+     `window.blur(cx)` + `cx.stop_propagation()` — gpui mouse listeners bubble
+     innermost-first, and the root/top-bar `on_mouse_down` focus handlers would
+     otherwise re-focus the pill (root handler ~line 9181). Test
+     `search_x_clears_and_blurs` (click focus → type → scan-click X → assert blur).
+  2. `ngtm_desktop.ico` regenerated full-bleed (256 canvas, tile edge-to-edge,
+     logo ~86%; alpha fill fraction 1.000). Tray ico left at HEAD: it was already
+     full-bleed; a pulse-line redesign was out of scope and read worse — reverted.
+  3. Settings = bottom-anchored sidebar nav row (icon+label, nav-row design), row
+     center (100, 573); toolbar gear deleted. GOTCHA: gpui dispatches one click to
+     BOTH the settings dismiss layer AND the row underneath (both handlers fire),
+     so the outside-click dismiss test moved to (750, 300) — off the row.
+  4. Startup menu: `Delete` candidate added (Enable/Disable/Delete/Open file
+     location); `MenuTarget::Startup` carries `source_subkey`/`source_folder`;
+     platform `delete_startup_entry` (hermetic `delete_removes_folder_file`);
+     CLI `--del-run <source-subkey> <source-folder> <value-name> <approved-subkey>`
+     (hklm root hardcoded); UI test `startup_menu_carries_delete_target_fields`.
+- **Trailing-toolbar shift gotcha:** the top-bar trailing group is right-anchored
+  (center pill wrapper is `flex_1`), so deleting the 36px gear shifted every
+  trailing element +44px (36 + gap_2). View-mode switcher test constants are now
+  GROUPED/FLAT/TREE_X = 304/366/418 (was 260/322/374).
+- **Startup-impact question (R7, honest answer):** NOT locally estimable — Task
+  Manager's startup-impact rating comes from Microsoft boot telemetry/ETW tracing,
+  not any public local API. No fake proxy shipped. If the owner wants a real
+  number later: own boot trace (wpr boot trace / Windows Performance Recorder)
+  per-process startup cost — heavy, not scheduled.
+- Suites: core 61/0, platform 146+18ign, ui 254+1ign (+3 doc), app 8 (4 lib +
+  4 cli_json). Deployed from clean tree (pid alive, 75 MB); scratch/ purged.
+
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
 - **7.1 suspend/resume LANDED (69e6863):** platform `suspend.rs` — dynamic ntdll
