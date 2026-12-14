@@ -24,8 +24,8 @@ use std::mem;
 use std::ptr;
 use windows_sys::Win32::Foundation::{HANDLE, HWND};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, RegCloseKey,
-    RegCreateKeyExW, RegEnumValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::Shell::{CSIDL_COMMON_STARTUP, CSIDL_STARTUP, SHGetFolderPathW};
 
@@ -81,6 +81,12 @@ pub struct StartupApp {
     /// 8.5c: true for the HKLM machine-wide Run key (all-users autostart). Editing it
     /// needs elevation — the UI gates the toggle on this flag.
     pub machine_wide: bool,
+    /// Round 45: the registry subkey path this entry's Run/RunOnce value lives in (empty
+    /// for folder entries). The Delete menu action removes the value from here.
+    pub source_subkey: &'static str,
+    /// Round 45: for folder entries, the resolved folder path the file lives in (empty
+    /// for registry entries). Delete removes `<path>\<value_name>` here.
+    pub source_folder: String,
 }
 
 /// NUL-terminated wide string from a u16 buffer.
@@ -262,18 +268,19 @@ unsafe fn approved_maps() -> (HashMap<String, bool>, HashMap<String, bool>, Hash
 /// Registry Run/RunOnce sources: (root, subkey path, location). Wow6432Node entries are
 /// `HKLM`-only in practice (see module doc). 8.5c: the plain HKLM Run key is reported as
 /// `RegistryRunMachine` (all-users autostart; the UI gates its toggle on elevation).
-fn run_sources() -> Vec<(HKEY, &'static str, StartupLocation)> {
+fn run_sources() -> Vec<(HKEY, &'static str, StartupLocation, &'static str)> {
     const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_ONCE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
     const WOW_RUN: &str = "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run";
     const WOW_RUN_ONCE: &str = "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
+    // 4th element: the source subkey the entry's value lives in (Delete targets it).
     vec![
-        (HKEY_CURRENT_USER, RUN, StartupLocation::RegistryRun),
-        (HKEY_CURRENT_USER, RUN_ONCE, StartupLocation::RegistryRunOnce),
-        (HKEY_LOCAL_MACHINE, RUN, StartupLocation::RegistryRunMachine),
-        (HKEY_LOCAL_MACHINE, RUN_ONCE, StartupLocation::RegistryRunOnce),
-        (HKEY_LOCAL_MACHINE, WOW_RUN, StartupLocation::RegistryRun),
-        (HKEY_LOCAL_MACHINE, WOW_RUN_ONCE, StartupLocation::RegistryRunOnce),
+        (HKEY_CURRENT_USER, RUN, StartupLocation::RegistryRun, RUN),
+        (HKEY_CURRENT_USER, RUN_ONCE, StartupLocation::RegistryRunOnce, RUN_ONCE),
+        (HKEY_LOCAL_MACHINE, RUN, StartupLocation::RegistryRunMachine, RUN),
+        (HKEY_LOCAL_MACHINE, RUN_ONCE, StartupLocation::RegistryRunOnce, RUN_ONCE),
+        (HKEY_LOCAL_MACHINE, WOW_RUN, StartupLocation::RegistryRun, WOW_RUN),
+        (HKEY_LOCAL_MACHINE, WOW_RUN_ONCE, StartupLocation::RegistryRunOnce, WOW_RUN_ONCE),
     ]
 }
 
@@ -288,7 +295,7 @@ unsafe fn collect_registry_apps(
     approved_run32: &HashMap<String, bool>,
 ) -> Vec<StartupApp> {
     let mut out = Vec::new();
-    for (root, path, location) in run_sources() {
+    for (root, path, location, source_subkey) in run_sources() {
         // SAFETY: `root` is a documented root handle; a missing key yields None (skip).
         let Some(hkey) = open_key(root, path) else {
             continue;
@@ -329,6 +336,8 @@ unsafe fn collect_registry_apps(
                 },
                 value_name: name,
                 machine_wide: location == StartupLocation::RegistryRunMachine,
+                source_subkey,
+                source_folder: String::new(),
             });
         }
     }
@@ -404,6 +413,8 @@ fn collect_folder_apps(
             approved_subkey: "StartupFolder",
             value_name: file_name,
             machine_wide: false,
+            source_subkey: "",
+            source_folder: path.clone(),
         });
     }
     out
@@ -510,6 +521,78 @@ pub fn set_startup_enabled(
     }
 }
 
+/// Round 45 (owner: Startup right-click Delete): remove a startup entry for good —
+/// the Run/RunOnce registry value (via `source_subkey`; HKLM needs the elevated child,
+/// same gate as the toggle) or the Startup-folder file (`source_folder\value_name`).
+/// Also clears the entry's `StartupApproved` blob when one exists, so no orphan state
+/// lingers. HKCU-side deletes never need elevation.
+pub fn delete_startup_entry(
+    hive: &str,
+    source_subkey: &str,
+    source_folder: &str,
+    value_name: &str,
+    approved_subkey: &str,
+) -> Result<(), String> {
+    if value_name.is_empty() {
+        return Err("no entry name".to_string());
+    }
+    if source_subkey.is_empty() && source_folder.is_empty() {
+        return Err("entry has no delete target".to_string());
+    }
+    // Registry value: delete from the source subkey.
+    if !source_subkey.is_empty() {
+        delete_registry_value(hive, source_subkey, value_name)?;
+    }
+    // Folder file: delete `<folder>\<value_name>` (folder entries are always HKCU-side:
+    // the common Startup folder writes need elevation too, routed by the caller via hive).
+    if !source_folder.is_empty() {
+        let path = std::path::Path::new(source_folder).join(value_name);
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("could not delete {}: {e}", path.display()))?;
+    }
+    // Best-effort cleanup of the approval blob (absence is fine: nothing to clear).
+    if !approved_subkey.is_empty() {
+        let _ = delete_registry_value(hive, &format!("{APPROVED_BASE}\\{approved_subkey}"), value_name);
+    }
+    Ok(())
+}
+
+/// Delete one value from a registry subkey under `hive`. R6-style errors as strings.
+fn delete_registry_value(hive: &str, subkey: &str, value_name: &str) -> Result<(), String> {
+    let root = match hive {
+        "hkcu" | "HKCU" => HKEY_CURRENT_USER,
+        "hklm" | "HKLM" => HKEY_LOCAL_MACHINE,
+        other => return Err(format!("unknown hive: {other}")),
+    };
+    let sub = to_wide(subkey);
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: documented registry API; the key is opened here and closed below.
+    let rc = unsafe {
+        RegOpenKeyExW(
+            root,
+            sub.as_ptr(),
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+    };
+    if rc != 0 || hkey.is_null() {
+        return Err(format!("could not open {subkey} in {hive} ({rc})"));
+    }
+    let name = to_wide(value_name);
+    // SAFETY: hkey was just opened; the name buffer outlives the call.
+    let rc2 = unsafe { RegDeleteValueW(hkey, name.as_ptr()) };
+    // SAFETY: hkey was opened here.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if rc2 != 0 {
+        Err(format!("registry delete failed ({rc2})"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Extract the executable path from a registry Run command line (leading quoted
 /// token, else the first whitespace token). `None` when empty. Folder entries
 /// carry their path directly (the caller branches on location).
@@ -533,6 +616,27 @@ pub fn exe_from_command(cmd: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 45: delete a Startup-folder file via `delete_startup_entry` (hermetic:
+    /// a temp dir stands in for the Startup folder; the approval-blob cleanup is
+    /// best-effort and a missing key is fine).
+    #[test]
+    fn delete_removes_folder_file() {
+        let dir = std::env::temp_dir().join("ngtm_test_del_startup");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("zedo.lnk");
+        std::fs::write(&file, b"fake shortcut").unwrap();
+        let dir_s = dir.to_string_lossy().to_string();
+        // Registry value target empty; folder target set -> file delete path.
+        assert!(delete_startup_entry("hkcu", "", &dir_s, "zedo.lnk", "").is_ok());
+        assert!(!file.exists(), "folder file removed");
+        // Missing file -> error, never panic.
+        assert!(delete_startup_entry("hkcu", "", &dir_s, "zedo.lnk", "").is_err());
+        // No target at all -> usage error.
+        assert!(delete_startup_entry("hkcu", "", "", "x", "").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn approval_blob_and_command_parse() {

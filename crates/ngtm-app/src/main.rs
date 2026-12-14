@@ -45,6 +45,7 @@ fn main() {
         "--ui" => ui(),
         "--svc" => svc_cli(&args),
         "--set-run" => set_run_cli(&args),
+        "--del-run" => del_run_cli(&args),
         "--close-handle" => close_handle_cli(&args),
         "--net-worker" => net_worker_cli(&args),
         "--disk-worker" => disk_worker_cli(&args),
@@ -293,6 +294,37 @@ fn set_run_action(args: &[String]) -> (i32, Option<String>) {
     }
 }
 
+/// Round 45: headless startup-entry delete — `ngtm --del-run <source-subkey>
+/// <source-folder> <value-name> <approved-subkey>` (any of the first three may be empty
+/// when not applicable; at least one target must be). The elevated child removes the
+/// Run/RunOnce value and/or the Startup-folder file, clears the approval blob, and exits
+/// (0 success, 1 failure, 2 usage). Same contract as `set_run_cli`: never a window,
+/// never the single-instance mutex.
+fn del_run_cli(args: &[String]) {
+    let (code, msg) = del_run_action(args);
+    if let Some(m) = msg {
+        eprintln!("{m}");
+    }
+    std::process::exit(code);
+}
+
+/// The pure half of [`del_run_cli`]: parse + run, returning `(exit_code, stderr_message)`.
+fn del_run_action(args: &[String]) -> (i32, Option<String>) {
+    let (subkey, folder, name, approved) = match (args.get(2), args.get(3), args.get(4), args.get(5)) {
+        (Some(s), Some(f), Some(n), Some(ap)) => (s.as_str(), f.as_str(), n.as_str(), ap.as_str()),
+        _ => {
+            return (
+                2,
+                Some("usage: ngtm --del-run <source-subkey> <source-folder> <value-name> <approved-subkey>".to_string()),
+            )
+        }
+    };
+    match ngtm_platform::startup::delete_startup_entry("hklm", subkey, folder, name, approved) {
+        Ok(()) => (0, None),
+        Err(e) => (1, Some(e)),
+    }
+}
+
 /// The pure half of [`svc_cli`]: parse + run, returning `(exit_code, stderr_message)`.
 /// Split from the exit wrapper so the parsing and the SCM degradation are unit-testable
 /// without killing the test process.
@@ -391,6 +423,25 @@ mod tests {
         ]);
         assert_eq!(code, 1);
         assert!(msg.unwrap().contains("1060"));
+    }
+
+    #[test]
+    fn del_run_cli_usage_and_no_target() {
+        // Missing args -> usage (2).
+        let (code, msg) = del_run_action(&["ngtm".to_string(), "--del-run".to_string()]);
+        assert_eq!(code, 2);
+        assert!(msg.unwrap().contains("usage"));
+        // All-empty targets -> platform usage error (1), nothing touched.
+        let (code, msg) = del_run_action(&[
+            "ngtm".to_string(),
+            "--del-run".to_string(),
+            String::new(),
+            String::new(),
+            "X".to_string(),
+            String::new(),
+        ]);
+        assert_eq!(code, 1);
+        assert!(msg.unwrap().contains("no delete target"));
     }
 
     #[test]

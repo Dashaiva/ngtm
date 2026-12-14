@@ -70,6 +70,12 @@ pub struct StartupRow {
     /// 8.5c: true for the HKLM machine-wide Run key (all-users autostart). Editing it
     /// needs elevation — the menu greys the toggle out for these rows.
     pub machine_wide: bool,
+    /// Round 45: the source registry subkey the Run/RunOnce value lives in (empty for
+    /// folder entries). Delete targets it.
+    pub source_subkey: &'static str,
+    /// Round 45: for folder entries, the folder the file lives in (empty for registry
+    /// entries). Delete removes `<source_folder>\<value_name>`.
+    pub source_folder: String,
 }
 
 /// Does this path qualify for icon lookup? Absolute only (`X:\` or `\\server\`): a relative
@@ -110,6 +116,8 @@ pub fn build_rows(apps: &[ngtm_platform::startup::StartupApp]) -> Vec<StartupRow
                 approved_subkey: a.approved_subkey,
                 value_name: a.value_name.clone(),
                 machine_wide: a.machine_wide,
+                source_subkey: a.source_subkey,
+                source_folder: a.source_folder.clone(),
             }
         })
         .collect()
@@ -417,6 +425,8 @@ mod tests {
             approved_subkey: "Run",
             value_name: name.to_string(),
             machine_wide: false,
+            source_subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            source_folder: String::new(),
         }
     }
 
@@ -492,6 +502,8 @@ mod tests {
             approved_subkey: "Run",
             value_name: name.to_string(),
             machine_wide: false,
+            source_subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            source_folder: String::new(),
         }
     }
 

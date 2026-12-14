@@ -71,7 +71,7 @@ pub fn top_bar(
         .text_size(px(tokens::type_scale::BODY))
         .text_color(rgb(if placeholder { theme.text_tertiary } else { theme.text }));
     if placeholder {
-        pill = pill.child("Search processes…".to_string());
+        pill = pill.child("Process Search".to_string());
     } else {
         pill = pill.child(query.to_string());
         // Round 36 (owner: "put a blinking cursor so the user knows they can type"): the

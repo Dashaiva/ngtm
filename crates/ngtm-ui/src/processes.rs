@@ -147,6 +147,16 @@ enum BatchOp {
     Efficiency { pids: Vec<u32>, enable: bool },
     /// 7.1: suspend (or resume) each pid — reversible, so no confirm modal.
     Suspend { pids: Vec<u32>, suspend: bool },
+    /// Round 45: delete a startup entry for good (registry value or Startup-folder file).
+    /// Confirm-gated: destructive + not reversible from the UI.
+    DeleteStartup {
+        name: String,
+        value_name: String,
+        source_subkey: &'static str,
+        source_folder: String,
+        approved_subkey: &'static str,
+        machine_wide: bool,
+    },
 }
 
 pub struct ProcessesView {
@@ -988,6 +998,12 @@ pub(crate) enum MenuTarget {
         /// elevated `--set-run hklm` child instead of a direct HKCU write.
         machine_wide: bool,
         path: String,
+        /// Round 45: the source registry subkey the Run/RunOnce value lives in (empty
+        /// for folder entries); Delete removes the value from here.
+        source_subkey: &'static str,
+        /// Round 45: for folder entries, the folder the file lives in (empty for
+        /// registry entries); Delete removes `<source_folder>\<value_name>`.
+        source_folder: String,
     },
     /// User session row (owner round 29): Disconnect / Sign off via the WTS API.
     /// Gating is precomputed at open — the own-session guard and state checks stay
@@ -2301,6 +2317,8 @@ impl ProcessesView {
                     approved_subkey: "",
                     value_name: String::new(),
                     machine_wide: false,
+                    source_subkey: "",
+                    source_folder: String::new(),
                 }),
         );
         let rows = startup_page::build_rows(&apps);
@@ -2397,6 +2415,8 @@ impl ProcessesView {
                 can_toggle: !row.approved_subkey.is_empty(),
                 machine_wide: row.machine_wide,
                 path,
+                source_subkey: row.source_subkey,
+                source_folder: row.source_folder.clone(),
             },
             x,
             y,
@@ -2438,6 +2458,67 @@ impl ProcessesView {
         let command = format!(
             "\"{}\" --set-run hklm \"{subkey}\" \"{value_name}\" {state}",
             exe.display()
+        );
+        ngtm_platform::run_elevated_wait(&command, std::time::Duration::from_secs(20))
+    }
+
+    /// Round 45: the Startup-menu Delete prompt — confirm-gated (destructive, not
+    /// reversible from the UI), then the delete runs through the normal batch path.
+    fn startup_delete_prompt(
+        &mut self,
+        name: &str,
+        target: &(String, &'static str, String, &'static str, bool),
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let (value_name, source_subkey, source_folder, approved_subkey, machine_wide) = (
+            target.0.clone(),
+            target.1,
+            target.2.clone(),
+            target.3,
+            target.4,
+        );
+        self.menu = None;
+        self.pending_confirm = Some(ConfirmState {
+            message: format!(
+                "Delete startup entry '{name}'?
+The {where} entry is removed for good.",
+                where = if machine_wide {
+                    "machine-wide".to_string()
+                } else {
+                    "user".to_string()
+                }
+            ),
+            op: BatchOp::DeleteStartup {
+                name: name.to_string(),
+                value_name,
+                source_subkey,
+                source_folder,
+                approved_subkey,
+                machine_wide,
+            },
+        });
+        cx.notify();
+    }
+
+    /// Round 45: machine-wide startup delete through the elevated headless child —
+    /// same on-demand UAC pattern as the toggle (8.5c): `--del-run <subkey> <folder>
+    /// <value> <approved-subkey>`; empty strings mean "not applicable".
+    fn startup_delete_elevated(
+        &mut self,
+        source_subkey: &str,
+        source_folder: &str,
+        value_name: &str,
+        approved_subkey: &str,
+    ) -> Result<(), String> {
+        let exe = std::env::current_exe()
+            .map_err(|_| "Elevation unavailable: the app path cannot be resolved.".to_string())?;
+        let command = format!(
+            "\"{}\" --del-run \"{}\" \"{}\" \"{}\" \"{}\"",
+            exe.display(),
+            source_subkey,
+            source_folder,
+            value_name,
+            approved_subkey
         );
         ngtm_platform::run_elevated_wait(&command, std::time::Duration::from_secs(20))
     }
@@ -3614,6 +3695,9 @@ impl ProcessesView {
             BatchOp::Efficiency { .. } => false,
             // 7.1: suspend/resume is reversible — never confirm-gated.
             BatchOp::Suspend { .. } => false,
+            // Round 45: startup delete is always confirm-gated (prompt sets pending_confirm
+            // directly; this arm only matters if the op ever routes through here).
+            BatchOp::DeleteStartup { .. } => true,
         };
         // Critical-pid check applies to End batches.
         let critical = match &op {
@@ -3646,6 +3730,41 @@ impl ProcessesView {
     fn execute_batch(&mut self, op: BatchOp) {
         match op {
             BatchOp::End { pids, trees } => self.run_end_batch(&pids, &trees),
+            BatchOp::DeleteStartup {
+                name,
+                value_name,
+                source_subkey,
+                source_folder,
+                approved_subkey,
+                machine_wide,
+            } => {
+                // Round 45: registry/folder delete; HKLM routes through the elevated
+                // headless child (same on-demand UAC pattern as the toggle, 8.5c).
+                let hive = if machine_wide { "hklm" } else { "hkcu" };
+                let result = if machine_wide {
+                    self.startup_delete_elevated(
+                        &source_subkey,
+                        &source_folder,
+                        &value_name,
+                        approved_subkey,
+                    )
+                } else {
+                    ngtm_platform::startup::delete_startup_entry(
+                        hive,
+                        source_subkey,
+                        &source_folder,
+                        &value_name,
+                        approved_subkey,
+                    )
+                };
+                match result {
+                    Ok(()) => {
+                        self.status_msg = Some(format!("'{name}' deleted from startup"));
+                        self.load_startup();
+                    }
+                    Err(e) => self.status_msg = Some(format!("delete startup: {e}")),
+                }
+            }
             BatchOp::Efficiency { pids, enable } => {
                 let mut ok = 0usize;
                 let mut errs = 0usize;
@@ -4959,6 +5078,7 @@ impl ProcessesView {
             MenuTarget::Startup { .. } => vec![
                 "Enable".to_string(),
                 "Disable".to_string(),
+                "Delete".to_string(),
                 "Open file location".to_string(),
             ],
             MenuTarget::User { .. } => vec!["Disconnect".to_string(), "Sign off".to_string()],
@@ -4993,7 +5113,8 @@ impl ProcessesView {
             }
             // 5 items + separator: Start/Stop/Restart | Open services, Go to details.
             MenuTarget::Service { .. } => header_h + 5.0 * item_h + sep_h + pad_h,
-            MenuTarget::Startup { .. } => header_h + 2.0 * item_h + sep_h + pad_h,
+            // 3 items + separator: Enable/Disable/Delete | Open file location.
+            MenuTarget::Startup { .. } => header_h + 3.0 * item_h + sep_h + pad_h,
             MenuTarget::User { .. } => header_h + 2.0 * item_h + pad_h,
             MenuTarget::Port { .. } => header_h + 4.0 * item_h + pad_h,
         };
@@ -5367,17 +5488,20 @@ impl ProcessesView {
                 });
             }
             MenuTarget::Startup {
-                name: _,
+                name,
                 value_name,
                 subkey,
                 disabled,
                 can_toggle,
                 machine_wide,
                 path,
+                source_subkey,
+                source_folder,
             } => {
                 // Owner round 29: Enable/Disable (greyed for RunOnce - no approval
                 // mechanism exists) + Open file location. 8.5c: machine-wide rows route
-                // the toggle through the elevated `--set-run hklm` child.
+                // the toggle through the elevated `--set-run hklm` child. Round 45:
+                // Delete removes the entry for good (confirm-gated; HKLM via elevated).
                 let toggle_lbl = if *disabled { "Enable" } else { "Disable" };
                 let toggle_target = (value_name.clone(), *subkey, *disabled, *machine_wide);
                 let toggle_l = cx.listener(move |this, _, _, cx| {
@@ -5388,6 +5512,20 @@ impl ProcessesView {
                 } else {
                     self.menu_item_muted(toggle_lbl).into_any_element()
                 });
+                // Delete: confirm-gated destructive action. The listener captures the
+                // entry's delete targets + display name.
+                let del_name = name.clone();
+                let del_target = (
+                    value_name.clone(),
+                    *source_subkey,
+                    source_folder.clone(),
+                    *subkey,
+                    *machine_wide,
+                );
+                let del_l = cx.listener(move |this, _, _, cx| {
+                    this.startup_delete_prompt(&del_name, &del_target, cx);
+                });
+                panel = panel.child(self.menu_item("Delete", false, del_l, cx));
                 panel = panel.child(
                     div()
                         .h(px(1.0))
@@ -6632,6 +6770,7 @@ impl ProcessesView {
             BatchOp::Suspend { suspend, .. } => {
                 if *suspend { "Suspend" } else { "Resume" }.to_string()
             }
+            BatchOp::DeleteStartup { .. } => "Delete".to_string(),
         };
         let ok_l = cx.listener(move |this, _, _, cx| {
             if let Some(c) = this.pending_confirm.take() {
@@ -8240,6 +8379,44 @@ impl Render for ProcessesView {
             }));
             nav = nav.child(item);
         }
+        // Owner round 45 item 3: Settings moves out of the top-bar gear into the sidebar
+        // bottom-left (where the "Settings — phase 3" caption used to sit), styled exactly
+        // like the nav rows above it (icon + label, hover wash, same height/radii).
+        let mut settings_row = div()
+            .id("nav-settings")
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(tokens::heights::CTRL_MD))
+            .px(px(tokens::spacing::S12))
+            .rounded(px(tokens::radii::R8))
+            .cursor_pointer()
+            .text_size(px(tokens::type_scale::BODY))
+            .text_color(rgb(theme.text_secondary))
+            .hover(|d| d.bg(rgb(theme.wash)))
+            .child(icons::icon(
+                IconName::Services,
+                tokens::icons::BASE,
+                theme.text_secondary,
+            ));
+        if !nav_collapsed {
+            settings_row = settings_row.child("Settings".to_string());
+        } else {
+            settings_row = settings_row.justify_center();
+        }
+        settings_row = settings_row.on_mouse_down(MouseButton::Left, cx.listener(
+            |this, _, _, cx| {
+                this.menu = None;
+                this.run_dialog = None;
+                this.key_capture = None;
+                // System mode may have changed since startup — re-resolve on open.
+                if this.settings.theme_mode == ThemeMode::System {
+                    this.theme = this.settings.resolve_theme();
+                }
+                this.settings_open = true;
+                cx.notify();
+            },
+        ));
         let sidebar = div()
             .w(px(widgets::sidebar_w_for(self.settings.nav)))
             .flex_shrink_0() // fixed rail: a wide content strip must never squeeze it
@@ -8251,16 +8428,9 @@ impl Render for ProcessesView {
             // The NGTM wordmark lives in the full-width top bar now (owner 2026-12-11), so the
             // rail itself is nav items only — icon-only when collapsed, labelled when expanded.
             .child(nav)
-            .when(!nav_collapsed, |d| {
-                d.child(
-                    div()
-                        .px(px(tokens::spacing::S12))
-                        .pb(px(tokens::spacing::S8))
-                        .text_size(px(tokens::type_scale::CAPTION))
-                        .text_color(rgb(theme.text_tertiary))
-                        .child("Settings — phase 3"),
-                )
-            });
+            // Bottom-anchored Settings row (owner round 45 item 3): the nav above carries
+            // flex_1 so this row sits at the rail's bottom edge.
+            .child(settings_row);
 
         // --- status bar text ---
         let (total, apps, bg) = self.counts;
@@ -8389,34 +8559,6 @@ impl Render for ProcessesView {
                 }
             }));
         }
-        // Settings gear (3.1): the global entry point — every page's trailing slot ends with
-        // it. Reuses the Services gear glyph: same visual language, no new geometry.
-        let mut settings_btn = div()
-            .id("btn-settings")
-            .w(px(TB_BTN_SETTINGS_W))
-            .h(px(tokens::heights::CTRL_MD))
-            .rounded(px(tokens::radii::R8))
-            .border_1()
-            .border_color(rgb(theme.line_strong))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|d| d.bg(rgb(theme.wash)))
-            .child(icons::icon(IconName::Services, tokens::icons::BASE, theme.text));
-        settings_btn = settings_btn.on_mouse_down(MouseButton::Left, cx.listener(
-            |this, _, _, cx| {
-                this.menu = None;
-                this.run_dialog = None;
-                this.key_capture = None;
-                // System mode may have changed since startup — re-resolve on open.
-                if this.settings.theme_mode == ThemeMode::System {
-                    this.theme = this.settings.resolve_theme();
-                }
-                this.settings_open = true;
-                cx.notify();
-            },
-        ));
         // Nav-rail toggle (owner ask 2026-12-11, TM parity): collapses/expands the left rail.
         // Leads the top bar so it stays reachable in both states; the choice persists with
         // the other settings (apply_settings writes the ini).
@@ -8716,14 +8858,14 @@ impl Render for ProcessesView {
         } else {
             div().id("perf-window-slot")
         };
-        // The settings gear trails the page actions on EVERY page (3.1).
+        // Owner round 45 item 3: the settings gear left the toolbar — Settings is now a
+        // bottom-anchored sidebar nav row. The trailing slot keeps page actions + timeline.
         let trailing = div()
             .flex()
             .items_center()
             .gap_2()
             .child(trailing)
-            .child(timeline_btn)
-            .child(settings_btn);
+            .child(timeline_btn);
 
         let mut root = div()
             .size_full()
@@ -8775,8 +8917,15 @@ impl Render for ProcessesView {
                                     .child("\u{d7}")
                                     .on_mouse_down(MouseButton::Left, cx.listener(
                                         |this, _, window, cx| {
+                                            // Owner round 45: the X clears AND leaves the bar -
+                                            // blur the window so the pill returns to the
+                                            // "Process Search" placeholder, and stop the event
+                                            // from bubbling to the top-bar/root focus handlers
+                                            // (they would otherwise re-focus the pill).
                                             this.query = String::new();
-                                            this.focus_handle.focus(window, cx);
+                                            this.view_focused = false;
+                                            window.blur(cx);
+                                            cx.stop_propagation();
                                             cx.notify();
                                         },
                                     )),
@@ -9542,6 +9691,69 @@ mod keyboard_tests {
             v.settings_open = true;
         });
         assert!(!win.update(|v, _, _| v.pump_caret_blink()));
+    }
+
+    /// Round 45 item 3: Settings lives at the sidebar bottom-left as a nav-styled row
+    /// (the top-bar gear is gone); clicking it opens the settings dialog.
+    #[test]
+    fn sidebar_settings_row_opens_dialog() {
+        let (_app, mut win) = open_view();
+        win.draw();
+        // The row exists and is clickable: simulate a click across the sidebar's
+        // bottom-left region (rail width ~200; window 900x600 -> row near y ~570).
+        let mut opened = false;
+        for y in (540..595).step_by(3) {
+            for x in (10..190).step_by(4) {
+                win.simulate_mouse_down(point(px(x as f32), px(y as f32)), MouseButton::Left);
+                if win.read(|v, _| v.settings_open) {
+                    opened = true;
+                    break;
+                }
+            }
+            if opened {
+                break;
+            }
+        }
+        assert!(opened, "a sidebar bottom-left click must open Settings");
+    }
+
+    /// Round 45 item 1: the X clears the query AND leaves the bar, so the pill returns
+    /// to the "Process Search" placeholder. Setup mirrors real use: click to focus,
+    /// type a query, then click the X. The X handler stops event propagation, so the
+    /// top-bar/root focus handlers never re-focus the pill.
+    #[test]
+    fn search_x_clears_and_blurs() {
+        let (_app, mut win) = open_view();
+        // Real use: click the top bar to focus, then type a query.
+        win.simulate_mouse_down(point(px(400.0), px(24.0)), MouseButton::Left);
+        for ch in "chrome".chars() {
+            win.simulate_keystroke(&ch.to_string());
+        }
+        assert_eq!(
+            win.read(|v, _| v.query.clone()),
+            "chrome",
+            "typing after focusing must reach the query"
+        );
+        // Find and click the X: the one spot on the top bar that empties the query.
+        let mut found = None;
+        for x in (100..880).step_by(2) {
+            win.simulate_mouse_down(point(px(x as f32), px(24.0)), MouseButton::Left);
+            if win.read(|v, _| v.query.is_empty()) {
+                found = Some(x);
+                break;
+            }
+            // Close anything a stray click may have opened so the scan stays clean.
+            win.update(|v, _, _| {
+                v.run_dialog = None;
+                v.menu = None;
+                v.settings_open = false;
+            });
+        }
+        assert!(found.is_some(), "the X must clear the query");
+        assert!(
+            !win.read(|v, _| v.view_focused),
+            "the X must leave the bar (view_focused false -> placeholder shows)"
+        );
     }
 
     /// Owner 2026-12-13: clicking away resets the search bar; the X clears on demand.
@@ -10696,7 +10908,12 @@ mod settings_tests {
     use super::test_harness::open_view;
     use super::*;
 
-    const GEAR_X: f32 = 870.0;
+    // Round 45 item 3: Settings moved from the toolbar gear to a bottom-anchored sidebar
+    // nav row. The sidebar spans y 48..600 (below the top bar, full height); the row is
+    // bottom-anchored (12px pad, CTRL_MD=30 tall) -> center y 573; expanded rail is 200
+    // wide with 12px pad -> center x 100.
+    const SETTINGS_X: f32 = 100.0;
+    const SETTINGS_Y: f32 = 573.0;
     const TB_Y: f32 = 24.0;
     // The toggle LEADS a full-width top bar (owner ask 2026-12-11, TM parity), so it sits at
     // the top-left corner and does NOT move when the rail collapses: pl S8 = 8, center = 8+18.
@@ -10727,12 +10944,12 @@ mod settings_tests {
     }
 
     #[test]
-    fn gear_button_opens_the_settings_dialog() {
+    fn sidebar_settings_row_opens_the_settings_dialog() {
         let (_app, mut win) = open_view();
-        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        win.simulate_mouse_down(point(px(SETTINGS_X), px(SETTINGS_Y)), MouseButton::Left);
         assert!(
             win.read(|v, _| v.settings_open),
-            "the toolbar gear must open the settings dialog"
+            "the sidebar Settings row must open the settings dialog"
         );
     }
 
@@ -10743,7 +10960,7 @@ mod settings_tests {
         let _ = std::fs::remove_file(&path);
         win.update(|v, _, _| v.settings_path = Some(path.clone()));
         // Open via the gear (a real click also focuses the root for the dialog's keys).
-        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        win.simulate_mouse_down(point(px(SETTINGS_X), px(SETTINGS_Y)), MouseButton::Left);
         assert!(win.read(|v, _| v.settings_open), "setup: dialog must be open");
         // Light mode: state, resolved theme, and the disk write.
         win.simulate_mouse_down(point(px(SEG_LIGHT_X), px(SEG_Y)), MouseButton::Left);
@@ -10767,11 +10984,11 @@ mod settings_tests {
     fn escape_and_done_close_the_dialog() {
         let (_app, mut win) = open_view();
         // Gear open (also focuses the root — on_key only runs for the focused view).
-        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        win.simulate_mouse_down(point(px(SETTINGS_X), px(SETTINGS_Y)), MouseButton::Left);
         assert!(win.read(|v, _| v.settings_open));
         win.simulate_keystroke("escape");
         assert!(!win.read(|v, _| v.settings_open), "escape must close the dialog");
-        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        win.simulate_mouse_down(point(px(SETTINGS_X), px(SETTINGS_Y)), MouseButton::Left);
         win.simulate_mouse_down(point(px(DONE_X), px(DONE_Y)), MouseButton::Left);
         assert!(!win.read(|v, _| v.settings_open), "Done must close the dialog");
     }
@@ -10782,7 +10999,7 @@ mod settings_tests {
         let path = temp_settings_path("density");
         let _ = std::fs::remove_file(&path);
         win.update(|v, _, _| v.settings_path = Some(path.clone()));
-        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        win.simulate_mouse_down(point(px(SETTINGS_X), px(SETTINGS_Y)), MouseButton::Left);
         assert!(win.read(|v, _| v.settings_open), "setup: dialog must be open");
         // Comfortable is the third density segment.
         win.simulate_mouse_down(point(px(DEN_COMFORT_X), px(DEN_Y)), MouseButton::Left);
@@ -10808,7 +11025,7 @@ mod settings_tests {
         // Baseline: expanded rail -> 200px sidebar, viewport 688.
         let vp0 = win.read(|v, _| v.last_viewport);
         assert!((vp0 - 688.0).abs() < 1.0, "baseline viewport: {vp0}");
-        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        win.simulate_mouse_down(point(px(SETTINGS_X), px(SETTINGS_Y)), MouseButton::Left);
         assert!(win.read(|v, _| v.settings_open), "setup: dialog must be open");
         // "Icons only" is the second nav segment.
         win.simulate_mouse_down(point(px(NAV_COLLAPSED_X), px(NAV_Y)), MouseButton::Left);
@@ -10847,7 +11064,7 @@ mod settings_tests {
         let path = temp_settings_path("capture-click");
         let _ = std::fs::remove_file(&path);
         win.update(|v, _, _| v.settings_path = Some(path.clone()));
-        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        win.simulate_mouse_down(point(px(SETTINGS_X), px(SETTINGS_Y)), MouseButton::Left);
         assert!(win.read(|v, _| v.settings_open), "setup: dialog must be open");
         // Click the first shortcut row (End task).
         win.simulate_mouse_down(point(px(KEY_ROW_END_X), px(KEY_ROW_END_Y)), MouseButton::Left);
@@ -10879,7 +11096,7 @@ mod settings_tests {
     #[test]
     fn shortcut_capture_esc_cancel_backspace_clear_and_modifier_filter() {
         let (_app, mut win) = open_view();
-        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        win.simulate_mouse_down(point(px(SETTINGS_X), px(SETTINGS_Y)), MouseButton::Left);
         assert!(win.read(|v, _| v.settings_open));
         // Modifier chord rebinds.
         win.update(|v, _, _| v.key_capture = Some(settings::Action::RunNewTask));
@@ -10924,7 +11141,7 @@ mod settings_tests {
         let path = temp_settings_path("toolbar");
         let _ = std::fs::remove_file(&path);
         win.update(|v, _, _| v.settings_path = Some(path.clone()));
-        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        win.simulate_mouse_down(point(px(SETTINGS_X), px(SETTINGS_Y)), MouseButton::Left);
         assert!(win.read(|v, _| v.settings_open), "setup: dialog must be open");
         // Hide "Run new task" (the click lands in the dialog, not the toolbar).
         win.simulate_mouse_down(point(px(TOGGLE_RUN_X), px(TOGGLE_RUN_Y)), MouseButton::Left);
@@ -10937,9 +11154,9 @@ mod settings_tests {
             win.read(|v, _| v.run_dialog.is_none()),
             "a hidden toolbar button must not react to clicks"
         );
-        // The gear keeps its slot and reopens settings.
-        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
-        assert!(win.read(|v, _| v.settings_open), "the gear must stay reachable");
+        // Settings stays reachable from the sidebar row (the toolbar gear is gone).
+        win.simulate_mouse_down(point(px(SETTINGS_X), px(SETTINGS_Y)), MouseButton::Left);
+        assert!(win.read(|v, _| v.settings_open), "settings must stay reachable");
         // Show run again; hide end; both persist.
         win.simulate_mouse_down(point(px(TOGGLE_RUN_X), px(TOGGLE_RUN_Y)), MouseButton::Left);
         assert!(win.read(|v, _| v.settings.show_run_button));
@@ -10984,10 +11201,12 @@ mod settings_tests {
     #[test]
     fn outside_click_closes_the_dialog() {
         let (_app, mut win) = open_view();
-        win.simulate_mouse_down(point(px(GEAR_X), px(TB_Y)), MouseButton::Left);
+        win.simulate_mouse_down(point(px(SETTINGS_X), px(SETTINGS_Y)), MouseButton::Left);
         assert!(win.read(|v, _| v.settings_open));
-        // Far corner, well outside the centered panel rect.
-        win.simulate_mouse_down(point(px(30.0), px(560.0)), MouseButton::Left);
+        // Outside the centered panel rect, clear of the sidebar Settings row (round 45
+        // moved Settings there, so the old bottom-left corner now re-opens it). The right
+        // content strip is outside the panel; the dismiss layer closes the dialog.
+        win.simulate_mouse_down(point(px(750.0), px(300.0)), MouseButton::Left);
         assert!(
             !win.read(|v, _| v.settings_open),
             "a click outside the panel must dismiss"
@@ -13314,6 +13533,8 @@ mod tab_column_tests {
                 approved_subkey: "Run",
                 value_name: "Zedo".to_string(),
                 machine_wide: false,
+                source_subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                source_folder: String::new(),
             },
             StartupRow {
                 name: "acrobat".to_string(),
@@ -13324,6 +13545,8 @@ mod tab_column_tests {
                 approved_subkey: "Run",
                 value_name: "acrobat".to_string(),
                 machine_wide: false,
+                source_subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                source_folder: String::new(),
             },
         ]
     }
@@ -13419,6 +13642,55 @@ mod tab_column_tests {
         win.draw();
         // Tiny window: refit + overflow paths must not panic.
         win.simulate_resize(gpui::size(px(150.0), px(120.0)));
+        win.draw();
+    }
+
+    /// Round 45 item 4: the Startup right-click menu must offer Delete in addition to
+    /// Enable/Disable, and carry the source fields Delete needs (subkey + folder +
+    /// value name) so the platform delete can resolve the entry.
+    #[test]
+    fn startup_menu_carries_delete_target_fields() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, cx| {
+            v.active_page = "Startup".to_string();
+            v.startup = Some(synthetic_startup());
+            cx.notify();
+        });
+        win.update(|v, _, _| v.startup_menu_at(0, 300.0, 200.0));
+        let t = win.read(|v, _| {
+            let m = v.menu.as_ref().expect("menu opened");
+            match &m.target {
+                MenuTarget::Startup {
+                    name,
+                    value_name,
+                    source_subkey,
+                    source_folder,
+                    can_toggle,
+                    machine_wide,
+                    ..
+                } => (
+                    name.clone(),
+                    value_name.clone(),
+                    source_subkey.clone(),
+                    source_folder.clone(),
+                    *can_toggle,
+                    *machine_wide,
+                ),
+                _ => panic!("expected a Startup menu target"),
+            }
+        });
+        assert_eq!(t.0, "Zedo", "menu names the row");
+        assert_eq!(t.1, "Zedo", "value name carried for Delete");
+        assert_eq!(
+            t.2,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "source subkey carried"
+        );
+        assert!(t.3.is_empty(), "Run entries have no folder");
+        assert!(t.4, "HKCU Run entries can toggle");
+        assert!(!t.5, "user-scope entry");
+        // The menu layer renders all four candidates (Enable/Disable/Delete/Open file
+        // location) without panicking at the clamped position.
         win.draw();
     }
 
@@ -14227,9 +14499,11 @@ mod view_mode_tests {
     // 5.2 toolbar segment centers. The trailing slot is right-anchored: the 152px switcher
     // extends page_actions LEFT, so run/end/freeze do not move (run stays [504,628]).
     // Probed spans: Grouped [328,392], Flat [400,444], Tree [452,496].
-    const GROUPED_X: f32 = 260.0;
-    const FLAT_X: f32 = 322.0;
-    const TREE_X: f32 = 374.0;
+    // Round 45: the toolbar gear (36px + 8 gap) left the right-anchored trailing group,
+    // so every trailing element shifted right by 44px.
+    const GROUPED_X: f32 = 304.0;
+    const FLAT_X: f32 = 366.0;
+    const TREE_X: f32 = 418.0;
 
     fn fixture() -> Vec<ProcCounters> {
         vec![
