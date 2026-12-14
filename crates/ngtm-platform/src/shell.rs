@@ -23,7 +23,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, CreateDIBSection, DeleteObject, EndPaint, GetDC, InvalidateRect,
     ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, PAINTSTRUCT, DIB_RGB_COLORS,
@@ -42,18 +42,20 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetMessageW, GetCursorPos,
-    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetMessageW,
+    GetCursorPos, GetWindowTextLengthW, GetWindowTextW, GetWindowLongPtrW, GetWindowRect,
+    IsIconic, IsWindow, IsWindowVisible,
     LoadImageW, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
     TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, GWLP_USERDATA,
-    HICON, HTCAPTION, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LWA_ALPHA, MF_CHECKED,
-    MF_POPUP, MF_STRING, MSG, SW_HIDE,
+    HICON, HTCAPTION, ICONINFO, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
+    LWA_ALPHA, MF_CHECKED, MF_POPUP, MF_STRING, MSG, SW_HIDE,
     SW_RESTORE, SW_SHOW, TPM_RIGHTBUTTON, WM_APP,
     WM_COMMAND,
     WM_DESTROY, WM_EXITSIZEMOVE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_RBUTTONUP, WM_SETICON, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 use crate::mini::{self, MiniRing, MINI_H, MINI_W};
@@ -874,6 +876,53 @@ pub fn tray_icon_mask(size: usize) -> Vec<u8> {
 /// Assemble the HICON: 32bpp top-down DIB (pixels from the pure functions) + 1bpp mask
 /// Tray icon resource id - must match ngtm.rc in ngtm-app.
 const TRAY_ICON_RES_ID: u16 = 102;
+
+/// Desktop icon resource id - must match ngtm.rc (101). Distinct from TRAY_ICON_RES_ID.
+const DESKTOP_ICON_RES_ID: u16 = 101;
+
+/// Round 46: give the main window an explicit taskbar icon (WM_SETICON, big + small).
+/// The taskbar was falling back to the exe's group icon, which the shell's icon cache
+/// rendered tiny for the owner; a freshly-loaded resource icon bypasses that fallback.
+/// The gpui window appears a moment after the app starts, so callers retry until true.
+/// R6: false on any failure (no icon, no window) - the fallback still applies.
+pub fn set_main_window_icon() -> bool {
+    let Some(hicon) = load_resource_icon(DESKTOP_ICON_RES_ID) else {
+        return false;
+    };
+    thread_local! {
+        static FOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static HICON_SLOT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+    HICON_SLOT.with(|s| s.set(hicon as isize));
+    unsafe extern "system" fn cb(hwnd: HWND, _l: LPARAM) -> i32 {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len == 0 {
+            return 1;
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        // SAFETY: buffer sized len+1; GetWindowTextW null-terminates within it.
+        GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        if title.contains("NGTM") {
+            // SAFETY: WM_SETICON on a live hwnd from our own EnumWindows pass; the icon
+            // handle comes from HICON_SLOT (fn items cannot capture the environment).
+            unsafe {
+                let h: LPARAM = HICON_SLOT.with(|s| s.get());
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, h);
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, h);
+            }
+            FOUND.with(|f| f.set(true));
+        }
+        1
+    }
+    FOUND.with(|f| f.set(false));
+    // SAFETY: EnumWindows invokes cb synchronously on this thread; FOUND is read after.
+    unsafe { EnumWindows(Some(cb), 0) };
+    FOUND.with(|f| f.get())
+}
 
 /// Load an icon from the exe's resource section (MAKEINTRESOURCEW by numeric id);
 /// None when absent - callers fall back to the code-drawn icon.

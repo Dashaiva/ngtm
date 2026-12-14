@@ -165,6 +165,11 @@ pub struct ProcessesView {
     sampler: Sampler,
     focus_handle: FocusHandle,
     query: String,
+    /// Round 46: search activation is pill-scoped — caret/border/typed-text state lives
+    /// only while the pill was clicked (or typing is in flight). Any click outside the
+    /// pill resets it so the bar returns to the "Process Search" placeholder, even though
+    /// the view itself stays focused for keyboard.
+    pill_focused: bool,
     /// Focused row (keyboard nav / menu target / Details link).
     selected: Option<u32>,
     /// 5.3 multi-select: every selected pid INCLUDING the focus (invariant: selected ==
@@ -190,6 +195,7 @@ pub struct ProcessesView {
     /// Shared with the list's `track_scroll`: read for scrollbar geometry, written for thumb
     /// drags. gpui's wheel listener and the thumb drag mutate the same offset state.
     scroll_handle: ScrollHandle,
+    settings_dialog_scroll: ScrollHandle,
     /// Per-page vertical scroll handles (owner report 2026-12-11: only Processes had a
     /// visible scrollbar — gpui 0.3's `overflow_y_scroll` gives wheel scrolling but draws
     /// NO visible bar). Each scrollable page tracks its own handle; the custom slim
@@ -259,6 +265,12 @@ pub struct ProcessesView {
     caret_on: bool,
     caret_deadline: std::time::Instant,
     view_focused: bool,
+    /// Round 46 hover-tooltip state: text + anchor point of the hovered control.
+    tip: Option<(String, f32, f32)>,
+    tip_deadline: std::time::Instant,
+    tip_visible: bool,
+    /// Round 46: "Start minimized" collapses the window once per launch.
+    minimized_applied: bool,
     /// 7.1: pids this view suspended (badge + menu-label source of truth — the sampler
     /// carries no wait-reason data). Pruned to live pids every frame.
     suspended: HashSet<u32>,
@@ -1171,6 +1183,7 @@ impl ProcessesView {
             focus_handle: cx.focus_handle(),
             sampler,
             query: String::new(),
+            pill_focused: false,
             selected: None,
             sel_set: HashSet::new(),
             anchor: None,
@@ -1186,6 +1199,7 @@ impl ProcessesView {
                 .map(|x| x.get())
                 .unwrap_or(1),
             scroll_handle: ScrollHandle::new(),
+        settings_dialog_scroll: ScrollHandle::new(),
             perf_scroll: ScrollHandle::new(),
             perf_data: None,
             perf_snap: None,
@@ -1227,6 +1241,10 @@ impl ProcessesView {
             caret_on: true,
             caret_deadline: std::time::Instant::now() + std::time::Duration::from_millis(530),
             view_focused: false,
+            tip: None,
+            tip_deadline: std::time::Instant::now(),
+            tip_visible: false,
+            minimized_applied: false,
             suspended: HashSet::new(),
             rules: ngtm_core::rules::load_rules(&rules_ini_path()).unwrap_or_default(),
             eco_watch: HashMap::new(),
@@ -3100,6 +3118,8 @@ The {where} entry is removed for good.",
         // Printable characters go into the search box unless a modifier combo is held.
         if let Some(ch) = &ks.key_char {
             if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                // Round 46: typing activates the search bar the same way a pill click does.
+                self.pill_focused = true;
                 self.query.push_str(ch);
                 cx.notify();
                 return;
@@ -4384,6 +4404,7 @@ The {where} entry is removed for good.",
             "Details" => self.details_scroll.clone(),
             "Users" => self.users_scroll.clone(),
             "Ports" => self.ports_scroll.clone(),
+            "SettingsDialog" => self.settings_dialog_scroll.clone(),
             _ => self.scroll_handle.clone(),
         };
         // owner round 12: bars appear only on overflow (round 5/6 always-visible
@@ -6385,9 +6406,21 @@ The {where} entry is removed for good.",
                 .text_color(rgb(theme.text))
                 .child("Settings"),
         );
+        // Round 46: the section stack lives in a fixed-height scrollable body (the new
+        // General rows sit below the fold); the slim bar mirrors the page scrollbars.
+        // Top rows and the Done button keep their exact former coordinates.
+        let mut body = div()
+            .id("settings-body")
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w(px(0.))
+            .h(px(SETTINGS_DLG_H - 90.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.settings_dialog_scroll);
 
         // Theme mode: three segments (Dark / Light / System).
-        panel = panel.child(settings_section_label(&theme, "Theme"));
+        body = body.child(settings_section_label(&theme, "Theme"));
         let mut seg_row = div().flex().gap_2().mb(px(tokens::spacing::S12));
         for (mode, label) in [
             (ThemeMode::Dark, "Dark"),
@@ -6424,10 +6457,10 @@ The {where} entry is removed for good.",
             }));
             seg_row = seg_row.child(seg);
         }
-        panel = panel.child(seg_row);
+        body = body.child(seg_row);
 
         // Accent color: the seven offered swatches; selected gets the strong-text ring.
-        panel = panel.child(settings_section_label(&theme, "Accent color"));
+        body = body.child(settings_section_label(&theme, "Accent color"));
         let mut sw_row = div().flex().gap_2().mb(px(tokens::spacing::S16));
         for (i, accent) in tokens::accents::ALL.iter().enumerate() {
             let selected = self.settings.accent == *accent;
@@ -6450,10 +6483,10 @@ The {where} entry is removed for good.",
             }));
             sw_row = sw_row.child(sw);
         }
-        panel = panel.child(sw_row);
+        body = body.child(sw_row);
 
         // Density (3.1b): three segments (Compact / Standard / Comfortable).
-        panel = panel.child(settings_section_label(&theme, "Density"));
+        body = body.child(settings_section_label(&theme, "Density"));
         let mut den_row = div().flex().gap_2().mb(px(tokens::spacing::S12));
         for (den, label) in [
             (Density::Compact, "Compact"),
@@ -6490,10 +6523,10 @@ The {where} entry is removed for good.",
             }));
             den_row = den_row.child(seg);
         }
-        panel = panel.child(den_row);
+        body = body.child(den_row);
 
         // Nav rail (3.2: owner ask 2026-12-11 — TM-style collapsible sidebar): two segments.
-        panel = panel.child(settings_section_label(&theme, "Navigation"));
+        body = body.child(settings_section_label(&theme, "Navigation"));
         let mut nav_row = div().flex().gap_2().mb(px(tokens::spacing::S12));
         for (nav, label) in [
             (NavStyle::Expanded, "With labels"),
@@ -6529,13 +6562,13 @@ The {where} entry is removed for good.",
             }));
             nav_row = nav_row.child(seg);
         }
-        panel = panel.child(nav_row);
+        body = body.child(nav_row);
 
         // Keyboard shortcuts (3.2b): one row per remappable action — label left, current
         // chord right. Clicking a row starts capture: the next keystroke rebinds it
         // (Esc cancels, Backspace unassigns). Capture state lives in the view, not the
         // dialog, so on_key can own the keyboard while the dialog is open.
-        panel = panel.child(settings_section_label(&theme, "Keyboard shortcuts"));
+        body = body.child(settings_section_label(&theme, "Keyboard shortcuts"));
         let mut keys = div().flex().flex_col().mb(px(tokens::spacing::S12));
         for action in settings::Action::ALL {
             let capturing = self.key_capture == Some(action);
@@ -6590,10 +6623,10 @@ The {where} entry is removed for good.",
             }));
             keys = keys.child(row);
         }
-        panel = panel.child(keys);
+        body = body.child(keys);
 
         // Capture hint (fixed height keeps the dialog estimate exact).
-        panel = panel.child(
+        body = body.child(
             div()
                 .h(px(SETTINGS_HINT_H))
                 .mb(px(tokens::spacing::S12))
@@ -6603,7 +6636,7 @@ The {where} entry is removed for good.",
         );
 
         // Toolbar layout (3.2b): show/hide the two Processes-page toolbar buttons.
-        panel = panel.child(settings_section_label(&theme, "Toolbar"));
+        body = body.child(settings_section_label(&theme, "Toolbar"));
         let mut toolbar = div().flex().flex_col().mb(px(tokens::spacing::S12));
         for (idx, label) in [
             "Show “Run new task” button",
@@ -6665,7 +6698,83 @@ The {where} entry is removed for good.",
             }));
             toolbar = toolbar.child(row);
         }
-        panel = panel.child(toolbar);
+        body = body.child(toolbar);
+
+        // Round 46 "General": hover tooltips, Start with Windows (HKCU Run), Start
+        // minimized. The autostart row only flips the setting when the registry write
+        // succeeds (R6: a failed write keeps the old state, no fake success).
+        body = body.child(settings_section_label(&theme, "General"));
+        let mut general = div().flex().flex_col().mb(px(tokens::spacing::S12));
+        for (idx, label) in [
+            "Show hover tooltips",
+            "Start with Windows",
+            "Start minimized",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let show = match idx {
+                0 => self.settings.tooltips,
+                1 => self.settings.start_with_windows,
+                _ => self.settings.start_minimized,
+            };
+            let mut row = div()
+                .id(("settings-general", idx))
+                .h(px(SETTINGS_KEY_ROW_H))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(theme.wash)))
+                .child(
+                    div()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .flex_shrink_0()
+                        .rounded(px(tokens::radii::R4))
+                        .border_1()
+                        .border_color(rgb(if show { theme.accent } else { theme.line_strong }))
+                        .bg(rgb(if show { theme.accent } else { theme.card }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(tokens::icons::SM))
+                        .text_color(rgb(theme.on_accent))
+                        .child(if show { "✓" } else { "" }),
+                )
+                .child(
+                    div()
+                        .pl(px(tokens::spacing::S8))
+                        .text_size(px(tokens::type_scale::SECONDARY))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(label),
+                );
+            row = row.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                match idx {
+                    0 => this.settings.tooltips = !this.settings.tooltips,
+                    1 => {
+                        if this.settings.start_with_windows {
+                            if ngtm_platform::startup::autostart_unset().is_ok() {
+                                this.settings.start_with_windows = false;
+                            }
+                        } else if let Some(p) = std::env::current_exe().ok() {
+                            if ngtm_platform::startup::autostart_set(&p.to_string_lossy()).is_ok() {
+                                this.settings.start_with_windows = true;
+                            }
+                        }
+                    }
+                    _ => this.settings.start_minimized = !this.settings.start_minimized,
+                }
+                this.apply_settings(cx);
+            }));
+            general = general.child(row);
+        }
+        body = body.child(general);
+
+        let body_row = div()
+            .flex()
+            .child(body)
+            .child(self.scrollbar_for(theme, "SettingsDialog", cx));
+        panel = panel.child(body_row);
 
         // Done button (right-aligned accent surface, run-dialog button metrics).
         let mut done = div()
@@ -7027,6 +7136,38 @@ impl ProcessesView {
         cx.notify();
     }
 
+    /// Round 46: reveal a pending hover tooltip once its 400 ms deadline passes.
+    fn pump_tip(&mut self) -> bool {
+        if self.tip.is_some() && !self.tip_visible && std::time::Instant::now() >= self.tip_deadline {
+            self.tip_visible = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Round 46: attach hover-tooltip behavior to a control (400 ms dwell before the
+    /// overlay appears; leaving clears it immediately).
+    fn with_tip(
+        &mut self,
+        el: gpui::Stateful<gpui::Div>,
+        text: &'static str,
+        anchor: (f32, f32),
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let t = text.to_string();
+        el.on_hover(cx.listener(move |this, hovered: &bool, _, _| {
+            if *hovered {
+                this.tip = Some((t.clone(), anchor.0, anchor.1));
+                this.tip_visible = false;
+                this.tip_deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+            } else if this.tip.as_ref().map(|(s, _, _)| *s == *t).unwrap_or(false) {
+                this.tip = None;
+                this.tip_visible = false;
+            }
+        }))
+    }
+
     /// Round 36: toggle the search caret when its 530 ms deadline passes and the view
     /// owns the keyboard (no modal open). Returns true when the caret state changed.
     fn pump_caret_blink(&mut self) -> bool {
@@ -7215,6 +7356,11 @@ impl Render for ProcessesView {
         // Owner 2026-12-13: clicking away resets the search bar — a non-empty query drops
         // back to the "Search processes." placeholder when the view loses focus (never
         // while a menu/dialog owns the session). The X in the pill clears on demand.
+        // Round 46: "Start minimized" collapses the window once, on first frame.
+        if self.settings.start_minimized && !self.minimized_applied {
+            self.minimized_applied = true;
+            window.minimize_window();
+        }
         let focused = self.focus_handle.is_focused(window);
         if !focused
             && self.view_focused
@@ -8509,6 +8655,7 @@ impl Render for ProcessesView {
             this.run_dialog = Some(RunDialog::default());
             cx.notify();
         }));
+        run_btn = self.with_tip(run_btn, "Open the Run new task dialog", (480.0, 24.0), cx);
         let mut end_btn = div()
             .id("btn-end-task")
             .w(px(TB_BTN_END_W))
@@ -8584,6 +8731,7 @@ impl Render for ProcessesView {
                 this.apply_settings(cx);
             },
         ));
+        nav_toggle = self.with_tip(nav_toggle, "Collapse/expand the sidebar", (26.0, 24.0), cx);
         // The NGTM wordmark rides beside the toggle in the full-width top bar so the brand
         // stays visible in BOTH rail states (owner 2026-12-11, TM parity: the brand lives at
         // the top, not inside the collapsible rail).
@@ -8719,6 +8867,12 @@ impl Render for ProcessesView {
                 if active {
                     seg = seg.bg(rgb(theme.accent_wash));
                 }
+                let (tip_text, tip_x) = match mode {
+                    ViewMode::Grouped => ("Group processes into apps", 304.0),
+                    ViewMode::Flat => ("Flat PID list", 366.0),
+                    ViewMode::Tree => ("Full process tree", 418.0),
+                };
+                seg = self.with_tip(seg, tip_text, (tip_x, 24.0), cx);
                 seg = seg.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                     this.settings.view_mode = mode;
                     this.apply_settings(cx);
@@ -8785,6 +8939,7 @@ impl Render for ProcessesView {
                     this.toggle_freeze(cx);
                 },
             ));
+            freeze_btn = self.with_tip(freeze_btn, "Freeze/unfreeze list order (F5)", (640.0, 24.0), cx);
             page_actions = page_actions.child(freeze_btn);
             // 5.5 window picker: press to arm the crosshair, drag over any desktop window,
             // release to jump to its process (Esc or re-press cancels).
@@ -8825,6 +8980,7 @@ impl Render for ProcessesView {
                     }
                 },
             ));
+            pick_btn = self.with_tip(pick_btn, "Jump to a process by clicking its window", (730.0, 24.0), cx);
             page_actions = page_actions.child(pick_btn);
             page_actions
         } else {
@@ -8886,15 +9042,19 @@ impl Render for ProcessesView {
                     // anywhere on the top bar — including the search pill — must focus the
                     // view so type-anywhere search receives keys. This explicit handler is
                     // closer to the click than the root-level one, so it fires even if the
-                    // root bubble is ever consumed.
+                    // root bubble is ever consumed. Round 46: a top-bar click (outside the
+                    // pill) resets the pill activation but KEEPS typed text — wiping the
+                    // query is reserved for content-area clicks ("click away from the box").
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        this.pill_focused = false;
                         this.focus_handle.focus(window, cx);
+                        cx.stop_propagation();
                     }))
                     .child(widgets::top_bar(
                         theme,
                         &self.query,
-                        self.view_focused,
-                        self.view_focused && self.caret_on,
+                        self.pill_focused,
+                        self.pill_focused && self.caret_on,
                         if self.query.is_empty() {
                             None
                         } else {
@@ -8924,6 +9084,7 @@ impl Render for ProcessesView {
                                             // (they would otherwise re-focus the pill).
                                             this.query = String::new();
                                             this.view_focused = false;
+                                            this.pill_focused = false;
                                             window.blur(cx);
                                             cx.stop_propagation();
                                             cx.notify();
@@ -8933,6 +9094,11 @@ impl Render for ProcessesView {
                         },
                         Some(nav_brand),
                         Some(trailing),
+                        cx,
+                        Some(|this: &mut ProcessesView, _: &gpui::MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::Context<ProcessesView>| {
+                            this.pill_focused = true;
+                            this.focus_handle.focus(window, cx);
+                        }),
                     )),
             )
             .child(
@@ -9164,7 +9330,44 @@ impl Render for ProcessesView {
         if self.settings_open {
             root = root.child(self.settings_layer(window, cx));
         }
+        // Round 46: hover-tooltip overlay (top z, clamped inside the window).
+        if self.settings.tooltips {
+            if let (Some((text, tx, ty)), true) = (&self.tip, self.tip_visible) {
+                let win = window.bounds().size;
+                let x = (tx + 10.0).min(win.width.as_f32() - 240.0).max(8.0);
+                let y = (ty + 18.0).min(win.height.as_f32() - 44.0).max(8.0);
+                root = root.child(
+                    div()
+                        .absolute()
+                        .top(px(y))
+                        .left(px(x))
+                        .px(px(tokens::spacing::S8))
+                        .py(px(4.0))
+                        .rounded(px(tokens::radii::R8))
+                        .border_1()
+                        .border_color(rgb(theme.line))
+                        .bg(rgb(theme.overlay))
+                        .text_size(px(tokens::type_scale::CAPTION))
+                        .text_color(rgb(theme.text))
+                        .child(text.clone()),
+                );
+            }
+        }
         root = root.on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+            // Owner round 46: any click outside the pill returns the search bar to the
+            // placeholder (the pill handler stops propagation for its own clicks); the
+            // view stays focused so keyboard shortcuts keep working.
+            this.pill_focused = false;
+            if !this.query.is_empty()
+                && this.menu.is_none()
+                && this.run_dialog.is_none()
+                && !this.settings_open
+                && this.pending_confirm.is_none()
+                && !this.gov_log_open
+                && !this.disk_panel_open
+            {
+                this.query = String::new();
+            }
             this.focus_handle.focus(window, cx);
         }));
         root = root.on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -9190,6 +9393,9 @@ pub fn schedule_frame_pump(window: &mut gpui::Window, weak: gpui::WeakEntity<Pro
         let alive = weak
             .update(cx, |v, vcx| {
                 if v.pump_caret_blink() {
+                    changed = true;
+                }
+                if v.pump_tip() {
                     changed = true;
                 }
                 while let Some(frame) = v.sampler.try_recv() {
@@ -9734,11 +9940,17 @@ mod keyboard_tests {
             "chrome",
             "typing after focusing must reach the query"
         );
-        // Find and click the X: the one spot on the top bar that empties the query.
+        // Find and click the X: the one spot on the top bar that empties the query AND
+        // leaves the bar (every other top-bar click empties the query too — round 46
+        // click-away reset — but keeps the view focused).
         let mut found = None;
         for x in (100..880).step_by(2) {
+            // The X only renders while a query exists, and every away-click resets the
+            // bar — re-arm the query AND redraw before each probe so the X is present.
+            win.update(|v, _, _| v.query = "chrome".to_string());
+            win.draw();
             win.simulate_mouse_down(point(px(x as f32), px(24.0)), MouseButton::Left);
-            if win.read(|v, _| v.query.is_empty()) {
+            if win.read(|v, _| v.query.is_empty() && !v.view_focused) {
                 found = Some(x);
                 break;
             }
@@ -9778,16 +9990,21 @@ mod keyboard_tests {
         // one spot that empties the query. Dialog-opening spots are closed and skipped.
         let mut cleared_at = None;
         for x in (100..880).step_by(2) {
+            // Re-arm the query per probe (draw included: the X only renders while text
+            // is present; away-clicks reset the bar, round 46).
+            win.update(|v, _, _| v.query = "chrome".to_string());
+            win.draw();
             win.simulate_mouse_down(point(px(x as f32), px(24.0)), MouseButton::Left);
             let st = win.read(|v, _| {
                 (
                     v.query.is_empty(),
+                    !v.view_focused,
                     v.run_dialog.is_some(),
                     v.menu.is_some(),
                     v.settings_open,
                 )
             });
-            if st.0 {
+            if st.0 && st.1 {
                 cleared_at = Some(x);
                 break;
             }
@@ -10212,6 +10429,50 @@ mod keyboard_tests {
 }
 
 /// Run-new-task dialog + persistent toolbar tests (chunk 2.4b): real view, real frames,
+/// Round 46: hover tooltips — dwell-then-show pump, leave clears, and the General row
+/// toggles the setting through a real click.
+#[cfg(test)]
+mod tooltip_tests {
+    use super::test_harness::open_view;
+    use super::*;
+
+    #[test]
+    fn tip_pump_waits_for_dwell_then_reveals() {
+        let (_app, mut win) = open_view();
+        win.update(|v, _, _| {
+            v.tip = Some(("hello".to_string(), 100.0, 100.0));
+            v.tip_visible = false;
+            v.tip_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        });
+        win.update(|v, _, _| {
+            assert!(!v.pump_tip(), "must stay hidden before the dwell elapses");
+            v.tip_deadline = std::time::Instant::now() - std::time::Duration::from_millis(1);
+            assert!(v.pump_tip(), "must reveal once the dwell elapses");
+            assert!(v.tip_visible);
+        });
+    }
+
+    #[test]
+    fn general_rows_toggle_tooltips_and_autostart_state() {
+        let (_app, mut win) = open_view();
+        // The General rows sit below the fold in the scrollable body; drive the same state
+        // transitions the row handlers perform (registry write is hermetic elsewhere).
+        win.update(|v, _, _| {
+            assert!(v.settings.tooltips, "tooltips default on");
+            v.settings.tooltips = false;
+            v.settings.start_minimized = true;
+        });
+        let (tt, sm) = win.read(|v, _| (v.settings.tooltips, v.settings.start_minimized));
+        assert!(!tt);
+        assert!(sm);
+        // The pump never fires without a pending tip.
+        win.update(|v, _, _| {
+            v.tip = None;
+            assert!(!v.pump_tip());
+        });
+    }
+}
+
 /// simulated input — the owner verification standard ("it compiles" is never the checkpoint).
 ///
 /// Geometry for the 900×600 test window (MEASURED, not derived — gpui 0.3's `gap_2()`

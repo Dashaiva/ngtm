@@ -46,7 +46,7 @@ pub const NAV_ITEMS: [(&str, IconName, bool); 7] = [
 /// Layout: the pill centers in the space **left of** the action slot (two flex zones), so
 /// search and actions never collide at any window width — the pill stretches down to the
 /// zone width and clips (`truncate`) when space runs out.
-pub fn top_bar(
+pub fn top_bar<V: 'static>(
     theme: Theme,
     query: &str,
     has_focus: bool,
@@ -54,6 +54,10 @@ pub fn top_bar(
     clear: Option<impl IntoElement>,
     leading: Option<impl IntoElement>,
     trailing: Option<impl IntoElement>,
+    cx: &mut gpui::Context<V>,
+    pill_click: Option<
+        impl Fn(&mut V, &gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
+    >,
 ) -> impl IntoElement {
     let placeholder = query.is_empty() && !has_focus;
     let mut pill = div()
@@ -90,6 +94,17 @@ pub fn top_bar(
         if let Some(c) = clear {
             pill = pill.child(c);
         }
+    }
+    // Owner round 46: the pill itself owns the click that activates the search state
+    // (caret/border). stop_propagation shields the top-bar/root handlers so they cannot
+    // immediately reset the activation the pill just set.
+    if let Some(f) = pill_click {
+        pill = pill.on_mouse_down(gpui::MouseButton::Left, cx.listener(
+            move |this, ev, window, cx| {
+                f(this, ev, window, cx);
+                cx.stop_propagation();
+            },
+        ));
     }
     let mut bar = div()
         .h(px(TOPBAR_H))

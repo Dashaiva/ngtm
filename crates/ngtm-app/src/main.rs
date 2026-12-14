@@ -198,6 +198,18 @@ fn ui() {
     // owner 20:21: the disk-statics WMI chain is slow (~60 s) — pre-warm it off the
     // UI thread at startup so the Performance tab never blocks.
     ngtm_platform::perf_data::prewarm_disk_extras();
+    // Round 46: explicit taskbar icon. The taskbar fell back to the exe's group icon,
+    // which the shell's icon cache rendered tiny; WM_SETICON with the freshly-loaded
+    // resource icon bypasses that. The gpui window appears a moment after run() starts,
+    // so retry briefly off the main thread (R6: silent no-op if it never appears).
+    std::thread::spawn(|| {
+        for _ in 0..100 {
+            if ngtm_platform::shell::set_main_window_icon() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
     ngtm_ui::run();
 }
 

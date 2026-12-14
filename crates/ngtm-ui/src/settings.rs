@@ -337,6 +337,12 @@ pub struct Settings {
     pub mini_y: i32,
     /// 8.4b: mouse events pass through the mini window (WS_EX_TRANSPARENT).
     pub mini_clickthrough: bool,
+    /// Round 46: hover tooltips on toolbar controls (on by default).
+    pub tooltips: bool,
+    /// Round 46: register the exe in HKCU Run so Windows launches it at logon.
+    pub start_with_windows: bool,
+    /// Round 46: minimize the window on launch instead of showing it.
+    pub start_minimized: bool,
     /// Remappable shortcuts (3.2), indexed by [`Action`] as usize; `None` = unassigned.
     pub bindings: [Option<KeyChord>; Action::COUNT],
 }
@@ -364,6 +370,9 @@ impl Default for Settings {
             mini_x: 100,
             mini_y: 100,
             mini_clickthrough: false,
+            tooltips: true,
+            start_with_windows: false,
+            start_minimized: false,
             bindings,
         }
     }
@@ -434,6 +443,9 @@ impl Settings {
                     }
                 }
                 "mini_clickthrough" => s.mini_clickthrough = parse_bool(value, false),
+                "tooltips" => s.tooltips = parse_bool(value, true),
+                "start_with_windows" => s.start_with_windows = parse_bool(value, false),
+                "start_minimized" => s.start_minimized = parse_bool(value, false),
                 "accent" => {
                     if let Some(color) = parse_hex(value) {
                         if tokens::accents::ALL.contains(&color) {
@@ -470,6 +482,10 @@ impl Settings {
             self.mini_x,
             self.mini_y,
             self.mini_clickthrough
+        ));
+        out.push_str(&format!(
+            "tooltips={}\nstart_with_windows={}\nstart_minimized={}\n",
+            self.tooltips, self.start_with_windows, self.start_minimized
         ));
         for action in Action::ALL {
             let chord = self.bindings[action as usize]
@@ -733,6 +749,25 @@ mod tests {
         assert_eq!(Settings::parse("mini_opacity=zz\n").mini_opacity, 85);
         assert_eq!(Settings::parse("mini_x=notan\n").mini_x, 100);
         assert_eq!(Settings::parse("mini_open=maybe\n").mini_open, false);
+    }
+
+    #[test]
+    fn round46_settings_round_trip_and_degrade() {
+        // Defaults: tooltips ON, autostart OFF, start-minimized OFF.
+        let d = Settings::default();
+        assert!(d.tooltips && !d.start_with_windows && !d.start_minimized);
+        // All flipped round-trips.
+        let on = Settings {
+            tooltips: false,
+            start_with_windows: true,
+            start_minimized: true,
+            ..Settings::default()
+        };
+        assert_eq!(Settings::parse(&on.to_string_form()), on);
+        // Lenient: garbage keeps the defaults (tooltips ON is the safe default).
+        let g = Settings::parse("tooltips=maybe\nstart_with_windows=zzz\n");
+        assert!(g.tooltips);
+        assert!(!g.start_with_windows);
     }
 
     #[test]

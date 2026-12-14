@@ -25,7 +25,8 @@ use std::ptr;
 use windows_sys::Win32::Foundation::{HANDLE, HWND};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, RegCloseKey,
-    RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegSetValueExW,
+    RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
 use windows_sys::Win32::UI::Shell::{CSIDL_COMMON_STARTUP, CSIDL_STARTUP, SHGetFolderPathW};
 
@@ -613,8 +614,135 @@ pub fn exe_from_command(cmd: &str) -> Option<String> {
     }
 }
 
+/// Round 46 (owner: Settings > "Start with Windows"): the HKCU Run value carrying the
+/// exe path. Quoted per Run convention.
+pub fn autostart_value(exe: &str) -> String {
+    format!("\"{exe}\"")
+}
+
+/// Read a Run-style string value; `Ok(None)` when absent, `Err` on registry failure.
+/// Injectable root/subkey so tests stay off the production key.
+pub fn get_autostart(root: HKEY, subkey: &str, value_name: &str) -> Result<Option<String>, String> {
+    let sub: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: documented registry API; key opened here, closed below.
+    let rc = unsafe {
+        RegOpenKeyExW(
+            root,
+            sub.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc != 0 || hkey.is_null() {
+        return Ok(None); // absent key = not autostarted (R6: never fail the UI)
+    }
+    let name: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+    let mut buf = [0u16; PATH_BUF];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: hkey opened above; buffers valid.
+    let rc2 = unsafe {
+        RegQueryValueExW(hkey, name.as_ptr(), ptr::null_mut(), ptr::null_mut(), buf.as_mut_ptr() as *mut u8, &mut len)
+    };
+    // SAFETY: hkey opened here.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if rc2 != 0 {
+        return Ok(None);
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(Some(String::from_utf16_lossy(&buf[..end])))
+}
+
+/// Register/unregister the exe in a Run-style key. `exe` Some = register, None = remove.
+pub fn set_autostart(root: HKEY, subkey: &str, value_name: &str, exe: Option<&str>) -> Result<(), String> {
+    let sub: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: documented registry API; key opened here, closed below.
+    let rc = unsafe {
+        RegCreateKeyExW(
+            root,
+            sub.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            KEY_WRITE,
+            ptr::null_mut(),
+            &mut hkey,
+            ptr::null_mut(),
+        )
+    };
+    if rc != 0 || hkey.is_null() {
+        return Err(format!("could not open {subkey} ({rc})"));
+    }
+    let name: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+    let rc2 = match exe {
+        Some(path) => {
+            let wide: Vec<u16> = autostart_value(path).encode_utf16().chain(Some(0)).collect();
+            // SAFETY: hkey opened above; buffers outlive the call.
+            unsafe {
+                RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wide.as_ptr() as *const u8,
+                    (wide.len() as u32 - 1) * 2,
+                )
+            }
+        }
+        None => {
+            // SAFETY: hkey opened above; name buffer outlives the call.
+            unsafe { RegDeleteValueW(hkey, name.as_ptr()) }
+        }
+    };
+    // SAFETY: hkey opened here.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if rc2 != 0 {
+        Err(format!("registry write failed ({rc2})"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Production wrappers: HKCU Run, value "NGTM".
+const AUTOSTART_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+pub fn autostart_is_enabled() -> bool {
+    get_autostart(HKEY_CURRENT_USER, AUTOSTART_KEY, "NGTM").unwrap_or(None).is_some()
+}
+
+pub fn autostart_set(exe: &str) -> Result<(), String> {
+    set_autostart(HKEY_CURRENT_USER, AUTOSTART_KEY, "NGTM", Some(exe))
+}
+
+pub fn autostart_unset() -> Result<(), String> {
+    set_autostart(HKEY_CURRENT_USER, AUTOSTART_KEY, "NGTM", None)
+}
+
 #[cfg(test)]
 mod tests {
+    /// Round 46: autostart register/read/unregister round-trips. The test writes a
+    /// dedicated SOFTWARE\NGTM subkey (never Run), so a leaked test key can never
+    /// autostart anything; the key is left behind harmless on failure.
+    #[test]
+    fn autostart_round_trips_in_a_test_subkey() {
+        let sub = format!("Software\\NGTM\\autostart-test-{}", std::process::id());
+        let root = HKEY_CURRENT_USER;
+        assert_eq!(get_autostart(root, &sub, "v").unwrap(), None, "absent = not autostarted");
+        set_autostart(root, &sub, "v", Some(r"C:\x\ngtm.exe")).expect("set");
+        assert_eq!(
+            get_autostart(root, &sub, "v").unwrap().as_deref(),
+            Some("\"C:\\x\\ngtm.exe\""),
+            "quoted path round-trips"
+        );
+        set_autostart(root, &sub, "v", None).expect("unset");
+        assert_eq!(get_autostart(root, &sub, "v").unwrap(), None, "removed");
+    }
     use super::*;
 
     /// Round 45: delete a Startup-folder file via `delete_startup_entry` (hermetic:

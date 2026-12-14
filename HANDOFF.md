@@ -328,6 +328,40 @@ temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metr
 - Suites: core 61/0, platform 146+18ign, ui 254+1ign (+3 doc), app 8 (4 lib +
   4 cli_json). Deployed from clean tree (pid alive, 75 MB); scratch/ purged.
 
+## Round 46 (2026-12-14) — owner batch: pill focus scope, taskbar icon, tooltips, manual, review brief, General settings
+
+- **1. Search focus scope (owner regression):** caret/pill now activates ONLY on clicks
+  inside the pill. New `pill_focused: bool`; typing sets it; `widgets::top_bar` gained
+  `cx` + optional `pill_click` callback (stop_propagation); top-bar clicks reset
+  `pill_focused` but KEEP text; root clicks reset AND clear the query (event-driven wipe).
+  Scan tests re-arm `v.query` + `win.draw()` before each probe (X renders only with text).
+- **2. Taskbar icon (owner-confirmed fixed):** assets were already correct (full-bleed,
+  all 8 sizes, alpha fill 1.000). Root cause: the window carried NO icon (WM_GETICON 0),
+  so the taskbar used the exe group-icon fallback through the shell icon cache, which
+  rendered tiny; cache clears didn't stick. Fix: `shell::set_main_window_icon()` sends
+  WM_SETICON (big+small) with icon 101 to the visible "NGTM" window (EnumWindows, process-
+  own); `ui()` in main.rs spawns a 10s retry thread (window appears after run() starts).
+  Verified live: WM_GETICON non-zero post-launch. NOTE: my ctypes resource probes are
+  unreliable (1812 even on shell32.dll) — trust PIL/PE parsing + live probes instead.
+- **3. Tooltips:** `with_tip(el, text, anchor)` wraps a control's `on_hover` (400 ms dwell,
+  `pump_tip` reveals; leave clears immediately); overlay div clamped to window bounds, top
+  z-order, gated on `settings.tooltips`. Covered: Run new task, Freeze, Pick window, view-mode
+  segments, nav toggle. Candidates if owner wants more: column headers, End task, search pill.
+- **4. User manual:** `docs/USER_MANUAL.md` (~15.6 KB) — subagent-drafted from verified repo
+  facts, reviewed.
+- **5. Review handoff:** `CODE_REVIEW_BRIEF.md` (repo root) — architecture map, invariants
+  (R6/R7, budgets, hermetic tests), known quirks, prioritized review areas, output format.
+- **6. General settings section:** rows "Show hover tooltips" (default on), "Start with
+  Windows" (HKCU Run value NGTM; `startup::autostart_set/unset/is_enabled`, state flips only
+  on registry success — R6), "Start minimized" (`window.minimize_window()` once per launch,
+  `minimized_applied` guard). Dialog body is now a fixed-height scroll viewport
+  (`h(SETTINGS_DLG_H - 90)`, `w_full`, own ScrollHandle + scrollbar) so new rows never shift
+  frozen test coords. GOTCHA: every section (incl. the "Keyboard shortcuts" LABEL) must be
+  parented to `body`, not `panel` — one stranded label shifted everything +22px and broke
+  3 settings tests. `win.read` closures take 2 args (`|v, _|`), `win.update` take 3.
+- Suites: ui 257+1ign, platform 147+18ign, core 61+1ign, app 8. Release EXIT=0; deployed
+  (pid 11024); owner visually confirmed the taskbar icon.
+
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
 - **7.1 suspend/resume LANDED (69e6863):** platform `suspend.rs` — dynamic ntdll
