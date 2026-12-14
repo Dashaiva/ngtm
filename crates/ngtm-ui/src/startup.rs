@@ -67,6 +67,9 @@ pub struct StartupRow {
     /// The `StartupApproved` value name to write (registry value name, or the file
     /// name with extension for folder entries).
     pub value_name: String,
+    /// 8.5c: true for the HKLM machine-wide Run key (all-users autostart). Editing it
+    /// needs elevation — the menu greys the toggle out for these rows.
+    pub machine_wide: bool,
 }
 
 /// Does this path qualify for icon lookup? Absolute only (`X:\` or `\\server\`): a relative
@@ -106,6 +109,7 @@ pub fn build_rows(apps: &[ngtm_platform::startup::StartupApp]) -> Vec<StartupRow
                 exe_path,
                 approved_subkey: a.approved_subkey,
                 value_name: a.value_name.clone(),
+                machine_wide: a.machine_wide,
             }
         })
         .collect()
@@ -412,6 +416,7 @@ mod tests {
             enabled,
             approved_subkey: "Run",
             value_name: name.to_string(),
+            machine_wide: false,
         }
     }
 
@@ -486,6 +491,7 @@ mod tests {
             exe_path: None,
             approved_subkey: "Run",
             value_name: name.to_string(),
+            machine_wide: false,
         }
     }
 

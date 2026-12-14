@@ -7,8 +7,7 @@
 //! of an unchanged file never re-read the disk.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 /// What a file's Authenticode signature looks like. `Unsigned` means the file exists and
 /// was verified as carrying NO signature; `Unknown` means the check could not run
@@ -158,6 +157,7 @@ pub fn verify_cached(cache: &mut SigCache, path: &str) -> SigVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn verdict_labels() {

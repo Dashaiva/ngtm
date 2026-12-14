@@ -2328,7 +2328,9 @@ impl ProcessesView {
                 value_name: row.value_name.clone(),
                 subkey: row.approved_subkey,
                 disabled: row.disabled,
-                can_toggle: !row.approved_subkey.is_empty(),
+                // 8.5c: HKLM machine-wide Run entries need elevation to edit — grey out
+                // the toggle rather than offer a write that will fail with access denied.
+                can_toggle: !row.approved_subkey.is_empty() && !row.machine_wide,
                 path,
             },
             x,
@@ -13212,6 +13214,7 @@ mod tab_column_tests {
                 exe_path: None,
                 approved_subkey: "Run",
                 value_name: "Zedo".to_string(),
+                machine_wide: false,
             },
             StartupRow {
                 name: "acrobat".to_string(),
@@ -13221,6 +13224,7 @@ mod tab_column_tests {
                 exe_path: None,
                 approved_subkey: "Run",
                 value_name: "acrobat".to_string(),
+                machine_wide: false,
             },
         ]
     }

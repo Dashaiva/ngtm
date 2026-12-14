@@ -248,8 +248,22 @@ temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metr
   signature-stripped whoami.exe copy Unsigned, missing → Unknown). GOTCHAS: WinVerifyTrust
   binding takes *mut c_void + *mut GUID; WINTRUST_DATA needs Win32_Security_Cryptography
   feature; a fake "MZ" file is NOT unsigned (subject-not-trusted).
-- **Phase 8 remaining:** 8.5c privacy + startup expansion → close (ONE full suite + single
-  deploy + RAM ≤80 MB + final report).
+- **Phase 8 remaining:** close (ONE full suite + single deploy + RAM ≤80 MB + final report).
+
+## Round 43 (2026-12-14) — Phase 8.5c Startup expansion (machine-wide Run visibility)
+
+- **8.5c LANDED (this round, scoped):** platform `startup.rs` — new `StartupLocation::
+  RegistryRunMachine`; the plain HKLM Run key now reports as machine-wide (was mixed into
+  `RegistryRun`); `StartupApp.machine_wide` flag (both collect sites). UI `StartupRow.
+  machine_wide` rides through `build_rows`; Startup menu greys Enable/Disable for
+  machine-wide rows (`can_toggle = !subkey.is_empty() && !machine_wide`) — HKLM writes need
+  elevation, so the toggle is gated rather than offered-then-failing. Test updated:
+  `every_run_key_value_appears_in_the_list` now checks HKCU→RegistryRun / HKLM→
+  RegistryRunMachine separately. Suites: core 61/0/1, platform 139/0/17, ui 251/0/1.
+  DEFERRED (roadmap 8.5 remainder, not blocking close): Scheduled Tasks section, non-MS
+  services filter, cam/mic privacy badge, elevated-helper toggles — all need new UI
+  surfaces/COM and are logged as Phase 8 follow-ups.
+- **Phase 8 remaining:** close (ONE full suite + single deploy + RAM ≤80 MB + final report).
 
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 

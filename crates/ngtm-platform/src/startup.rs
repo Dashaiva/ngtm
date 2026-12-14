@@ -55,6 +55,8 @@ pub enum StartupLocation {
     CommonStartupFolder,
     /// Reserved for Task Manager startup-task parity (nothing populates it yet).
     ApprovedTask,
+    /// 8.5c: HKLM-only machine-wide Run key (all-users autostart; needs elevation to edit).
+    RegistryRunMachine,
 }
 
 /// One startup entry.
@@ -76,6 +78,9 @@ pub struct StartupApp {
     /// The `StartupApproved` value name to write for this entry: the registry value
     /// name, or the file name (WITH extension) for folder entries.
     pub value_name: String,
+    /// 8.5c: true for the HKLM machine-wide Run key (all-users autostart). Editing it
+    /// needs elevation — the UI gates the toggle on this flag.
+    pub machine_wide: bool,
 }
 
 /// NUL-terminated wide string from a u16 buffer.
@@ -255,7 +260,8 @@ unsafe fn approved_maps() -> (HashMap<String, bool>, HashMap<String, bool>, Hash
 }
 
 /// Registry Run/RunOnce sources: (root, subkey path, location). Wow6432Node entries are
-/// `HKLM`-only in practice (see module doc).
+/// `HKLM`-only in practice (see module doc). 8.5c: the plain HKLM Run key is reported as
+/// `RegistryRunMachine` (all-users autostart; the UI gates its toggle on elevation).
 fn run_sources() -> Vec<(HKEY, &'static str, StartupLocation)> {
     const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_ONCE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
@@ -264,7 +270,7 @@ fn run_sources() -> Vec<(HKEY, &'static str, StartupLocation)> {
     vec![
         (HKEY_CURRENT_USER, RUN, StartupLocation::RegistryRun),
         (HKEY_CURRENT_USER, RUN_ONCE, StartupLocation::RegistryRunOnce),
-        (HKEY_LOCAL_MACHINE, RUN, StartupLocation::RegistryRun),
+        (HKEY_LOCAL_MACHINE, RUN, StartupLocation::RegistryRunMachine),
         (HKEY_LOCAL_MACHINE, RUN_ONCE, StartupLocation::RegistryRunOnce),
         (HKEY_LOCAL_MACHINE, WOW_RUN, StartupLocation::RegistryRun),
         (HKEY_LOCAL_MACHINE, WOW_RUN_ONCE, StartupLocation::RegistryRunOnce),
@@ -322,6 +328,7 @@ unsafe fn collect_registry_apps(
                     ""
                 },
                 value_name: name,
+                machine_wide: location == StartupLocation::RegistryRunMachine,
             });
         }
     }
@@ -396,6 +403,7 @@ fn collect_folder_apps(
             enabled: approved_folder_state(approved, &file_name),
             approved_subkey: "StartupFolder",
             value_name: file_name,
+            machine_wide: false,
         });
     }
     out
@@ -628,33 +636,45 @@ mod tests {
         let apps = list_startup_apps();
         // SAFETY: test-local registry reads (independent reader, hardcoded canonical paths).
         unsafe {
+            // 8.5c: HKLM plain Run is now `RegistryRunMachine`; the Wow64 variants stay
+            // `RegistryRun`.
             let paths = [
                 (
                     "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                     StartupLocation::RegistryRun,
+                    StartupLocation::RegistryRunMachine,
                 ),
                 (
                     "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+                    StartupLocation::RegistryRunOnce,
                     StartupLocation::RegistryRunOnce,
                 ),
                 (
                     "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
                     StartupLocation::RegistryRun,
+                    StartupLocation::RegistryRun,
                 ),
                 (
                     "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
                     StartupLocation::RegistryRunOnce,
+                    StartupLocation::RegistryRunOnce,
                 ),
             ];
-            for (path, location) in paths {
-                let names = value_names(HKEY_CURRENT_USER, path)
-                    .into_iter()
-                    .chain(value_names(HKEY_LOCAL_MACHINE, path));
-                for name in names {
+            for (path, loc_hkcu, loc_hklm) in paths {
+                let hkcu_names = value_names(HKEY_CURRENT_USER, path);
+                let hklm_names = value_names(HKEY_LOCAL_MACHINE, path);
+                for name in hkcu_names {
                     assert!(
-                        apps.iter()
-                            .any(|a| a.name.eq_ignore_ascii_case(&name) && a.location == location),
-                        "{location:?} value {name:?} ({path}) missing from list_startup_apps()"
+                        apps.iter().any(|a| a.name.eq_ignore_ascii_case(&name)
+                            && a.location == loc_hkcu),
+                        "{loc_hkcu:?} value {name:?} ({path}) missing from list_startup_apps()"
+                    );
+                }
+                for name in hklm_names {
+                    assert!(
+                        apps.iter().any(|a| a.name.eq_ignore_ascii_case(&name)
+                            && a.location == loc_hklm),
+                        "{loc_hklm:?} value {name:?} ({path}) missing from list_startup_apps()"
                     );
                 }
             }
