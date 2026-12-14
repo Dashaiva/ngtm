@@ -19,9 +19,21 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 fn main() {
+    // Round 51: --startup-timing anchor (set before anything else; the flag/env decides
+    // whether the probes print). T_START costs one OnceLock set — negligible either way.
+    let _ = ngtm_ui::T_START.set(std::time::Instant::now());
     let args: Vec<String> = std::env::args().collect();
-    // No args => desktop launch => the UI. CLI modes are explicit.
-    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("--ui");
+    let timing =
+        args.iter().any(|a| a == "--startup-timing") || std::env::var_os("NGTM_STARTUP_TIMING").is_some();
+    if timing {
+        ngtm_ui::TIMING_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // No args => desktop launch => the UI. CLI modes are explicit. `--startup-timing`
+    // itself is not a mode — it rides the UI launch.
+    let mode = match args.get(1) {
+        Some(s) if s != "--startup-timing" => s.as_str(),
+        _ => "--ui",
+    };
     // 6.6: `--json` switches any supported headless mode to RFC 8259 output.
     let json = args.iter().any(|a| a == "--json");
     match mode {
@@ -197,9 +209,15 @@ fn ui() {
         eprintln!("NGTM is already running.");
         std::process::exit(0);
     }
-    // owner 20:21: the disk-statics WMI chain is slow (~60 s) — pre-warm it off the
-    // UI thread at startup so the Performance tab never blocks.
-    ngtm_platform::perf_data::prewarm_disk_extras();
+    // owner 20:21: the disk-statics WMI chain is slow (~60 s) - pre-warm it off the
+    // UI thread so the Performance tab never blocks. Round 51 (bench 8ff10ce, cold
+    // 409 ms): the prewarm is deferred ~2 s so WMI COM + the d3d11 probe do not contend
+    // with GPUI on the loader lock during cold launch. PerfData::new() still triggers
+    // it immediately if the Performance tab opens first (idempotent Once).
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(2));
+        ngtm_platform::perf_data::prewarm_disk_extras();
+    });
     // Round 46: explicit taskbar icon. The taskbar fell back to the exe's group icon,
     // which the shell's icon cache rendered tiny; WM_SETICON with the freshly-loaded
     // resource icon bypasses that. The gpui window appears a moment after run() starts,

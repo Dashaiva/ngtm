@@ -1352,7 +1352,10 @@ fn mem_hw_static() -> MemHardware {
 static DISK_EXTRAS: Mutex<Option<Vec<DiskInfo>>> = Mutex::new(None);
 static DISK_EXTRAS_SPAWNED: Once = Once::new();
 
-/// Idempotent: spawns the collector thread at most once per process.
+/// Idempotent: spawns the collector thread at most once per process. Round 51: the
+/// d3d11 probe (dx_version) and the nvidia-smi poller are NOT part of startup prewarm
+/// anymore — they spawn on first Performance-tab open via [`ensure_perf_probes`], so
+/// idle/Processes launches never load d3d11.dll or spawn nvidia-smi.
 pub fn prewarm_disk_extras() {
     DISK_EXTRAS_SPAWNED.call_once(|| {
         std::thread::spawn(|| {
@@ -1366,7 +1369,6 @@ pub fn prewarm_disk_extras() {
         std::thread::spawn(|| {
             let r = GpuExtras {
                 driver: gpu_driver_rows(),
-                dx_version: dx_version(),
                 hw_reserved: hw_reserved_bytes(),
             };
             if let Ok(mut g) = GPU_EXTRAS.lock() {
@@ -1374,8 +1376,27 @@ pub fn prewarm_disk_extras() {
             }
         });
     });
+}
+
+/// Round 51: Performance-tab-only probes. Call on first tab activation: the one-shot
+/// d3d11 feature-level probe (off-thread; idle launches never load d3d11.dll) and the
+/// nvidia-smi poller (exits permanently on NotFound).
+pub fn ensure_perf_probes() {
+    DX_SPAWNED.call_once(|| {
+        std::thread::spawn(|| {
+            let v = dx_version();
+            if let Ok(mut g) = DX_VERSION.lock() {
+                *g = Some(v);
+            }
+        });
+    });
     spawn_nvidia_poller();
 }
+
+/// Deferred d3d11 feature-level string (empty until the probe lands — the display
+/// guards on is_empty, R6 graceful).
+static DX_VERSION: Mutex<Option<String>> = Mutex::new(None);
+static DX_SPAWNED: Once = Once::new();
 
 /// Move any finished extras into `disks` (by index); no-op until the thread lands.
 /// Returns true once the WMI result has landed (caller may stop retrying).
@@ -1403,8 +1424,6 @@ fn merge_disk_extras(disks: &mut [DiskInfo]) -> bool {
 struct GpuExtras {
     /// (name, driver version, driver date, PNPDeviceID, physical location) per GPU.
     driver: Vec<(String, String, String, String, String)>,
-    /// System-wide DirectX feature-level string (one probe, shared by all rows).
-    dx_version: String,
     /// System-wide hardware-reserved bytes.
     hw_reserved: u64,
 }
@@ -1643,15 +1662,21 @@ fn spawn_nvidia_poller() {
                     }
                     (temps, totals)
                 });
-            if let Ok((temps, totals)) = got {
-                if !temps.is_empty() {
-                    if let Ok(mut g) = NV_TEMPS.lock() {
-                        *g = temps;
-                    }
-                    if let Ok(mut g) = NV_TOTALS.lock() {
-                        *g = totals;
+            match got {
+                // Round 51: no nvidia-smi on this box = exit permanently (the old loop
+                // re-spawned a failing command every 15 s forever).
+                Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Ok((temps, totals)) => {
+                    if !temps.is_empty() {
+                        if let Ok(mut g) = NV_TEMPS.lock() {
+                            *g = temps;
+                        }
+                        if let Ok(mut g) = NV_TOTALS.lock() {
+                            *g = totals;
+                        }
                     }
                 }
+                Err(_) => {} // transient spawn failure: retry next cycle
             }
             std::thread::sleep(std::time::Duration::from_secs(15));
         });
@@ -1672,7 +1697,7 @@ fn merge_gpu_statics(gpus: &mut [GpuInfo]) -> bool {
             gu.driver_date = d.clone();
             gu.location = loc.clone();
         }
-        gu.dx_version = ex.dx_version.clone();
+        gu.dx_version = DX_VERSION.lock().map(|g| g.clone().unwrap_or_default()).unwrap_or_default();
         gu.hw_reserved_bytes = ex.hw_reserved;
     }
     true

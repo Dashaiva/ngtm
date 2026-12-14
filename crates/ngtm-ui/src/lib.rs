@@ -9,6 +9,20 @@
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Round 51: `--startup-timing` / `NGTM_STARTUP_TIMING=1` instrumentation. ngtm-app's
+/// main() sets the anchor + flag before run(); the view/first-render probes print once
+/// to stderr (CLI modes inherit a real console; GUI launches drop it — R6).
+pub static T_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+pub static TIMING_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// First-render guard (the probe prints exactly once per process).
+pub static FIRST_RENDER_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True when startup timing was requested (flag or env var).
+pub fn startup_timing() -> bool {
+    TIMING_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub mod cols;
 pub mod icons;
 pub mod lock_finder;
@@ -49,6 +63,13 @@ pub fn run() {
             },
             |window, cx| {
                 let view = cx.new(|cx| processes::ProcessesView::new(cx));
+                // Round 51: --startup-timing probe (a): ProcessesView::new() done.
+                if startup_timing() {
+                    eprintln!(
+                        "startup: view_new_ms={:.1}",
+                        T_START.get().unwrap().elapsed().as_secs_f64() * 1000.0
+                    );
+                }
                 let weak = view.downgrade();
                 // Round 35 (owner: "Search processes doesn't allow you to type"): focus the
                 // root view at startup so type-anywhere search works from the first

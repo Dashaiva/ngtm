@@ -845,6 +845,13 @@ fn shell_thread(
                 && IsWindowVisible(main_hwnd) != 0
             {
                 ShowWindow(main_hwnd, SW_HIDE);
+                // Round 51: trim the working set while hidden (pages back in on restore —
+                // the bench measures the tray WS delta).
+                use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+                use windows_sys::Win32::System::Threading::GetCurrentProcess;
+                unsafe {
+                    SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+                }
             }
         }
 

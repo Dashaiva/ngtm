@@ -17,8 +17,7 @@ use ngtm_core::{
     SystemCounters,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -43,16 +42,21 @@ pub const DEFAULT_VISIBLE_MS: u64 = 1000;
 pub const DEFAULT_HIDDEN_MS: u64 = 5000;
 pub const DEFAULT_HISTORY_CAP: usize = 120;
 
-/// Sleep granularity: the thread checks the stop flag at least this often, so shutdown and
-/// visibility changes take effect quickly regardless of the tick interval.
-const POLL_STEP_MS: u64 = 50;
-
-/// A running sampler thread. Drop (or [`Sampler::shutdown`]) stops it and joins the thread.
+/// Round 51: a running sampler thread. Visibility/shutdown wake the sleep via condvar
+/// (instant tray restore, 0.2 Hz hidden wakeups instead of the old 20 Hz poll), and the
+/// frame handoff is a latest-wins mailbox — the UI only ever wants the newest frame.
 pub struct Sampler {
     stop: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
     history: Arc<Mutex<HistoryBuffer>>,
-    rx: Receiver<SampleFrame>,
+    /// Sleep wakeups: `set_visible` / `shutdown` notify; the loop waits with a timeout.
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    /// "Re-evaluate now" request — consumed by the sampler's wait loop (swap), so a
+    /// visibility flip that lands mid-tick can never be lost to a racing notify.
+    wake_req: Arc<AtomicBool>,
+    /// Latest-frame mailbox (sampler writes, UI takes).
+    mailbox: Arc<Mutex<Option<SampleFrame>>>,
+    frame_cv: Arc<Condvar>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -67,40 +71,61 @@ impl Sampler {
         let stop = Arc::new(AtomicBool::new(false));
         let visible = Arc::new(AtomicBool::new(true));
         let history = Arc::new(Mutex::new(HistoryBuffer::new(history_cap)));
-        let (tx, rx) = channel::<SampleFrame>();
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake_req = Arc::new(AtomicBool::new(false));
+        let mailbox = Arc::new(Mutex::new(None));
+        let frame_cv = Arc::new(Condvar::new());
 
         let thread_stop = Arc::clone(&stop);
         let thread_visible = Arc::clone(&visible);
         let thread_history = Arc::clone(&history);
+        let thread_wake = Arc::clone(&wake);
+        let thread_wake_req = Arc::clone(&wake_req);
+        let thread_mailbox = Arc::clone(&mailbox);
+        let thread_frame_cv = Arc::clone(&frame_cv);
         let handle = thread::Builder::new()
             .name("ngtm-sampler".into())
-            .spawn(move || run(tx, thread_stop, thread_visible, thread_history, visible_ms, hidden_ms))
+            .spawn(move || run(
+                thread_mailbox, thread_frame_cv, thread_wake, thread_wake_req, thread_stop,
+                thread_visible, thread_history, visible_ms, hidden_ms,
+            ))
             .expect("spawn sampler thread");
 
-        Sampler { stop, visible, history, rx, handle: Some(handle) }
+        Sampler { stop, visible, history, wake, wake_req, mailbox, frame_cv, handle: Some(handle) }
     }
 
-    /// UI visibility: true → fast tick, false → slow tick. Takes effect within one poll step.
+    /// UI visibility: true → fast tick, false → slow tick. Condvar-notified: the sampler
+    /// wakes immediately (instant restore from tray) instead of at the next poll step.
     pub fn set_visible(&self, v: bool) {
         self.visible.store(v, Ordering::Relaxed);
+        self.wake_req.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = self.wake.0.lock() {
+            *g = true;
+            self.wake.1.notify_all();
+        }
     }
 
-    /// Non-blocking frame fetch; `None` when no frame is ready (or the sampler died).
+    /// Non-blocking latest-frame fetch; `None` when no frame is ready (or the sampler died).
     pub fn try_recv(&self) -> Option<SampleFrame> {
-        self.rx.try_recv().ok()
+        self.mailbox.lock().ok()?.take()
     }
 
     /// Blocking frame fetch with a timeout; `None` on timeout or sampler death.
     pub fn recv_timeout(&self, dur: Duration) -> Option<SampleFrame> {
         let deadline = Instant::now() + dur;
+        let mut m = self.mailbox.lock().ok()?;
         loop {
-            if let Ok(f) = self.rx.try_recv() {
+            if let Some(f) = m.take() {
                 return Some(f);
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return None;
             }
-            thread::sleep(Duration::from_millis(10));
+            match self.frame_cv.wait_timeout(m, remaining) {
+                Ok((m2, _)) => m = m2,
+                Err(m2) => m = m2.into_inner().0, // poisoned: keep polling rather than kill the caller
+            }
         }
     }
 
@@ -113,6 +138,12 @@ impl Sampler {
     /// Stop the thread and join it. Idempotent; also runs on drop.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Wake the sleep so a hidden (5 s) interval does not delay shutdown.
+        self.wake_req.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = self.wake.0.lock() {
+            *g = true;
+            self.wake.1.notify_all();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -125,9 +156,12 @@ impl Drop for Sampler {
     }
 }
 
-/// The sampler loop. Exits when the stop flag is set or the receiver is dropped.
+/// The sampler loop. Exits when the stop flag is set or the mailbox is unreachable.
 fn run(
-    tx: Sender<SampleFrame>,
+    mailbox: Arc<Mutex<Option<SampleFrame>>>,
+    frame_cv: Arc<Condvar>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    wake_req: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
     history: Arc<Mutex<HistoryBuffer>>,
@@ -153,11 +187,24 @@ fn run(
         }
         let interval = if visible.load(Ordering::Relaxed) { visible_ms } else { hidden_ms };
 
-        // Sleep in small steps so shutdown/visibility changes land quickly.
-        let mut slept_ms = 0u64;
-        while slept_ms < interval && !stop.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(POLL_STEP_MS.min(interval - slept_ms)));
-            slept_ms += POLL_STEP_MS;
+        // Round 51: condvar wait for the full interval — set_visible/shutdown raise
+        // wake_req + notify (swapped under the lock: no lost wakeup), and hidden mode
+        // costs 0.2 wakeups/s instead of the old 20 Hz poll.
+        {
+            let Ok(g) = wake.0.lock() else { break };
+            let deadline = Instant::now() + Duration::from_millis(interval);
+            let mut g = g;
+            loop {
+                if stop.load(Ordering::Relaxed) || wake_req.swap(false, Ordering::Relaxed) {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (g2, _) = wake.1.wait_timeout(g, deadline - now).unwrap_or_else(|p| p.into_inner());
+                g = g2;
+            }
         }
         if stop.load(Ordering::Relaxed) {
             break;
@@ -244,9 +291,12 @@ fn run(
         // Retain a copy for the next delta before the frame takes ownership.
         prev = Some((at, procs.clone(), sys.clone()));
         let frame = SampleFrame { at, wall_ns, procs, sys, delta, attr };
-        if tx.send(frame).is_err() {
-            break; // receiver gone — nobody is listening anymore.
+        // Round 51: latest-wins mailbox — a slow UI overwrites stale frames instead of
+        // queueing them; notify_one wakes a blocked recv_timeout.
+        if let Ok(mut m) = mailbox.lock() {
+            *m = Some(frame);
         }
+        frame_cv.notify_one();
     }
 }
 
@@ -295,8 +345,8 @@ mod tests {
         // Second shutdown is a no-op.
         s.shutdown();
 
-        // Dropping the receiver while the Sampler (thread) still holds the sender must not
-        // hang: the send fails and the thread exits.
+        // Dropping the Sampler must stop and join the thread cleanly (round 51: the
+        // mailbox replaced the channel — there is no receiver to drop, drop IS shutdown).
         let s2 = Sampler::start_with(50, 5000, 5);
         drop(s2); // Drop -> shutdown -> join; thread must notice and exit.
     }

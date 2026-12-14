@@ -372,14 +372,21 @@ pub struct ProcessesView {
     /// exe paths with a request in flight (dedupe).
     path_pending: HashSet<String>,
     /// Service action worker (2.6b): SCM calls (`StartService`/`ControlService`) can block
-    /// for seconds on slow services — they never run on the UI thread.
+    /// for seconds on slow services — they never run on the UI thread. Round 51: lazy —
+    /// spawns on the first service action (idle launches save the thread).
     svc_req_tx: Sender<SvcAction>,
     svc_rx: Receiver<(SvcAction, SvcOutcome)>,
+    svc_spawned: bool,
+    /// Thread-side channel endpoints, held until [`Self::ensure_svc_worker`] spawns.
+    svc_pending: Option<(Receiver<SvcAction>, Sender<(SvcAction, SvcOutcome)>)>,
     /// 6.2 lock-finder worker: a handle-table deep scan enumerates ~10^5 handles and can
     /// take ~1-2 s — it never runs on the UI thread. Requests go out on `lock_req_tx`,
     /// resolved scans / elevated close-handle outcomes come back on `lock_res_rx`.
+    /// Round 51: lazy — spawns on the first Lock Finder action.
     lock_req_tx: Sender<LockJob>,
     lock_res_rx: Receiver<LockReply>,
+    lock_spawned: bool,
+    lock_pending: Option<(Receiver<LockJob>, Sender<LockReply>)>,
     /// Services page (2.6b): snapshot (re-fetched on activation + after every action reply)
     /// and the selection (SCM key name).
     services: Option<Vec<services_page::ServiceRow>>,
@@ -1115,87 +1122,15 @@ impl ProcessesView {
                 }
             })
             .expect("spawn icon worker");
-        // Service action worker (2.6b): one background thread owns all SCM calls.
+        // Service action worker (2.6b): one background thread owns all SCM calls. Round 51:
+        // lazy-spawned on first action (ensure_svc_worker); endpoints held in svc_pending.
         let (svc_req_tx, svc_req_rx) = mpsc::channel::<SvcAction>();
         let (svc_res_tx, svc_rx) = mpsc::channel::<(SvcAction, SvcOutcome)>();
-        thread::Builder::new()
-            .name("ngtm-svc".into())
-            .spawn(move || {
-                while let Ok(action) = svc_req_rx.recv() {
-                    // R6 crash isolation (3.4): an SCM-call panic is contained as a failed
-                    // action — the reply still goes out, the worker never dies.
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let result = match &action {
-                            SvcAction::Start(name) => start_service(name),
-                            SvcAction::Stop(name) => stop_service(name),
-                            SvcAction::Restart(name) => restart_service(name),
-                        };
-                        // 2.c4 on-demand UAC: a direct attempt that hits access denied is
-                        // retried through an elevated child (`--svc` CLI mode; the UAC prompt
-                        // is the user's consent gate). Any other error stands as-is.
-                        match result {
-                            Err(ref e) if needs_elevation(e) => {
-                                let (verb, name) = match &action {
-                                    SvcAction::Start(n) => ("start", n.as_str()),
-                                    SvcAction::Stop(n) => ("stop", n.as_str()),
-                                    SvcAction::Restart(n) => ("restart", n.as_str()),
-                                };
-                                SvcOutcome::Elevated(elevated_service_retry(verb, name))
-                            }
-                            direct => SvcOutcome::Direct(direct),
-                        }
-                    }))
-                    .unwrap_or_else(|_| {
-                        SvcOutcome::Direct(Err("service worker contained a panic (R6)".to_string()))
-                    });
-                    if svc_res_tx.send((action, outcome)).is_err() {
-                        break; // view gone
-                    }
-                }
-            })
-            .expect("spawn service action worker");
         // 6.2 lock-finder worker: handle-table deep scans and elevated close-handle retries
         // run off the UI thread. Panics are contained (R6) — the reply still goes out.
+        // Round 51: lazy-spawned on first Lock Finder action (ensure_lock_worker).
         let (lock_req_tx, lock_req_rx) = mpsc::channel::<LockJob>();
         let (lock_res_tx, lock_res_rx) = mpsc::channel::<LockReply>();
-        thread::Builder::new()
-            .name("ngtm-locks".into())
-            .spawn(move || {
-                while let Ok(job) = lock_req_rx.recv() {
-                    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
-                        LockJob::Scan(path) => {
-                            let deadline =
-                                std::time::Instant::now() + std::time::Duration::from_secs(2);
-                            let outcome = ngtm_platform::locks::scan(&path, true, deadline);
-                            LockReply::Scan(path, outcome)
-                        }
-                        LockJob::Close { pid, handle } => {
-                            let result = match std::env::current_exe() {
-                                Ok(exe) => ngtm_platform::run_elevated_wait(
-                                    &format!("\"{}\" --close-handle {pid} {handle}", exe.display()),
-                                    std::time::Duration::from_secs(20),
-                                ),
-                                Err(_) => Err(
-                                    "Elevation unavailable: the app path cannot be resolved.".to_string(),
-                                ),
-                            };
-                            LockReply::Close(pid, handle, result)
-                        }
-                    }))
-                    .unwrap_or_else(|_| LockReply::Scan(
-                        String::new(),
-                        ngtm_platform::ScanOutcome {
-                            fast_pids: Vec::new(),
-                            deep: Vec::new(),
-                            deep_complete: false,
-                        },
-                    ));
-                    if lock_res_tx.send(reply).is_err() {
-                        break; // view gone
-                    }
-                }
-            })
-            .expect("spawn lock-finder worker");
         // 3.1: load persisted settings (missing/corrupt file -> defaults, R6). The theme
         // resolves from the mode + accent; System mode reads the Windows app mode here.
         let settings_path = settings::default_path();
@@ -1320,8 +1255,12 @@ impl ProcessesView {
             path_pending: HashSet::new(),
             svc_req_tx,
             svc_rx,
+            svc_spawned: false,
+            svc_pending: Some((svc_req_rx, svc_res_tx)),
             lock_req_tx,
             lock_res_rx,
+            lock_spawned: false,
+            lock_pending: Some((lock_req_rx, lock_res_tx)),
             services: None,
             services_natural: Vec::new(),
             services_cols: services_page::initial_cols(),
@@ -1575,6 +1514,9 @@ impl ProcessesView {
         // never a panic). Procs/threads totals come from this frame — no extra syscalls.
         if self.active_page == "Performance" {
             if self.perf_data.is_none() {
+                // Round 51: Performance-tab-only probes (d3d11 feature-level + nvidia-smi
+                // poller) spawn here — idle/Processes launches never touch either.
+                ngtm_platform::perf_data::ensure_perf_probes();
                 self.perf_data = Some(ngtm_platform::PerfData::new());
             }
             let threads: u32 = frame.procs.iter().map(|p| p.threads).sum();
@@ -2857,9 +2799,107 @@ The {where} entry is removed for good.",
         cx.notify();
     }
 
+    /// Round 51: spawn the service worker on first use (was: every launch, even when the
+    /// user never touches the Services page).
+    fn ensure_svc_worker(&mut self) {
+        if self.svc_spawned {
+            return;
+        }
+        self.svc_spawned = true;
+        let Some((svc_req_rx, svc_res_tx)) = self.svc_pending.take() else {
+            return;
+        };
+        thread::Builder::new()
+            .name("ngtm-svc".into())
+            .spawn(move || {
+                while let Ok(action) = svc_req_rx.recv() {
+                    // R6 crash isolation (3.4): an SCM-call panic is contained as a failed
+                    // action — the reply still goes out, the worker never dies.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let result = match &action {
+                            SvcAction::Start(name) => start_service(name),
+                            SvcAction::Stop(name) => stop_service(name),
+                            SvcAction::Restart(name) => restart_service(name),
+                        };
+                        // 2.c4 on-demand UAC: a direct attempt that hits access denied is
+                        // retried through an elevated child (`--svc` CLI mode; the UAC prompt
+                        // is the user's consent gate). Any other error stands as-is.
+                        match result {
+                            Err(ref e) if needs_elevation(e) => {
+                                let (verb, name) = match &action {
+                                    SvcAction::Start(n) => ("start", n.as_str()),
+                                    SvcAction::Stop(n) => ("stop", n.as_str()),
+                                    SvcAction::Restart(n) => ("restart", n.as_str()),
+                                };
+                                SvcOutcome::Elevated(elevated_service_retry(verb, name))
+                            }
+                            direct => SvcOutcome::Direct(direct),
+                        }
+                    }))
+                    .unwrap_or_else(|_| {
+                        SvcOutcome::Direct(Err("service worker contained a panic (R6)".to_string()))
+                    });
+                    if svc_res_tx.send((action, outcome)).is_err() {
+                        break; // view gone
+                    }
+                }
+            })
+            .expect("spawn service action worker");
+    }
+
+    /// Round 51: spawn the lock-finder worker on first use.
+    fn ensure_lock_worker(&mut self) {
+        if self.lock_spawned {
+            return;
+        }
+        self.lock_spawned = true;
+        let Some((lock_req_rx, lock_res_tx)) = self.lock_pending.take() else {
+            return;
+        };
+        thread::Builder::new()
+            .name("ngtm-locks".into())
+            .spawn(move || {
+                while let Ok(job) = lock_req_rx.recv() {
+                    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+                        LockJob::Scan(path) => {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(2);
+                            let outcome = ngtm_platform::locks::scan(&path, true, deadline);
+                            LockReply::Scan(path, outcome)
+                        }
+                        LockJob::Close { pid, handle } => {
+                            let result = match std::env::current_exe() {
+                                Ok(exe) => ngtm_platform::run_elevated_wait(
+                                    &format!("\"{}\" --close-handle {pid} {handle}", exe.display()),
+                                    std::time::Duration::from_secs(20),
+                                ),
+                                Err(_) => Err(
+                                    "Elevation unavailable: the app path cannot be resolved.".to_string(),
+                                ),
+                            };
+                            LockReply::Close(pid, handle, result)
+                        }
+                    }))
+                    .unwrap_or_else(|_| LockReply::Scan(
+                        String::new(),
+                        ngtm_platform::ScanOutcome {
+                            fast_pids: Vec::new(),
+                            deep: Vec::new(),
+                            deep_complete: false,
+                        },
+                    ));
+                    if lock_res_tx.send(reply).is_err() {
+                        break; // view gone
+                    }
+                }
+            })
+            .expect("spawn lock-finder worker");
+    }
+
     /// Queue a Start/Stop action on the service worker and show the optimistic status line
     /// (SCM calls can take seconds; the reply resolves the line).
     fn request_svc_action(&mut self, action: SvcAction) {
+        self.ensure_svc_worker();
         let display = self
             .selected_service_display()
             .unwrap_or_else(|| action.key().to_string());
@@ -2929,6 +2969,7 @@ The {where} entry is removed for good.",
             if let Some(lf) = self.lock_finder.as_mut() {
                 lf.scanning = true;
             }
+            self.ensure_lock_worker();
             let _ = self.lock_req_tx.send(LockJob::Scan(path));
         }
         changed
@@ -3952,6 +3993,7 @@ The {where} entry is removed for good.",
             lf.outcome = None;
             lf.error = None;
         }
+        self.ensure_lock_worker();
         let _ = self.lock_req_tx.send(LockJob::Scan(path));
         cx.notify();
     }
@@ -3960,6 +4002,7 @@ The {where} entry is removed for good.",
     /// prompt is the consent gate). The outcome resolves on the pump, which re-scans after.
     fn request_close_handle(&mut self, pid: u32, handle: usize) {
         self.status_msg = Some(format!("Closing handle {handle:#x} in pid {pid}…"));
+        self.ensure_lock_worker();
         let _ = self.lock_req_tx.send(LockJob::Close { pid, handle });
     }
 
@@ -7483,6 +7526,15 @@ impl Drop for ProcessesView {
 
 impl Render for ProcessesView {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        // Round 51: --startup-timing probe (b): the first render() call = first paint.
+        if crate::startup_timing()
+            && !crate::FIRST_RENDER_DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            eprintln!(
+                "startup: first_render_ms={:.1}",
+                crate::T_START.get().unwrap().elapsed().as_secs_f64() * 1000.0
+            );
+        }
         // Owner 2026-12-13: clicking away resets the search bar — a non-empty query drops
         // back to the "Search processes." placeholder when the view loses focus (never
         // while a menu/dialog owns the session). The X in the pill clears on demand.
