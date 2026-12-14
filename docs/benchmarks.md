@@ -180,6 +180,60 @@ The IO path is now record-decoded: −87 idle handles, −24% tick p50, real IO 
 processes, and the Performance tab no longer touches PDH/WMI on the UI thread. Remaining
 heavy items (cold ~408 ms, 141 MiB commit, ~45 MiB GPU) stay GPUI/wgpu/dxgi-bound.
 
+## Round 53 vs baseline (2026-12-14, responsiveness/blind-spot/cleanup pass — FIRST FULL-INTERACTIVE RUN)
+
+Harness: `scripts/bench_vs_tm.ps1 -Label round53` (NO `-SkipInteractive` — includes the
+Performance-tab soak + hover scrub) · raw data:
+`benchmarks/20261214_085327_round53_642e72a.json` · baseline: `8ff10ce`. Same environment.
+
+### Changes in this round
+
+- **Cold-start isolation (measure-only):** round-51 probes re-run 5× — internal
+  `main()→view_new` ≈ 181 ms, `main()→first render` median 410 ms ≈ the harness's 409 ms.
+  Frame-1 blocking work (svchost map, role tags, sensors) is now off-thread, so the
+  remaining pre-paint time is GPUI/DX11 loader floor: no startup surgery (owner >50 ms rule).
+- **Remaining UI-thread blocking calls moved off-thread:** svchost map (~100 ms SCM pass)
+  → one-shot `ngtm-svchost` worker; role-tag PEB cmdline reads → one-shot `ngtm-roletags`
+  worker (pending-set + latest-wins drain, degrade-to-"" on worker death); sensors →
+  `ngtm-sensors` poller thread (~1 Hz, `Arc<AtomicBool>` needed-flag). All `catch_unwind`-wrapped.
+- **Performance-tab guards:** hover notify only on (graph, bucket) transitions (was every
+  0.5 px move); sparkline decimates to ≤ width pixel-columns (`div_ceil` stride, newest
+  sample always kept) and the hover dot reuses the first series' points (no second
+  `spark_points` pass); `PerfHist.attr` capped independently at 3,600 buckets (graph-index
+  offset mapping in `spike_lines`), `set_cap` shrink_to_fit already >2× gated.
+- **Security surface (item 4) — audit verdict: sound, no changes.** `arg_quote`
+  (launch.rs) implements CommandLineToArgvW escaping correctly (backslash runs doubled
+  before quotes/end); every elevated call site (`--svc`, `--set-run`, `--del-run`,
+  `--close-handle`, `--net-worker`, `--disk-worker`) routes arguments through it; child-side
+  allowlists complete (APPROVED_SUBKEYS/SOURCE_SUBKEYS, `temp_path_ok` ngtm-* under %TEMP%,
+  numeric pid/handle parse, hive allowlist).
+- Test hardening: `perf_disk_page_tm_statics_render` poll budget 45→90×2 s (load-induced
+  flake; WMI statics chain is latency-bound, passes isolated at 67 s).
+
+### Side-by-side (Processes tab idle soak, p50)
+
+| Metric | Baseline `8ff10ce` | Round 52 `1822ded` | Round 53 `642e72a` | Status |
+|---|---|---|---|---|
+| Cold launch median | 409 ms | 408 ms | **409 ms** (715/407/409/407/411) | ≈ unchanged (GPUI/loader-bound) |
+| Working set p50 | 73.54 MiB | 74.29 | 74.52 MiB | ✅ ≤ 80 MB |
+| Private WS p50 | 24.34 MiB | 25.22 | 25.40 MiB | ≈ unchanged |
+| Private commit p50 | 141.09 MiB | 141.47 | 141.54 MiB | ≈ unchanged |
+| Handles p50 | 795 | 705 | **705** (soak 699–708) | ✅ |
+| Threads p50 | 72 | 69 | **69** (soak 66–70) | ✅ |
+| GPU mem | 45.09 MiB | 45.09 | 45.09 MiB | ≈ unchanged |
+| Idle CPU % | 0 / 0 | 0 / 0 | 0 / 0 | ✅ |
+| Tick p50 / p99 | 1.00 / 1.23 ms | 0.765 / 0.817 | **0.764 / 0.848 ms** | ≈ unchanged (p99 +31 µs = interactive-run noise) |
+| Tray idle WS p50 | 74.84 MiB | 73.68 | 73.79 MiB | ✅ |
+| Search-stress private delta | −9.18 MiB | −0.08 | −0.38 MiB | ✅ no churn |
+| Performance-tab soak (60 s) | — | (skipped) | WS 74.47, handles 705, threads 69, CPU 0% | ✅ first full-interactive measurement |
+
+### Verdict
+
+All budgets hold under the full-interactive protocol: tick ≤ 3 ms, WS ≤ 80 MB, idle CPU 0%,
+handles/threads at the round-52 floor. The remaining heavy items (cold ~409 ms, 141 MiB
+commit, ~45 MiB GPU) stay GPUI/wgpu/dxgi-bound — the internal probes now match the harness
+figure, closing the round-51 attribution question.
+
 ## Baselines (measured on owner's machine, 2026-12-10 screenshot)
 
 | App | RAM | CPU | Notes |

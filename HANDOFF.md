@@ -1906,3 +1906,28 @@ y as numeric-column labels. 171 green, pid 14016.
 - Suites: core 64+1ign, platform 149+19ign, ui 259+1ign+scroll 3, app 8. Test gotcha:
   perf tests now pump frames until the worker mailbox delivers (async handoff).
 - Deployed: release exe relaunched (standard user).
+
+## Round 53 landed (642e72a) - final responsiveness, blind-spot verification & cleanup
+- Cold-start isolation (measure-only): 5 launches with NGTM_STARTUP_TIMING=1 — internal
+  view_new ~181 ms, first_render median 410 ms vs harness 409 ms. Frame-1 blocking work is
+  off-thread, so the remainder is GPUI/DX11 loader floor — no startup surgery (>50 ms rule).
+- Off-thread the last UI-thread blockers: svchost map -> one-shot ngtm-svchost worker;
+  role tags -> ngtm-roletags worker (role_pending set, degrade-to-"" on Disconnected);
+  sensors -> ngtm-sensors poller (~1 Hz, Arc<AtomicBool> needed-flag, respawn on death).
+  All catch_unwind-wrapped; svchost friendly names now land 1+ frames after the first
+  svchost frame (test svchost_row_displays_hosted_service pre-seeds the map — unaffected).
+- Perf guards: hover notify only on (key, idx) bucket transitions; sparkline decimates to
+  <= width columns (stride div_ceil, newest sample kept) and the hover dot reuses the first
+  series' pts (ring index / stride); PerfHist.attr capped at ATTR_MAX=3600 independently
+  (spike_lines maps graph idx through cpu.len()-attr.len() offset).
+- Item 4 security audit: verdict SOUND, no changes — arg_quote (launch.rs:43) is a correct
+  CommandLineToArgvW escaper; all elevated call sites use it; child allowlists complete
+  (APPROVED_SUBKEYS/SOURCE_SUBKEYS, temp_path_ok, numeric parse, hive allowlist).
+- Test hardening: perf_disk_page_tm_statics_render poll budget 45->90 (load flake; WMI
+  statics latency-bound, passes isolated at 67 s).
+- Bench round53 @ 642e72a (benchmarks/20261214_085327_round53_642e72a.json, docs section) —
+  FIRST FULL-INTERACTIVE run (no -SkipInteractive; Performance-tab soak + hover scrub):
+  tick p50 0.764ms p99 0.848ms; handles 705; threads 69; WS 74.52; cold 409; GPU 45.09;
+  search delta -0.38; perf soak WS 74.47 / CPU 0%. All budgets hold.
+- Suites: core 64+1ign, platform 149+19ign, ui 259+1ign+3, app 4+4. All green.
+- Deployed: release exe relaunched via WMI.
