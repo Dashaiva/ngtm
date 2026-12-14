@@ -263,7 +263,16 @@ temp/CPU temp/Net; 48-bit pack/unpack with u8::MAX/u16::MAX n/a sentinels; `metr
   DEFERRED (roadmap 8.5 remainder, not blocking close): Scheduled Tasks section, non-MS
   services filter, cam/mic privacy badge, elevated-helper toggles — all need new UI
   surfaces/COM and are logged as Phase 8 follow-ups.
-- **Phase 8 remaining:** close (ONE full suite + single deploy + RAM ≤80 MB + final report).
+
+## Phase 8 CLOSED (Round 43 close)
+
+- ONE full suite run: core 61/0/1, platform 139/0/17, ui 251/0/1 — all green.
+- Release build clean; deployed pid 19632, working set steady 73.9–75.6 MB over 2+ minutes
+  of sampling (≤80 MB budget held; earlier "NOT RUNNING" readings were a monitoring
+  artifact — the process was alive the whole time).
+- Commits: 8.3 `49e8105` · 8.4a `d4a5267` · 8.4b `1cd1e35` · 8.5a `27cd589` · 8.5b
+  `5cda5d6` · 8.5c `83fb14f`. Deferred (logged, not blocking): Scheduled Tasks section,
+  non-MS services filter, cam/mic privacy badge, elevated-helper toggles.
 
 ## Round 36 (2026-12-13) — owner feedback round 3 (caret + hover bleed) + Phase 7 start
 
